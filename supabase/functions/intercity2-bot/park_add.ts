@@ -9,6 +9,9 @@ export type Park = {
   api_key: string;
 };
 
+export type EmploymentType = "park_employee" | "selfemployed" | "individual_entrepreneur";
+export type TaxSystem = "OSN" | "USN" | "AUSN" | "OSNP" | "USNP";
+
 const FLEET = "https://fleet-api.taxi.yandex.net";
 
 export function phoneDigits(phone: string): string {
@@ -74,13 +77,22 @@ export async function resolveDefaultWorkRuleId(p: Park): Promise<string> {
 }
 
 export type CreateDriverInput = {
-  phone: string;
+  phone: string; // Яндекс Про
   fullName: string;
   licenseNumber: string;
   licenseCountry: string;
   licenseIssue: string; // YYYY-MM-DD
   licenseExpiry: string;
   telegramId: number;
+  employmentType: EmploymentType;
+  /** Телефон для «Мой налог» (самозанятый); по умолчанию = phone */
+  selfemployedPhone?: string;
+  taxSystem?: TaxSystem;
+  /** Адрес регистрации (обязателен для ИП) */
+  idDocAddress?: string;
+  /** НДС для УСН/УСНП: true/false */
+  valueAddedTax?: boolean;
+  inn?: string;
 };
 
 export async function createDriverInPark(
@@ -89,31 +101,57 @@ export async function createDriverInPark(
   input: CreateDriverInput,
 ): Promise<{ driverId: string }> {
   const phone = toFleetPhone(input.phone);
-  if (!phone) throw new Error("Некорректный телефон");
+  if (!phone) throw new Error("Некорректный телефон Яндекс Про");
   const fio = splitFio(input.fullName);
   const workRuleId = await resolveDefaultWorkRuleId(p);
   const hire = new Date().toISOString().slice(0, 10);
   const country = input.licenseCountry.toLowerCase().slice(0, 3);
-  const idem = `i2new${input.telegramId}${phoneKey(phone)}${input.licenseNumber}`
+  const idem = `i2new${input.telegramId}${phoneKey(phone)}${input.licenseNumber}${input.employmentType}`
     .replace(/[^a-zA-Z0-9]/g, "")
     .slice(0, 32);
 
+  let employment: Record<string, unknown>;
+  if (input.employmentType === "selfemployed") {
+    const taxPhone = toFleetPhone(input.selfemployedPhone || input.phone);
+    if (!taxPhone) throw new Error("Некорректный телефон для самозанятого");
+    employment = { type: "selfemployed", phone: taxPhone };
+  } else if (input.employmentType === "individual_entrepreneur") {
+    if (!input.taxSystem) throw new Error("Укажите систему налогообложения ИП");
+    if (!input.idDocAddress?.trim()) throw new Error("Для ИП нужен адрес регистрации");
+    employment = { type: "individual_entrepreneur", tax_system: input.taxSystem };
+  } else {
+    employment = { type: "park_employee" };
+  }
+
+  const person: Record<string, unknown> = {
+    full_name: {
+      last_name: fio.last_name,
+      first_name: fio.first_name,
+      ...(fio.middle_name ? { middle_name: fio.middle_name } : {}),
+    },
+    contact_info: { phone },
+    driver_license: {
+      country,
+      number: input.licenseNumber.replace(/\s/g, ""),
+      issue_date: input.licenseIssue,
+      expiry_date: input.licenseExpiry,
+    },
+  };
+  if (input.inn) person.tax_identification_number = String(input.inn).replace(/\D/g, "");
+  if (input.employmentType === "individual_entrepreneur") {
+    person.id_doc = { address: String(input.idDocAddress).trim() };
+  }
+  if (
+    input.employmentType === "individual_entrepreneur" &&
+    (input.taxSystem === "USN" || input.taxSystem === "USNP") &&
+    typeof input.valueAddedTax === "boolean"
+  ) {
+    person.value_added_tax = input.valueAddedTax;
+  }
+
   const body = {
     contractor: {
-      person: {
-        full_name: {
-          last_name: fio.last_name,
-          first_name: fio.first_name,
-          ...(fio.middle_name ? { middle_name: fio.middle_name } : {}),
-        },
-        contact_info: { phone },
-        driver_license: {
-          country,
-          number: input.licenseNumber.replace(/\s/g, ""),
-          issue_date: input.licenseIssue,
-          expiry_date: input.licenseExpiry,
-        },
-      },
+      person,
       profile: { hire_date: hire },
       order_provider: { platform: true, partner: true },
       account: {
@@ -123,7 +161,7 @@ export async function createDriverInPark(
       },
     },
     profession: "taxi/driver",
-    employment: { type: "park_employee" },
+    employment,
   };
 
   const created = await fleetJson(
@@ -137,6 +175,26 @@ export async function createDriverInPark(
     created.contractor_profile_id || created.id || created.driver_profile_id || "",
   );
   if (!driverId) throw new Error("Fleet не вернул id профиля");
+
+  // Допуск на линию, если Яндекс требует approval
+  try {
+    const profile = await fleetJson(
+      p,
+      "GET",
+      `/v2/parks/contractors/driver-profile?contractor_profile_id=${encodeURIComponent(driverId)}`,
+    );
+    if (profile?.is_online_authorized === false) {
+      await fleetJson(
+        p,
+        "POST",
+        `/v1/parks/contractors/approval?contractor_profile_id=${encodeURIComponent(driverId)}`,
+        { decision: "accept" },
+        { "X-Idempotency-Token": idem.slice(0, 30) + "ap" },
+      );
+    }
+  } catch (e) {
+    console.error("approval optional:", e);
+  }
 
   const { error } = await sb.from("drivers").upsert({
     id: driverId,
