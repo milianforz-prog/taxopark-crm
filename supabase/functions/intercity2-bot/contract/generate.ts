@@ -3,6 +3,7 @@ import fontkit from "npm:@pdf-lib/fontkit@1.0.0";
 import JSZip from "npm:jszip@3.10.1";
 import { contractPlainText } from "./text.ts";
 import type { ContractFields } from "./employer.ts";
+import { CONTRACT_FONT_B64 } from "./font_b64.ts";
 
 export type GeneratedContract = {
   docx: Uint8Array;
@@ -19,8 +20,11 @@ function escapeXml(s: string): string {
   return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
 
-async function loadContractFont(): Promise<Uint8Array> {
-  return await Deno.readFile(new URL("../assets/ContractFont.ttf", import.meta.url));
+function loadContractFont(): Uint8Array {
+  const bin = atob(CONTRACT_FONT_B64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
 }
 
 /** Минимальный DOCX (OOXML) с полным текстом договора. */
@@ -58,8 +62,7 @@ async function buildDocx(text: string): Promise<Uint8Array> {
 async function buildPdf(text: string): Promise<Uint8Array> {
   const doc = await PDFDocument.create();
   doc.registerFontkit(fontkit);
-  const fontBytes = await loadContractFont();
-  const font = await doc.embedFont(fontBytes, { subset: true });
+  const font = await doc.embedFont(loadContractFont(), { subset: true });
 
   const pageWidth = 595.28;
   const pageHeight = 841.89;
