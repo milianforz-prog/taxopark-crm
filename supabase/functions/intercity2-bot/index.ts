@@ -728,13 +728,18 @@ async function askYandexPhone(chat: number) {
 }
 
 async function askEmploymentType(chat: number) {
-  await send(chat, "Выберите <b>тип занятости</b> (как при добавлении в Яндекс Диспетчерской):", {
-    inline_keyboard: [
-      [btn("👔 Штатный", "NET|park_employee")],
-      [btn("🧾 Самозанятый", "NET|selfemployed")],
-      [btn("🏢 ИП", "NET|individual_entrepreneur")],
-    ],
-  });
+  await send(chat,
+    "Выберите <b>тип занятости</b> (как в Яндекс Диспетчерской):\n\n" +
+    "• <b>Штатный</b> — нет ИП и нет самозанятости (обычный водитель парка)\n" +
+    "• <b>Самозанятый</b> — стоит на учёте «Мой налог»\n" +
+    "• <b>ИП</b> — индивидуальный предприниматель",
+    {
+      inline_keyboard: [
+        [btn("👔 Штатный (без ИП/СМЗ)", "NET|park_employee")],
+        [btn("🧾 Самозанятый", "NET|selfemployed")],
+        [btn("🏢 ИП", "NET|individual_entrepreneur")],
+      ],
+    });
 }
 
 async function handleYandexPhoneInput(
