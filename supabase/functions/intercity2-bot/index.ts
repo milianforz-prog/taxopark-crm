@@ -14,12 +14,15 @@ import {
   CAR_CLASS_LABEL,
   CAR_CLASSES,
   contractInfo,
+  EMP_LABEL,
   listStaffTelegramIds,
   loadStaff,
   markContractSigned,
   notifyDriverSigned,
   removeStaffMember,
   setClassPrice,
+  staffAppCard,
+  staffAppsPage,
   staffContractsPage,
   staffEndShift,
   staffHome,
@@ -296,7 +299,7 @@ function pathChoiceText(name: string): [string, Btn[][]] {
     "",
     "Выберите, как продолжить:",
     "",
-    "• <b>Новый водитель</b> — ФИО, тип (штат / самозанятый / ИП), телефон Яндекс Про, ВУ → в парк. Договор можно позже.",
+    "• <b>Новый водитель</b> — анкета → заявка сотрудникам → в парк после подтверждения. Договор можно позже.",
     "• <b>Уже работаю</b> — телефон из Яндекс Про → кабинет смены и VPN",
   ].join("\n");
   const kb: Btn[][] = [
@@ -672,10 +675,29 @@ async function beginNewDriver(chat: number, tgId: number) {
   await setDialog(tgId, "new_fio", {});
   await send(chat,
     "🆕 <b>Новый водитель</b>\n\n" +
-    "Сначала попадёте в парк и сможете работать.\n" +
+    "Заполните анкету → заявка уйдёт сотрудникам парка.\n" +
+    "В парк добавим <b>только после подтверждения</b> админом или сотрудником.\n" +
     "Трудовой договор — по желанию позже.\n\n" +
     "Введите <b>ФИО</b> как в водительском удостоверении (Фамилия Имя Отчество):",
     { remove_keyboard: true });
+}
+
+async function notifyStaffNewApplication(appId: string, fullName: string, phone: string, emp: string) {
+  const ids = await listStaffTelegramIds(sb);
+  const empLabel = EMP_LABEL[emp] || emp;
+  const text =
+    `🆕 <b>Новая заявка в парк</b>\n` +
+    `${esc(fullName)} · ${esc(phone)} · ${empLabel}\n` +
+    `Откройте «🆕 Заявки в парк» в админ-кабинете.`;
+  for (const id of ids) {
+    try {
+      await send(id, text, {
+        inline_keyboard: [[btn("ℹ️ Открыть заявку", `SAI|${appId}`)]],
+      });
+    } catch (e) {
+      console.error("notify staff app:", id, e);
+    }
+  }
 }
 
 async function beginExistingDriver(chat: number, tgId: number) {
@@ -940,34 +962,40 @@ async function onMessage(msg: any) {
       const iso = parseRuDate(String(msg.text));
       if (!iso) return send(chat, "Срок действия ВУ в формате <b>ДД.ММ.ГГГГ</b>:");
       payload.license_expiry = iso;
-      await setDialog(tgId, "new_creating", payload);
-      await send(chat, "⏳ Добавляю вас в парк «Интерсити 2»…");
-      try {
-        const emp = String(payload.employment_type || "park_employee") as EmploymentType;
-        const { driverId } = await createDriverInPark(sb, p, {
-          phone: String(payload.yandex_phone || ""),
-          fullName: String(payload.full_name || ""),
-          licenseNumber: String(payload.license_number || ""),
-          licenseCountry: String(payload.license_country || "kgz"),
-          licenseIssue: String(payload.license_issue || ""),
-          licenseExpiry: String(payload.license_expiry || ""),
-          telegramId: tgId,
-          employmentType: emp,
-          selfemployedPhone: payload.selfemployed_phone ? String(payload.selfemployed_phone) : undefined,
-          taxSystem: payload.tax_system as TaxSystem | undefined,
-          idDocAddress: payload.id_doc_address ? String(payload.id_doc_address) : undefined,
-          valueAddedTax: typeof payload.value_added_tax === "boolean"
-            ? payload.value_added_tax as boolean
-            : undefined,
-        });
-        return finishParkAddAndOpenCabinet(chat, tgId, p, driverId, String(payload.yandex_phone || ""));
-      } catch (e) {
-        console.error("park add:", e);
+      const emp = String(payload.employment_type || "park_employee") as EmploymentType;
+      const yandexPhone = String(payload.yandex_phone || "");
+      // одна активная заявка на telegram
+      await sb.from("i2_park_applications")
+        .update({ status: "rejected", reject_reason: "заменена новой заявкой", reviewed_at: new Date().toISOString() })
+        .eq("telegram_id", tgId).eq("status", "pending");
+      const { data: app, error } = await sb.from("i2_park_applications").insert({
+        telegram_id: tgId,
+        status: "pending",
+        full_name: String(payload.full_name || ""),
+        yandex_phone: yandexPhone,
+        employment_type: emp,
+        selfemployed_phone: payload.selfemployed_phone ? String(payload.selfemployed_phone) : null,
+        tax_system: payload.tax_system ? String(payload.tax_system) : null,
+        id_doc_address: payload.id_doc_address ? String(payload.id_doc_address) : null,
+        value_added_tax: typeof payload.value_added_tax === "boolean" ? payload.value_added_tax : null,
+        license_number: String(payload.license_number || ""),
+        license_country: String(payload.license_country || "kgz"),
+        license_issue: String(payload.license_issue || ""),
+        license_expiry: iso,
+        payload,
+      }).select("id").single();
+      if (error || !app) {
+        console.error("app insert:", error);
         await setDialog(tgId, "new_vu_expiry", payload);
-        return send(chat,
-          `❌ Не удалось добавить в парк: ${esc(String(e).slice(0, 280))}\n\n` +
-          "Проверьте данные или /start заново.");
+        return send(chat, "❌ Не удалось сохранить заявку. Попробуйте ещё раз или /start.");
       }
+      await clearDialog(tgId);
+      await notifyStaffNewApplication(app.id, String(payload.full_name || ""), yandexPhone, emp);
+      return send(chat,
+        "✅ <b>Заявка отправлена</b> сотрудникам парка.\n\n" +
+        "Когда админ или сотрудник подтвердит — вас добавят в «Интерсити 2» и откроется кабинет.\n" +
+        "Пока ждёте, можно написать /start.",
+        { remove_keyboard: true });
     }
   }
 
@@ -1130,6 +1158,81 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
     const [text, kb] = await staffHome(sb, p.id, staff);
     return edit(chat, msgId, text, kb);
   }
+  if (data.startsWith("SA|")) {
+    await answer(cq.id);
+    const page = Number(data.split("|")[1] || 0);
+    const [text, kb] = await staffAppsPage(sb, page);
+    return edit(chat, msgId, text, kb);
+  }
+  if (data.startsWith("SAI|")) {
+    await answer(cq.id);
+    const [text, kb] = await staffAppCard(sb, data.slice(4));
+    return edit(chat, msgId, text, kb);
+  }
+  if (data.startsWith("SAA|")) {
+    const appId = data.slice(4);
+    const { data: app } = await sb.from("i2_park_applications").select("*").eq("id", appId).maybeSingle();
+    if (!app || app.status !== "pending") {
+      return answer(cq.id, "Заявка уже обработана", true);
+    }
+    await answer(cq.id, "Добавляю в парк…");
+    try {
+      const { driverId } = await createDriverInPark(sb, p, {
+        phone: String(app.yandex_phone),
+        fullName: String(app.full_name),
+        licenseNumber: String(app.license_number),
+        licenseCountry: String(app.license_country || "kgz"),
+        licenseIssue: String(app.license_issue).slice(0, 10),
+        licenseExpiry: String(app.license_expiry).slice(0, 10),
+        telegramId: Number(app.telegram_id),
+        employmentType: app.employment_type as EmploymentType,
+        selfemployedPhone: app.selfemployed_phone ? String(app.selfemployed_phone) : undefined,
+        taxSystem: app.tax_system as TaxSystem | undefined,
+        idDocAddress: app.id_doc_address ? String(app.id_doc_address) : undefined,
+        valueAddedTax: typeof app.value_added_tax === "boolean" ? app.value_added_tax : undefined,
+      });
+      await sb.from("i2_park_applications").update({
+        status: "approved",
+        driver_id: driverId,
+        reviewed_by_telegram_id: cq.from.id,
+        reviewed_at: new Date().toISOString(),
+      }).eq("id", appId);
+      await finishParkAddAndOpenCabinet(
+        Number(app.telegram_id),
+        Number(app.telegram_id),
+        p,
+        driverId,
+        String(app.yandex_phone),
+      );
+      // finishParkAdd sends to driver chat; also confirm to staff
+      const [text, kb] = await staffAppsPage(sb, 0);
+      return edit(chat, msgId,
+        `✅ <b>${esc(app.full_name)}</b> добавлен в парк.\n\n` + text, kb);
+    } catch (e) {
+      console.error("approve app:", e);
+      return send(chat, `❌ Не удалось добавить в Fleet: ${esc(String(e).slice(0, 280))}`);
+    }
+  }
+  if (data.startsWith("SAR|")) {
+    const appId = data.slice(4);
+    const { data: app } = await sb.from("i2_park_applications").select("*").eq("id", appId).maybeSingle();
+    if (!app || app.status !== "pending") {
+      return answer(cq.id, "Заявка уже обработана", true);
+    }
+    await sb.from("i2_park_applications").update({
+      status: "rejected",
+      reviewed_by_telegram_id: cq.from.id,
+      reviewed_at: new Date().toISOString(),
+      reject_reason: "отклонено сотрудником",
+    }).eq("id", appId);
+    await answer(cq.id, "Отклонено");
+    try {
+      await send(Number(app.telegram_id),
+        "❌ Заявку в парк «Интерсити 2» отклонили.\nНапишите /start, чтобы подать снова или связаться с диспетчером.");
+    } catch { /* ignore */ }
+    const [text, kb] = await staffAppsPage(sb, 0);
+    return edit(chat, msgId, `Отклонено: ${esc(app.full_name)}.\n\n` + text, kb);
+  }
   if (data.startsWith("SC|") || data.startsWith("SCR|")) {
     await answer(cq.id);
     const status = data.startsWith("SCR") ? "requested" : "issued";
@@ -1221,7 +1324,7 @@ async function onCallback(cq: any) {
 
   // админ-колбэки (S…) — только сотрудникам, профиль водителя не обязателен
   if (data === "S" || data.startsWith("SC") || data.startsWith("SV") || data.startsWith("SH") ||
-      data === "SP" || data.startsWith("SPE") ||
+      data === "SP" || data.startsWith("SPE") || data.startsWith("SA") ||
       data === "ST" || data.startsWith("STA") || data.startsWith("STR")) {
     if (!staff) return answer(cq.id, "Нет доступа сотрудника", true);
     return onStaffCallback(cq, staff, !!linked);

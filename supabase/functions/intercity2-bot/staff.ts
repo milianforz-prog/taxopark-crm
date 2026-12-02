@@ -79,22 +79,31 @@ type Counts = {
   contracts_requested: number;
   vpn_disabled: number;
   shifts_active: number;
+  apps_pending: number;
 };
 
 async function counts(sb: SupabaseClient, parkId: string): Promise<Counts> {
-  const [issued, requested, vpnOff, shifts] = await Promise.all([
+  const [issued, requested, vpnOff, shifts, apps] = await Promise.all([
     sb.from("i2_contracts").select("id", { count: "exact", head: true }).eq("status", "issued"),
     sb.from("i2_contracts").select("id", { count: "exact", head: true }).eq("status", "requested"),
     sb.from("i2_vpn").select("id", { count: "exact", head: true }).eq("status", "disabled"),
     sb.from("shifts").select("id", { count: "exact", head: true }).eq("park_id", parkId).eq("status", "active"),
+    sb.from("i2_park_applications").select("id", { count: "exact", head: true }).eq("status", "pending"),
   ]);
   return {
     contracts_issued: issued.count ?? 0,
     contracts_requested: requested.count ?? 0,
     vpn_disabled: vpnOff.count ?? 0,
     shifts_active: shifts.count ?? 0,
+    apps_pending: apps.count ?? 0,
   };
 }
+
+export const EMP_LABEL: Record<string, string> = {
+  park_employee: "штатный",
+  selfemployed: "самозанятый",
+  individual_entrepreneur: "ИП",
+};
 
 export const CAR_CLASSES = ["econom", "comfort", "comfort_plus", "business"] as const;
 export type CarClass = (typeof CAR_CLASSES)[number];
@@ -115,6 +124,7 @@ export async function staffHome(
     `🛠 <b>Админ · Интерсити 2</b>`,
     `Роль: <b>${staff.role === "owner" ? "владелец" : "менеджер"}</b>`,
     "",
+    `🆕 Заявки в парк: <b>${c.apps_pending}</b>`,
     `📄 Договоры к подписи (выдан): <b>${c.contracts_issued}</b>`,
     `📝 Договоры запрошены: <b>${c.contracts_requested}</b>`,
     `🔐 VPN отключён: <b>${c.vpn_disabled}</b>`,
@@ -123,6 +133,7 @@ export async function staffHome(
     "Выберите очередь:",
   ].join("\n");
   const kb: Btn[][] = [
+    [btn(`🆕 Заявки в парк (${c.apps_pending})`, "SA|0")],
     [btn(`📄 К подписи (${c.contracts_issued})`, "SC|0")],
     [btn(`📝 Запрошены (${c.contracts_requested})`, "SCR|0")],
     [btn(`🔐 VPN проблемы (${c.vpn_disabled})`, "SV|0")],
@@ -130,6 +141,84 @@ export async function staffHome(
     [btn("💰 Цены смен", "SP")],
     [btn("👥 Сотрудники", "ST")],
   ];
+  return [text, kb];
+}
+
+export type ParkApplication = {
+  id: string;
+  telegram_id: number;
+  status: string;
+  full_name: string;
+  yandex_phone: string;
+  employment_type: string;
+  selfemployed_phone: string | null;
+  tax_system: string | null;
+  id_doc_address: string | null;
+  value_added_tax: boolean | null;
+  license_number: string;
+  license_country: string;
+  license_issue: string;
+  license_expiry: string;
+  created_at: string;
+};
+
+export async function staffAppsPage(
+  sb: SupabaseClient,
+  page: number,
+): Promise<[string, Btn[][]]> {
+  const from = page * PAGE;
+  const { data, count } = await sb.from("i2_park_applications")
+    .select("*", { count: "exact" })
+    .eq("status", "pending")
+    .order("created_at", { ascending: false })
+    .range(from, from + PAGE - 1);
+  const total = count ?? 0;
+  if (!data?.length) {
+    return ["🆕 <b>Заявки в парк</b>\n\nНовых заявок нет.", [[btn("⬅️ Админ", "S")]]];
+  }
+  const lines = [`🆕 <b>Заявки в парк</b> · стр. ${page + 1}`, ""];
+  const kb: Btn[][] = [];
+  for (const row of data as ParkApplication[]) {
+    const emp = EMP_LABEL[row.employment_type] || row.employment_type;
+    lines.push(`• ${esc(row.full_name)} · ${esc(row.yandex_phone)} · ${emp}`);
+    kb.push([btn(`ℹ️ ${String(row.full_name).slice(0, 28)}`, `SAI|${row.id}`)]);
+  }
+  const nav: Btn[] = [];
+  if (page > 0) nav.push(btn("⬅️", `SA|${page - 1}`));
+  if (from + PAGE < total) nav.push(btn("➡️", `SA|${page + 1}`));
+  if (nav.length) kb.push(nav);
+  kb.push([btn("⬅️ Админ", "S")]);
+  return [lines.join("\n"), kb];
+}
+
+export async function staffAppCard(
+  sb: SupabaseClient,
+  appId: string,
+): Promise<[string, Btn[][]]> {
+  const { data } = await sb.from("i2_park_applications").select("*").eq("id", appId).maybeSingle();
+  if (!data) return ["Заявка не найдена.", [[btn("⬅️ К заявкам", "SA|0")]]];
+  const row = data as ParkApplication;
+  const emp = EMP_LABEL[row.employment_type] || row.employment_type;
+  const text = [
+    `🆕 <b>Заявка в парк</b>`,
+    `Статус: <b>${row.status}</b>`,
+    `ФИО: <b>${esc(row.full_name)}</b>`,
+    `Телефон Про: <b>${esc(row.yandex_phone)}</b>`,
+    `Занятость: <b>${emp}</b>`,
+    row.selfemployed_phone ? `Мой налог: ${esc(row.selfemployed_phone)}` : "",
+    row.tax_system ? `Налогообложение: ${esc(row.tax_system)}` : "",
+    row.id_doc_address ? `Адрес ИП: ${esc(row.id_doc_address)}` : "",
+    row.value_added_tax != null ? `НДС: ${row.value_added_tax ? "да" : "нет"}` : "",
+    `ВУ: ${esc(row.license_number)} · ${esc(row.license_country)}`,
+    `ВУ даты: ${esc(row.license_issue)} — ${esc(row.license_expiry)}`,
+    `Telegram id: <code>${row.telegram_id}</code>`,
+    `Создана: ${fmt(row.created_at)}`,
+  ].filter(Boolean).join("\n");
+  const kb: Btn[][] = [];
+  if (row.status === "pending") {
+    kb.push([btn("✅ В парк", `SAA|${row.id}`), btn("❌ Отклонить", `SAR|${row.id}`)]);
+  }
+  kb.push([btn("⬅️ К заявкам", "SA|0")]);
   return [text, kb];
 }
 
