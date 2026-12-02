@@ -6,22 +6,29 @@ import { defaultContractDates, type ContractFields } from "./contract/employer.t
 import { generateContractFiles } from "./contract/generate.ts";
 import {
   addStaffMember,
+  buildShiftReport,
   BTN_ADMIN,
   BTN_DRIVER,
   BTN_STAFF_HOME,
   BTN_STAFF_TEAM,
+  CAR_CLASS_LABEL,
+  CAR_CLASSES,
   contractInfo,
+  listStaffTelegramIds,
   loadStaff,
   markContractSigned,
   notifyDriverSigned,
   removeStaffMember,
+  setClassPrice,
   staffContractsPage,
   staffEndShift,
   staffHome,
   staffKeyboard,
+  staffPricesPage,
   staffShiftsPage,
   staffTeamPage,
   staffVpnPage,
+  type CarClass,
   type Staff,
 } from "./staff.ts";
 import { createVpnIssuer } from "./vpn/index.ts";
@@ -30,6 +37,9 @@ const FLEET = "https://fleet-api.taxi.yandex.net";
 const MIN_DAYS = 6;
 const VPN_PRICE = 500;
 const TZ = "Europe/Moscow";
+const CLASS_RANK: Record<CarClass, number> = {
+  econom: 1, comfort: 2, comfort_plus: 3, business: 4,
+};
 
 const sb = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!, {
   auth: { persistSession: false },
@@ -42,7 +52,10 @@ type Driver = {
   car: string | null; car_number: string | null; hire_date: string | null;
 };
 type Shift = { id: string; price: number; status: string; started_at: string; min_end_at: string };
-type Link = { telegram_id: number; driver_id: string; phone: string; is_existing: boolean };
+type Link = {
+  telegram_id: number; driver_id: string; phone: string;
+  is_existing: boolean; path: "new" | "existing" | null;
+};
 type Contract = {
   id: string; driver_id: string; status: "requested" | "issued" | "signed";
   full_name: string | null;
@@ -188,7 +201,11 @@ async function refresh(p: Park, d: Driver): Promise<Driver> {
 
 async function getLink(tgId: number): Promise<Link | null> {
   const { data } = await sb.from("i2_telegram").select("*").eq("telegram_id", tgId).maybeSingle();
-  return data as Link | null;
+  if (!data) return null;
+  return {
+    ...data,
+    path: data.path === "new" || data.path === "existing" ? data.path : null,
+  } as Link;
 }
 
 async function linkedDriver(tgId: number): Promise<{ link: Link; driver: Driver } | null> {
@@ -201,6 +218,34 @@ async function linkedDriver(tgId: number): Promise<{ link: Link; driver: Driver 
     return null;
   }
   return { link, driver: { ...d, balance: Number(d.balance) } };
+}
+
+function pickCarClass(categories: unknown): CarClass | null {
+  const list = Array.isArray(categories) ? categories.map((c) => String(c).toLowerCase().replace(/-/g, "_")) : [];
+  let best: CarClass | null = null;
+  for (const c of list) {
+    let mapped: CarClass | null = null;
+    if (c === "econom" || c === "eco") mapped = "econom";
+    else if (c === "comfort") mapped = "comfort";
+    else if (c === "comfort_plus" || c === "comfortplus") mapped = "comfort_plus";
+    else if (c === "business" || c === "vip" || c === "maybach") mapped = "business";
+    if (mapped && (!best || CLASS_RANK[mapped] > CLASS_RANK[best])) best = mapped;
+  }
+  return best;
+}
+
+async function driverCarClass(p: Park, driverId: string): Promise<CarClass | null> {
+  try {
+    const resp = await fleet(p, "/v1/parks/driver-profiles/list", {
+      query: { park: { id: p.fleet_park_id, driver_profile: { id: [driverId] } } },
+      fields: { car: ["categories"], driver_profile: ["id"] },
+      limit: 1,
+    });
+    return pickCarClass(resp.driver_profiles?.[0]?.car?.categories);
+  } catch (e) {
+    console.error("car class:", e);
+    return null;
+  }
 }
 
 async function getContract(driverId: string): Promise<Contract | null> {
@@ -218,13 +263,46 @@ async function activeShift(driverId: string): Promise<Shift | null> {
   return data ? { ...data, price: Number(data.price) } : null;
 }
 
-async function shiftPrice(driverId: string): Promise<number | null> {
-  const { data } = await sb.from("shift_prices").select("price").eq("driver_id", driverId).maybeSingle();
+async function classShiftPrice(carClass: CarClass): Promise<number | null> {
+  const { data } = await sb.from("i2_shift_class_prices").select("price").eq("car_class", carClass).maybeSingle();
   return data ? Number(data.price) : null;
 }
 
+async function resolveShiftOffer(p: Park, driverId: string): Promise<{
+  carClass: CarClass | null; price: number | null; label: string;
+}> {
+  const carClass = await driverCarClass(p, driverId);
+  if (!carClass) return { carClass: null, price: null, label: "класс авто не определён" };
+  const price = await classShiftPrice(carClass);
+  return { carClass, price, label: CAR_CLASS_LABEL[carClass] };
+}
+
 function unlocked(link: Link, contract: Contract | null): boolean {
-  return link.is_existing || contract?.status === "signed";
+  return link.is_existing || link.path === "existing" || contract?.status === "signed";
+}
+
+function pathChoiceText(name: string): [string, Btn[][]] {
+  const text = [
+    `🚕 <b>Интерсити 2</b>`,
+    `👤 ${esc(name)}`,
+    "",
+    "Выберите, как продолжить:",
+    "",
+    "• <b>Новый водитель</b> — трудовой договор, затем смена и VPN",
+    "• <b>Уже работаю</b> — кабинет смены (включить; отключить после 6 дней) и VPN",
+  ].join("\n");
+  const kb: Btn[][] = [
+    [btn("🆕 Новый водитель", "P|new")],
+    [btn("✅ Уже работаю", "P|existing")],
+  ];
+  return [text, kb];
+}
+
+async function setDriverPath(tgId: number, path: "new" | "existing") {
+  await sb.from("i2_telegram").update({
+    path,
+    is_existing: path === "existing",
+  }).eq("telegram_id", tgId);
 }
 
 async function clearDialog(tgId: number) {
@@ -245,8 +323,8 @@ async function getDialog(tgId: number): Promise<{ step: string; payload: Record<
 // ---------- экраны ----------
 
 async function cabinet(p: Park, d: Driver, link: Link): Promise<[string, Btn[][]]> {
-  const [shift, price, contract, vpn] = await Promise.all([
-    activeShift(d.id), shiftPrice(d.id), getContract(d.id), getVpn(d.id),
+  const [shift, offer, contract, vpn] = await Promise.all([
+    activeShift(d.id), resolveShiftOffer(p, d.id), getContract(d.id), getVpn(d.id),
   ]);
   const ok = unlocked(link, contract);
   const lines = [
@@ -255,10 +333,11 @@ async function cabinet(p: Park, d: Driver, link: Link): Promise<[string, Btn[][]
     "",
     `${d.balance < 0 ? "🔴" : "🟢"} Баланс: <b>${money(d.balance)}</b>`,
     `🚗 ${esc([d.car, d.car_number].filter(Boolean).join(" · ") || "—")}`,
+    offer.carClass ? `🏷 Класс: <b>${esc(offer.label)}</b>` : "🏷 Класс авто: не определён",
     `📍 Сейчас: ${STATUS[d.current_status || "offline"] || STATUS.offline}`,
     "",
-    link.is_existing
-      ? "✅ Водитель парка (договор для смены/VPN не обязателен)"
+    link.is_existing || link.path === "existing"
+      ? "✅ Уже работаю (договор для смены/VPN не обязателен)"
       : `📄 Договор: <b>${contract ? CONTRACT_STATUS[contract.status] : "не оформлен"}</b>`,
     "",
   ];
@@ -278,8 +357,14 @@ async function cabinet(p: Park, d: Driver, link: Link): Promise<[string, Btn[][]
       kb.push([btn("⛔ Отключить смену", "X")]);
     } else {
       lines.push("🕐 Смена не подключена");
-      lines.push(price ? `💳 Стоимость смены: <b>${money(price)}</b>` : "💳 Стоимость смены не назначена — спросите диспетчера");
-      if (price) kb.push([btn(`🛒 Купить смену · ${money(price)}`, "B")]);
+      if (offer.price) {
+        lines.push(`💳 Смена · ${esc(offer.label)}: <b>${money(offer.price)}</b>`);
+        kb.push([btn(`🛒 Включить смену · ${money(offer.price)}`, "B")]);
+      } else if (!offer.carClass) {
+        lines.push("💳 Класс авто не определён в Яндекс Про — спросите диспетчера");
+      } else {
+        lines.push(`💳 Цена для класса «${esc(offer.label)}» не задана — спросите диспетчера`);
+      }
     }
     lines.push("");
     if (vpn?.status === "active") {
@@ -295,6 +380,7 @@ async function cabinet(p: Park, d: Driver, link: Link): Promise<[string, Btn[][]
     }
   }
   kb.push([btn("🔄 Обновить", "R")]);
+  kb.push([btn("↩️ Сменить режим (новый / уже работаю)", "P")]);
   return [lines.join("\n"), kb];
 }
 
@@ -601,21 +687,21 @@ async function onMessage(msg: any) {
 
     if (found.length && p) {
       const d = { ...found[0], balance: Number(found[0].balance) };
-      const isExisting = d.work_status === "working";
       await sb.from("i2_telegram").upsert({
-        telegram_id: tgId, driver_id: d.id, phone, is_existing: isExisting, linked_at: new Date().toISOString(),
+        telegram_id: tgId,
+        driver_id: d.id,
+        phone,
+        is_existing: false,
+        path: null,
+        linked_at: new Date().toISOString(),
       });
       await clearDialog(tgId);
       const staff = staffByPhone || await loadStaff(sb, tgId);
       await send(chat,
         `✅ Привязали к профилю в «Интерсити 2», <b>${esc(d.first_name || fullName(d))}</b>.` +
-        (staff ? "\n🛠 Вам также доступен админ-кабинет." : "") +
-        (isExisting
-          ? "\nВы уже работаете в парке — смена и VPN доступны."
-          : "\nДля смены и VPN оформите трудовой договор."),
+        (staff ? "\n🛠 Вам также доступен админ-кабинет." : ""),
         driverKb(!!staff));
-      const link = { telegram_id: tgId, driver_id: d.id, phone, is_existing: isExisting };
-      const [text, kb] = await cabinet(p, await refresh(p, d), link);
+      const [text, kb] = pathChoiceText(d.first_name || fullName(d));
       await send(chat, text, { inline_keyboard: kb });
       return;
     }
@@ -648,6 +734,27 @@ async function onMessage(msg: any) {
     }
     await send(chat, `✅ Добавлен: <b>${esc(result.label)}</b>`, staffKeyboard(!!linked));
     const [text, kb] = await staffTeamPage(sb, staff);
+    await send(chat, text, { inline_keyboard: kb });
+    return;
+  }
+  if (staff && dialog?.step?.startsWith("staff_price|") && msg.text && !msg.text.startsWith("/")) {
+    const carClass = dialog.step.slice("staff_price|".length) as CarClass;
+    const raw = String(msg.text).replace(/\s/g, "").replace(",", ".");
+    const price = Number(raw);
+    await clearDialog(tgId);
+    if (!CAR_CLASSES.includes(carClass)) {
+      await send(chat, "❌ Неизвестный класс.", staffKeyboard(!!linked));
+      return;
+    }
+    const result = await setClassPrice(sb, carClass, price, tgId);
+    if (!result.ok) {
+      await send(chat, `❌ ${esc(result.error)}`, staffKeyboard(!!linked));
+      return;
+    }
+    await send(chat,
+      `✅ Цена для «${CAR_CLASS_LABEL[carClass]}»: <b>${money(price)}</b>`,
+      staffKeyboard(!!linked));
+    const [text, kb] = await staffPricesPage(sb);
     await send(chat, text, { inline_keyboard: kb });
     return;
   }
@@ -727,6 +834,14 @@ async function onMessage(msg: any) {
     await send(chat, "👋 Вы вышли.", { remove_keyboard: true });
     return askPhone(chat);
   }
+
+  if (!link.path) {
+    await send(chat, "Главное меню бота «Интерсити 2» 👇", driverKb(!!staff));
+    const [text, kb] = pathChoiceText(d.first_name || fullName(d));
+    await send(chat, text, { inline_keyboard: kb });
+    return;
+  }
+
   if (msg.text === BTN_CONTRACT || msg.text === "/contract") {
     return startContract(chat, tgId, d);
   }
@@ -799,6 +914,20 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
     const [text, kb] = await staffShiftsPage(sb, p.id, 0);
     return edit(chat, msgId, "✅ Смена снята сотрудником.\n\n" + text, kb);
   }
+  if (data === "SP") {
+    await answer(cq.id);
+    const [text, kb] = await staffPricesPage(sb);
+    return edit(chat, msgId, text, kb);
+  }
+  if (data.startsWith("SPE|")) {
+    const carClass = data.slice(4) as CarClass;
+    if (!CAR_CLASSES.includes(carClass)) return answer(cq.id, "Неизвестный класс", true);
+    await answer(cq.id);
+    await setDialog(cq.from.id, `staff_price|${carClass}`, {});
+    return send(chat,
+      `💰 Введите стоимость смены для класса <b>${CAR_CLASS_LABEL[carClass]}</b> (числом, ₽):`,
+      staffKeyboard(alsoDriver));
+  }
   if (data === "ST") {
     await answer(cq.id);
     const [text, kb] = await staffTeamPage(sb, staff);
@@ -834,6 +963,7 @@ async function onCallback(cq: any) {
 
   // админ-колбэки (S…) — только сотрудникам, профиль водителя не обязателен
   if (data === "S" || data.startsWith("SC") || data.startsWith("SV") || data.startsWith("SH") ||
+      data === "SP" || data.startsWith("SPE") ||
       data === "ST" || data.startsWith("STA") || data.startsWith("STR")) {
     if (!staff) return answer(cq.id, "Нет доступа сотрудника", true);
     return onStaffCallback(cq, staff, !!linked);
@@ -851,6 +981,33 @@ async function onCallback(cq: any) {
   let d = linked.driver;
   const p = await park();
   if (!p) return answer(cq.id, "Парк недоступен");
+
+  if (data === "P" || data === "P|new" || data === "P|existing") {
+    if (data === "P") {
+      await answer(cq.id);
+      const [text, kb] = pathChoiceText(d.first_name || fullName(d));
+      return edit(chat, msgId, text, kb);
+    }
+    const path = data === "P|existing" ? "existing" : "new";
+    await setDriverPath(cq.from.id, path);
+    const freshLink: Link = { ...link, path, is_existing: path === "existing" };
+    await answer(cq.id, path === "existing" ? "Режим: уже работаю" : "Режим: новый водитель");
+    if (path === "new") {
+      await send(chat,
+        "🆕 Режим <b>новый водитель</b>.\nОформите трудовой договор — после статуса «подписан» откроются смена и VPN.",
+        driverKb(!!staff));
+      return startContract(chat, cq.from.id, d);
+    }
+    d = await refresh(p, d);
+    const [text, kb] = await cabinet(p, d, freshLink);
+    return edit(chat, msgId, "✅ Режим <b>уже работаю</b>. Кабинет смены:\n\n" + text, kb);
+  }
+
+  if (!link.path) {
+    await answer(cq.id);
+    const [text, kb] = pathChoiceText(d.first_name || fullName(d));
+    return edit(chat, msgId, text, kb);
+  }
 
   if (data === "R") {
     await answer(cq.id, "🔄 Обновляю…");
@@ -888,17 +1045,24 @@ async function onCallback(cq: any) {
     if (!unlocked(link, contract)) {
       return answer(cq.id, "Сначала нужен подписанный договор", true);
     }
-    const price = await shiftPrice(d.id);
+    const offer = await resolveShiftOffer(p, d.id);
     await answer(cq.id);
-    if (!price) return edit(chat, msgId, "💳 Стоимость смены не назначена — спросите диспетчера.", [[btn("⬅️ Назад", "R")]]);
+    if (!offer.carClass) {
+      return edit(chat, msgId, "💳 Класс авто не определён в Яндекс Про — спросите диспетчера.", [[btn("⬅️ Назад", "R")]]);
+    }
+    if (!offer.price) {
+      return edit(chat, msgId,
+        `💳 Цена для класса «${esc(offer.label)}» не задана — спросите диспетчера.`,
+        [[btn("⬅️ Назад", "R")]]);
+    }
     d = await refresh(p, d);
     const until = new Date(Date.now() + MIN_DAYS * 86400_000).toISOString();
     return edit(chat, msgId,
-      `🛒 <b>Купить смену за ${money(price)}?</b>\n\n` +
+      `🛒 <b>Включить смену · ${esc(offer.label)} · ${money(offer.price)}?</b>\n\n` +
       `Списание — в парк «Интерсити 2».\n` +
-      `💰 Баланс: ${money(d.balance)} → ${money(d.balance - price)}\n` +
+      `💰 Баланс: ${money(d.balance)} → ${money(d.balance - offer.price)}\n` +
       `🔒 Отключить не раньше чем через <b>${MIN_DAYS} дней</b> — с ${fmt(until)}.`,
-      [[btn("✅ Купить", "Y"), btn("❌ Отмена", "R")]]);
+      [[btn("✅ Включить", "Y"), btn("❌ Отмена", "R")]]);
   }
 
   if (data === "Y") return buyShift(cq, p, d, link);
@@ -926,7 +1090,11 @@ async function onCallback(cq: any) {
       return answer(cq.id, `🔒 Отключить можно с ${fmt(shift.min_end_at)}`, true);
     }
     if (shift) {
-      await sb.from("shifts").update({ status: "ended", ended_at: new Date().toISOString() }).eq("id", shift.id);
+      await sb.from("shifts").update({
+        status: "ended",
+        ended_at: new Date().toISOString(),
+        ended_reason: "водитель отключил",
+      }).eq("id", shift.id);
     }
     await answer(cq.id, "Смена отключена");
     const [text, kb] = await cabinet(p, d, link);
@@ -941,8 +1109,10 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
   const msgId = cq.message.message_id as number;
   const contract = await getContract(d.id);
   if (!unlocked(link, contract)) return answer(cq.id, "Нужен подписанный договор", true);
-  const price = await shiftPrice(d.id);
-  if (!price) return answer(cq.id, "Стоимость смены не назначена", true);
+  const offer = await resolveShiftOffer(p, d.id);
+  if (!offer.carClass) return answer(cq.id, "Класс авто не определён", true);
+  if (!offer.price) return answer(cq.id, `Цена для «${offer.label}» не задана`, true);
+  const price = offer.price;
   if (await activeShift(d.id)) {
     await answer(cq.id, "Смена уже подключена");
     const [text, kb] = await cabinet(p, d, link);
@@ -959,12 +1129,12 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
     started_at: now.toISOString(), min_end_at: new Date(now.getTime() + MIN_DAYS * 86400_000).toISOString(),
   }).select().single();
   if (error) return answer(cq.id, "Покупка уже обрабатывается…");
-  await answer(cq.id, "⏳ Покупаю смену…");
+  await answer(cq.id, "⏳ Включаю смену…");
 
   try {
     await chargeDriver(
       p, d, price,
-      `Покупка смены Интерсити 2 (бот), ${fmt(now.toISOString())}`,
+      `Смена Интерсити 2 (${offer.label}), ${fmt(now.toISOString())}`,
       shift.id,
     );
   } catch (e) {
@@ -976,40 +1146,75 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
   d = { ...d, balance: d.balance - price };
   await sb.from("drivers").update({ balance: d.balance }).eq("id", d.id);
   const [text, kb] = await cabinet(p, d, link);
-  return edit(chat, msgId, "✅ <b>Смена куплена!</b>\n\n" + text, kb);
+  return edit(chat, msgId, `✅ <b>Смена включена</b> (${esc(offer.label)}).\n\n` + text, kb);
+}
+
+async function ensureBotSettings() {
+  if (settings) return;
+  const { data, error } = await sb.rpc("i2_bot_settings").single();
+  if (error || !data) throw new Error("not configured");
+  settings = data as { token: string; webhook_secret: string };
+}
+
+function taskSecretOk(secret: string): boolean {
+  const billing = Deno.env.get("INTERCITY2_BILLING_SECRET") || "";
+  const webhook = settings?.webhook_secret || "";
+  return !!secret && (secret === billing || (!!webhook && secret === webhook));
+}
+
+async function processShiftReport() {
+  const p = await park();
+  if (!p) throw new Error("no park");
+  const text = await buildShiftReport(sb, p.id, 12);
+  const ids = await listStaffTelegramIds(sb);
+  for (const chatId of ids) {
+    try {
+      await send(chatId, text);
+    } catch (e) {
+      console.error("shift report send:", chatId, e);
+    }
+  }
+  return { staff: ids.length };
 }
 
 // ---------- HTTP ----------
 
 Deno.serve(async (req) => {
   const url = new URL(req.url);
+  const task = url.searchParams.get("task");
 
-  // Ежемесячные списания VPN (cron / ручной вызов с секретом), без setWebhook.
-  if (url.searchParams.get("task") === "vpn_billing") {
-    const secret = req.headers.get("x-i2-secret") || "";
-    const expected = Deno.env.get("INTERCITY2_BILLING_SECRET") || "";
-    if (!expected || secret !== expected) return new Response("forbidden", { status: 403 });
+  // Внутренние задачи (cron / ручной вызов): vpn_billing, shift_report.
+  if (task === "vpn_billing" || task === "shift_report") {
     try {
-      if (!settings) {
-        const { data, error } = await sb.rpc("i2_bot_settings").single();
-        if (!error && data) settings = data as { token: string; webhook_secret: string };
+      await ensureBotSettings();
+    } catch {
+      return new Response("not configured", { status: 500 });
+    }
+    const secret = req.headers.get("x-i2-secret") || "";
+    if (!taskSecretOk(secret)) return new Response("forbidden", { status: 403 });
+    try {
+      if (task === "vpn_billing") {
+        const p = await park();
+        if (!p) return new Response("no park", { status: 500 });
+        await processVpnBilling(p);
+        return new Response("ok");
       }
-      const p = await park();
-      if (!p) return new Response("no park", { status: 500 });
-      await processVpnBilling(p);
-      return new Response("ok");
+      const result = await processShiftReport();
+      return new Response(JSON.stringify({ ok: true, ...result }), {
+        headers: { "Content-Type": "application/json" },
+      });
     } catch (e) {
-      console.error("vpn_billing:", e);
+      console.error(`${task}:`, e);
       return new Response("error", { status: 500 });
     }
   }
 
-  if (!settings) {
-    const { data, error } = await sb.rpc("i2_bot_settings").single();
-    if (error || !data) return new Response("not configured", { status: 500 });
-    settings = data as { token: string; webhook_secret: string };
+  try {
+    await ensureBotSettings();
+  } catch {
+    return new Response("not configured", { status: 500 });
   }
-  if (req.headers.get("x-telegram-bot-api-secret-token") !== settings.webhook_secret) {
+  if (req.headers.get("x-telegram-bot-api-secret-token") !== settings!.webhook_secret) {
     return new Response("forbidden", { status: 403 });
   }
   try {
