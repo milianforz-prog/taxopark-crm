@@ -522,6 +522,39 @@ async function chargeDriver(p: Park, d: Driver, amount: number, description: str
   }, { "X-Idempotency-Token": idempotency.replace(/-/g, "").slice(0, 32) });
 }
 
+/** Показать подтверждение оплаты VPN (без списания). */
+async function askVpnPaymentConfirm(chat: number, p: Park, d: Driver, link: Link) {
+  const contract = await getContract(d.id);
+  if (!unlocked(link, contract)) {
+    return send(chat, "🔒 VPN для новых водителей доступен после статуса договора «подписан».", driverKb(false));
+  }
+  const vpn = await getVpn(d.id);
+  if (vpn?.status === "active" && vpn.access_uri) {
+    return sendVpnKey(chat, vpn.access_uri);
+  }
+
+  d = await refresh(p, d);
+  if (d.balance < VPN_PRICE) {
+    return send(chat,
+      `❌ Недостаточно средств для VPN: нужно ${money(VPN_PRICE)}, на балансе ${money(d.balance)}.`,
+      driverKb(false));
+  }
+
+  return send(chat,
+    `🔐 <b>Подтверждение платежа VPN</b>\n\n` +
+    `С баланса Яндекс Про будет списано <b>${money(VPN_PRICE)}</b> за первый месяц.\n` +
+    `На балансе сейчас: <b>${money(d.balance)}</b>\n` +
+    `После списания: <b>${money(d.balance - VPN_PRICE)}</b>\n\n` +
+    `Далее — автопродление раз в ~30 дней. При нехватке средств доступ отключится.\n\n` +
+    `Подтверждаете оплату?`,
+    {
+      inline_keyboard: [
+        [btn(`✅ Оплатить ${money(VPN_PRICE)}`, "VOK"), btn("❌ Отмена", "R")],
+      ],
+    });
+}
+
+/** После подтверждения: создать ключ, списать, отправить чек и ключ. */
 async function issueVpn(chat: number, tgId: number, p: Park, d: Driver, link: Link) {
   const contract = await getContract(d.id);
   if (!unlocked(link, contract)) {
@@ -583,6 +616,7 @@ async function issueVpn(chat: number, tgId: number, p: Park, d: Driver, link: Li
   }
 
   const next = new Date(now.getTime() + 30 * 86400_000);
+  const balAfter = d.balance - VPN_PRICE;
   await sb.from("i2_vpn").update({
     status: "active",
     started_at: now.toISOString(),
@@ -590,16 +624,23 @@ async function issueVpn(chat: number, tgId: number, p: Park, d: Driver, link: Li
     next_charge_at: next.toISOString(),
     disabled_reason: null,
   }).eq("id", row.id);
-  await sb.from("drivers").update({ balance: d.balance - VPN_PRICE }).eq("id", d.id);
+  await sb.from("drivers").update({ balance: balAfter }).eq("id", d.id);
 
   const stubNote = creds.provider === "stub"
     ? "\n\n⚠️ Сейчас включена заглушка VPN (нет панели в env). Ключ тестовый, в клиент не подключайте."
     : "";
+
   await send(chat,
-    `✅ VPN подключён · списано ${money(VPN_PRICE)}.\n` +
-    `Следующее списание через ~30 дней. При нехватке баланса доступ отключится.` +
-    stubNote,
+    `💳 <b>Платёж подтверждён</b>\n\n` +
+    `Услуга: VPN Интерсити 2 (1 месяц)\n` +
+    `Списано: <b>${money(VPN_PRICE)}</b>\n` +
+    `Баланс после оплаты: <b>${money(balAfter)}</b>\n` +
+    `Следующее списание: ${fmt(next.toISOString())}`,
     driverKb(false));
+
+  await send(chat,
+    `✅ VPN подключён.` +
+    stubNote);
   await sendVpnKey(chat, creds.accessUri);
 }
 
@@ -1132,7 +1173,7 @@ async function onMessage(msg: any) {
     return startContract(chat, tgId, d);
   }
   if (msg.text === BTN_VPN || msg.text === "/vpn") {
-    return issueVpn(chat, tgId, parkOk, d, link);
+    return askVpnPaymentConfirm(chat, parkOk, d, link);
   }
   if (msg.text === BTN_DRIVER) {
     await send(chat, "Кабинет водителя 👇", driverKb(!!staff));
@@ -1466,13 +1507,17 @@ async function onCallback(cq: any) {
     return finishContract(chat, cq.from.id, d, dialog.payload);
   }
 
-  if (data === "V" || data === "VSHOW") {
+  if (data === "V" || data === "VSHOW" || data === "VOK") {
     await answer(cq.id);
     if (data === "VSHOW") {
       const vpn = await getVpn(d.id);
       if (vpn?.access_uri) return sendVpnKey(chat, vpn.access_uri);
       return send(chat, "Ключ не найден. Нажмите «Получить VPN».", driverKb(!!staff));
     }
+    if (data === "V") {
+      return askVpnPaymentConfirm(chat, p, d, link);
+    }
+    // VOK — подтвердили оплату
     return issueVpn(chat, cq.from.id, p, d, link);
   }
 
