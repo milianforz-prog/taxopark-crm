@@ -1,0 +1,841 @@
+// Telegram-бот парка «Интерсити 2» (отдельный от driver-bot).
+// Смена · регистрация с трудовым договором · VPN 500 ₽/мес.
+// Деплой/setWebhook не входят в эту задачу — только код.
+import { createClient } from "jsr:@supabase/supabase-js@2";
+import { defaultContractDates, type ContractFields } from "./contract/employer.ts";
+import { generateContractFiles } from "./contract/generate.ts";
+import { createVpnIssuer } from "./vpn/index.ts";
+
+const FLEET = "https://fleet-api.taxi.yandex.net";
+const MIN_DAYS = 6;
+const VPN_PRICE = 500;
+const TZ = "Europe/Moscow";
+
+const sb = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!, {
+  auth: { persistSession: false },
+});
+
+type Park = { id: string; name: string; fleet_park_id: string; client_id: string; api_key: string };
+type Driver = {
+  id: string; park_id: string; last_name: string | null; first_name: string | null; middle_name: string | null;
+  phone: string | null; work_status: string | null; current_status: string | null; balance: number;
+  car: string | null; car_number: string | null; hire_date: string | null;
+};
+type Shift = { id: string; price: number; status: string; started_at: string; min_end_at: string };
+type Link = { telegram_id: number; driver_id: string; phone: string; is_existing: boolean };
+type Contract = {
+  id: string; driver_id: string; status: "requested" | "issued" | "signed";
+  full_name: string | null;
+};
+type VpnRow = {
+  id: string; driver_id: string; status: string; access_uri: string | null;
+  provider_user_id: string | null; provider: string; price: number;
+  next_charge_at: string | null; disabled_reason: string | null;
+};
+type Btn = { text: string; callback_data: string };
+
+let settings: { token: string; webhook_secret: string } | null = null;
+const vpnIssuer = createVpnIssuer();
+
+// ---------- Telegram ----------
+
+async function tg(method: string, params: Record<string, unknown>) {
+  const res = await fetch(`https://api.telegram.org/bot${settings!.token}/${method}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(params),
+  });
+  const data = await res.json();
+  if (!data.ok && !String(data.description).includes("message is not modified")) {
+    console.error(`telegram ${method}:`, data.description);
+  }
+  return data;
+}
+
+async function tgForm(method: string, form: FormData) {
+  const res = await fetch(`https://api.telegram.org/bot${settings!.token}/${method}`, {
+    method: "POST",
+    body: form,
+  });
+  return res.json();
+}
+
+const send = (chat: number, text: string, markup?: unknown) =>
+  tg("sendMessage", { chat_id: chat, text, parse_mode: "HTML", disable_web_page_preview: true, reply_markup: markup });
+
+const edit = (chat: number, msg: number, text: string, kb: Btn[][]) =>
+  tg("editMessageText", {
+    chat_id: chat, message_id: msg, text, parse_mode: "HTML", disable_web_page_preview: true,
+    reply_markup: { inline_keyboard: kb },
+  });
+
+const answer = (id: string, text = "", alert = false) =>
+  tg("answerCallbackQuery", { callback_query_id: id, text, show_alert: alert });
+
+const btn = (text: string, data: string): Btn => ({ text, callback_data: data });
+
+const BTN_CABINET = "👤 Кабинет";
+const BTN_CONTRACT = "📄 Трудовой договор";
+const BTN_VPN = "🔐 Получить VPN";
+const BTN_LOGOUT = "🚪 Выйти";
+const MAIN_KB = {
+  keyboard: [
+    [{ text: BTN_CABINET }, { text: BTN_CONTRACT }],
+    [{ text: BTN_VPN }, { text: BTN_LOGOUT }],
+  ],
+  resize_keyboard: true,
+  is_persistent: true,
+};
+const PHONE_KB = {
+  keyboard: [[{ text: "📱 Отправить номер телефона", request_contact: true }]],
+  resize_keyboard: true,
+  one_time_keyboard: true,
+};
+
+const esc = (s: unknown) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+const money = (x: number) => (x < 0 ? "−" : "") + Math.abs(Math.round(x)).toLocaleString("ru-RU").replace(/,/g, " ") + " ₽";
+const fmt = (iso: string) =>
+  new Intl.DateTimeFormat("ru-RU", { timeZone: TZ, day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })
+    .format(new Date(iso)).replace(",", "");
+const fullName = (d: Driver) => [d.last_name, d.first_name, d.middle_name].filter(Boolean).join(" ") || "Водитель";
+const STATUS: Record<string, string> = { free: "🟢 свободен", busy: "🟡 занят", in_order: "🚖 на заказе", offline: "⚫ офлайн" };
+const CONTRACT_STATUS: Record<string, string> = {
+  requested: "запрошен",
+  issued: "выдан",
+  signed: "подписан",
+};
+
+// ---------- данные ----------
+
+async function park(): Promise<Park | null> {
+  const { data, error } = await sb.rpc("i2_bot_park");
+  if (error) throw error;
+  const row = Array.isArray(data) ? data[0] : data;
+  return row ?? null;
+}
+
+async function fleet(p: Park, path: string, body: unknown, extra: Record<string, string> = {}) {
+  const res = await fetch(FLEET + path, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json", "Accept-Language": "ru",
+      "X-Client-ID": p.client_id, "X-API-Key": p.api_key, "X-Park-ID": p.fleet_park_id, ...extra,
+    },
+    body: JSON.stringify(body),
+  });
+  const text = await res.text();
+  if (!res.ok) throw new Error(`Fleet HTTP ${res.status}: ${text.slice(0, 300)}`);
+  return text ? JSON.parse(text) : {};
+}
+
+async function refresh(p: Park, d: Driver): Promise<Driver> {
+  try {
+    const resp = await fleet(p, "/v1/parks/driver-profiles/list", {
+      query: { park: { id: p.fleet_park_id, driver_profile: { id: [d.id] } } },
+      fields: { account: ["balance"], driver_profile: ["id", "work_status"], current_status: ["status"] },
+      limit: 1,
+    });
+    const item = resp.driver_profiles?.[0];
+    if (!item) return d;
+    const fresh = {
+      ...d,
+      balance: Number(item.accounts?.[0]?.balance ?? d.balance),
+      work_status: item.driver_profile?.work_status ?? d.work_status,
+      current_status: item.current_status?.status ?? d.current_status,
+    };
+    await sb.from("drivers").update({
+      balance: fresh.balance, work_status: fresh.work_status, current_status: fresh.current_status,
+    }).eq("id", d.id);
+    return fresh;
+  } catch (e) {
+    console.error("refresh:", e);
+    return d;
+  }
+}
+
+async function getLink(tgId: number): Promise<Link | null> {
+  const { data } = await sb.from("i2_telegram").select("*").eq("telegram_id", tgId).maybeSingle();
+  return data as Link | null;
+}
+
+async function linkedDriver(tgId: number): Promise<{ link: Link; driver: Driver } | null> {
+  const link = await getLink(tgId);
+  if (!link) return null;
+  const { data: d } = await sb.from("drivers").select("*").eq("id", link.driver_id).maybeSingle();
+  const digits = (s: string | null) => (s || "").replace(/\D/g, "").slice(-10);
+  if (!d || d.work_status === "fired" || digits(d.phone) !== digits(link.phone)) {
+    await sb.from("i2_telegram").delete().eq("telegram_id", tgId);
+    return null;
+  }
+  return { link, driver: { ...d, balance: Number(d.balance) } };
+}
+
+async function getContract(driverId: string): Promise<Contract | null> {
+  const { data } = await sb.from("i2_contracts").select("id, driver_id, status, full_name").eq("driver_id", driverId).maybeSingle();
+  return data as Contract | null;
+}
+
+async function getVpn(driverId: string): Promise<VpnRow | null> {
+  const { data } = await sb.from("i2_vpn").select("*").eq("driver_id", driverId).maybeSingle();
+  return data ? { ...data, price: Number(data.price) } as VpnRow : null;
+}
+
+async function activeShift(driverId: string): Promise<Shift | null> {
+  const { data } = await sb.from("shifts").select("*").eq("driver_id", driverId).eq("status", "active").maybeSingle();
+  return data ? { ...data, price: Number(data.price) } : null;
+}
+
+async function shiftPrice(driverId: string): Promise<number | null> {
+  const { data } = await sb.from("shift_prices").select("price").eq("driver_id", driverId).maybeSingle();
+  return data ? Number(data.price) : null;
+}
+
+function unlocked(link: Link, contract: Contract | null): boolean {
+  return link.is_existing || contract?.status === "signed";
+}
+
+async function clearDialog(tgId: number) {
+  await sb.from("i2_dialog").delete().eq("telegram_id", tgId);
+}
+
+async function setDialog(tgId: number, step: string, payload: Record<string, unknown> = {}) {
+  await sb.from("i2_dialog").upsert({
+    telegram_id: tgId, step, payload, updated_at: new Date().toISOString(),
+  });
+}
+
+async function getDialog(tgId: number): Promise<{ step: string; payload: Record<string, unknown> } | null> {
+  const { data } = await sb.from("i2_dialog").select("step, payload").eq("telegram_id", tgId).maybeSingle();
+  return data as { step: string; payload: Record<string, unknown> } | null;
+}
+
+// ---------- экраны ----------
+
+async function cabinet(p: Park, d: Driver, link: Link): Promise<[string, Btn[][]]> {
+  const [shift, price, contract, vpn] = await Promise.all([
+    activeShift(d.id), shiftPrice(d.id), getContract(d.id), getVpn(d.id),
+  ]);
+  const ok = unlocked(link, contract);
+  const lines = [
+    `🚕 <b>Интерсити 2</b>`,
+    `👤 <b>${esc(fullName(d))}</b>`,
+    "",
+    `${d.balance < 0 ? "🔴" : "🟢"} Баланс: <b>${money(d.balance)}</b>`,
+    `🚗 ${esc([d.car, d.car_number].filter(Boolean).join(" · ") || "—")}`,
+    `📍 Сейчас: ${STATUS[d.current_status || "offline"] || STATUS.offline}`,
+    "",
+    link.is_existing
+      ? "✅ Водитель парка (договор для смены/VPN не обязателен)"
+      : `📄 Договор: <b>${contract ? CONTRACT_STATUS[contract.status] : "не оформлен"}</b>`,
+    "",
+  ];
+  const kb: Btn[][] = [];
+
+  if (!ok) {
+    lines.push("🔒 Смена и VPN откроются после статуса договора «подписан».");
+    kb.push([btn("📄 Оформить договор", "C")]);
+  } else {
+    if (shift) {
+      const days = Math.floor((Date.now() - Date.parse(shift.started_at)) / 86400_000) + 1;
+      lines.push(`🕐 <b>Смена активна</b> · оплачено ${money(shift.price)}`);
+      lines.push(`📅 С ${fmt(shift.started_at)} · ${days}-й день`);
+      lines.push(Date.now() >= Date.parse(shift.min_end_at)
+        ? "✅ Смену можно отключить"
+        : `🔒 Отключить можно с <b>${fmt(shift.min_end_at)}</b>`);
+      kb.push([btn("⛔ Отключить смену", "X")]);
+    } else {
+      lines.push("🕐 Смена не подключена");
+      lines.push(price ? `💳 Стоимость смены: <b>${money(price)}</b>` : "💳 Стоимость смены не назначена — спросите диспетчера");
+      if (price) kb.push([btn(`🛒 Купить смену · ${money(price)}`, "B")]);
+    }
+    lines.push("");
+    if (vpn?.status === "active") {
+      lines.push(`🔐 VPN активен · ${money(vpn.price)}/мес`);
+      if (vpn.next_charge_at) lines.push(`📅 Следующее списание: ${fmt(vpn.next_charge_at)}`);
+      kb.push([btn("🔐 Показать ключ VPN", "VSHOW")]);
+    } else if (vpn?.status === "disabled") {
+      lines.push(`🔐 VPN отключён: ${esc(vpn.disabled_reason || "недостаточно средств")}`);
+      kb.push([btn("🔐 Получить VPN", "V")]);
+    } else {
+      lines.push(`🔐 VPN не подключён · ${money(VPN_PRICE)}/мес`);
+      kb.push([btn("🔐 Получить VPN", "V")]);
+    }
+  }
+  kb.push([btn("🔄 Обновить", "R")]);
+  return [lines.join("\n"), kb];
+}
+
+// ---------- регистрация / договор ----------
+
+const FIELD_STEPS: { key: keyof ContractFields; prompt: string }[] = [
+  { key: "full_name", prompt: "Введите <b>ФИО</b> полностью:" },
+  { key: "citizenship", prompt: "Укажите <b>гражданство</b> (например, КИРГИЗИЯ / РФ):" },
+  { key: "birth_date", prompt: "Дата рождения в формате <b>ДД.ММ.ГГГГ</b>:" },
+  { key: "passport_number", prompt: "Серия и номер <b>паспорта</b>:" },
+  { key: "passport_issued_at", prompt: "Дата выдачи паспорта <b>ДД.ММ.ГГГГ</b>:" },
+  { key: "passport_expires_at", prompt: "Срок действия паспорта <b>ДД.ММ.ГГГГ</b>:" },
+  { key: "passport_issuer", prompt: "Кем выдан паспорт:" },
+  { key: "birth_place", prompt: "Место рождения:" },
+  { key: "inn", prompt: "<b>ИНН</b>:" },
+  { key: "snils", prompt: "<b>СНИЛС</b>:" },
+  { key: "address", prompt: "Адрес учёта / проживания:" },
+];
+
+function parseRuDate(text: string): string | null {
+  const m = text.trim().match(/^(\d{1,2})[./](\d{1,2})[./](\d{4})$/);
+  if (!m) return null;
+  const d = Number(m[1]), mo = Number(m[2]), y = Number(m[3]);
+  if (mo < 1 || mo > 12 || d < 1 || d > 31) return null;
+  return `${y}-${String(mo).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+}
+
+async function startContract(chat: number, tgId: number, d: Driver) {
+  const existing = await getContract(d.id);
+  if (existing?.status === "signed") {
+    return send(chat, `✅ Договор уже <b>подписан</b> (${esc(existing.full_name || "")}).`, MAIN_KB);
+  }
+  if (existing?.status === "issued") {
+    return send(chat,
+      `📄 Договор <b>выдан</b>. Подпишите бумажный экземпляр в парке.\n` +
+      `Статус «подписан» ставит диспетчер — после этого откроются смена и VPN.`,
+      MAIN_KB);
+  }
+  const dates = defaultContractDates();
+  await sb.from("i2_contracts").upsert({
+    driver_id: d.id,
+    telegram_id: tgId,
+    status: "requested",
+    salary: 40000,
+    employer_name: "ООО «АВТОСИЛА»",
+    contract_start: dates.contract_start,
+    contract_end: dates.contract_end,
+    requested_at: new Date().toISOString(),
+  }, { onConflict: "driver_id" });
+  await setDialog(tgId, "f0", { ...dates });
+  await send(chat,
+    "📄 <b>Трудовой договор</b>\n\n" +
+    "Работодатель: <b>ООО «АВТОСИЛА»</b>\n" +
+    "Должность: водитель такси · оклад <b>40 000 ₽</b> · срок <b>1 год</b>\n\n" +
+    "Заполните данные по шагам. " + FIELD_STEPS[0].prompt,
+    { remove_keyboard: true });
+}
+
+async function finishContract(chat: number, tgId: number, d: Driver, payload: Record<string, unknown>) {
+  const dates = defaultContractDates();
+  const fields: ContractFields = {
+    full_name: String(payload.full_name || ""),
+    citizenship: String(payload.citizenship || ""),
+    birth_date: String(payload.birth_date || ""),
+    passport_number: String(payload.passport_number || ""),
+    passport_issued_at: String(payload.passport_issued_at || ""),
+    passport_expires_at: String(payload.passport_expires_at || ""),
+    passport_issuer: String(payload.passport_issuer || ""),
+    birth_place: String(payload.birth_place || ""),
+    inn: String(payload.inn || ""),
+    snils: String(payload.snils || ""),
+    address: String(payload.address || ""),
+    contract_start: String(payload.contract_start || dates.contract_start),
+    contract_end: String(payload.contract_end || dates.contract_end),
+  };
+  await send(chat, "⏳ Формирую договор (Word, PDF и картинка)…");
+  const files = await generateContractFiles(fields);
+  const now = new Date().toISOString();
+  await sb.from("i2_contracts").upsert({
+    driver_id: d.id,
+    telegram_id: tgId,
+    status: "issued",
+    ...fields,
+    salary: 40000,
+    employer_name: "ООО «АВТОСИЛА»",
+    issued_at: now,
+  }, { onConflict: "driver_id" });
+  await clearDialog(tgId);
+
+  const asBlobPart = (u: Uint8Array) =>
+    u.buffer.slice(u.byteOffset, u.byteOffset + u.byteLength) as ArrayBuffer;
+
+  const photo = new FormData();
+  photo.append("chat_id", String(chat));
+  photo.append("caption", `📄 Трудовой договор — ${fields.full_name}\nСтатус: выдан`);
+  photo.append("photo", new Blob([asBlobPart(files.png)], { type: "image/png" }), `${files.fileBase}.png`);
+  await tgForm("sendPhoto", photo);
+
+  const docx = new FormData();
+  docx.append("chat_id", String(chat));
+  docx.append("document", new Blob([asBlobPart(files.docx)], {
+    type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  }), `${files.fileBase}.docx`);
+  await tgForm("sendDocument", docx);
+
+  const pdf = new FormData();
+  pdf.append("chat_id", String(chat));
+  pdf.append("document", new Blob([asBlobPart(files.pdf)], { type: "application/pdf" }), `${files.fileBase}.pdf`);
+  await tgForm("sendDocument", pdf);
+
+  await send(chat,
+    "✅ Договор <b>выдан</b>.\n\n" +
+    "Подпись и печать в боте не ставятся. Распечатайте/сохраните файлы и подпишите в парке.\n" +
+    "Когда диспетчер отметит статус «подписан», откроются смена и VPN.",
+    MAIN_KB);
+}
+
+// ---------- VPN ----------
+
+async function chargeDriver(p: Park, d: Driver, amount: number, description: string, idempotency: string) {
+  await fleet(p, "/v2/parks/driver-profiles/transactions", {
+    park_id: p.fleet_park_id,
+    driver_profile_id: d.id,
+    amount: (-amount).toFixed(2),
+    category_id: "partner_service_manual",
+    description,
+  }, { "X-Idempotency-Token": idempotency.replace(/-/g, "").slice(0, 32) });
+}
+
+async function issueVpn(chat: number, tgId: number, p: Park, d: Driver, link: Link) {
+  const contract = await getContract(d.id);
+  if (!unlocked(link, contract)) {
+    return send(chat, "🔒 VPN для новых водителей доступен после статуса договора «подписан».", MAIN_KB);
+  }
+  let vpn = await getVpn(d.id);
+  if (vpn?.status === "active" && vpn.access_uri) {
+    return sendVpnKey(chat, vpn.access_uri);
+  }
+
+  d = await refresh(p, d);
+  if (d.balance < VPN_PRICE) {
+    return send(chat,
+      `❌ Недостаточно средств для VPN: нужно ${money(VPN_PRICE)}, на балансе ${money(d.balance)}.`,
+      MAIN_KB);
+  }
+
+  await send(chat, "⏳ Выдаю VPN-ключ и списываю первый месяц…");
+  let creds;
+  try {
+    creds = await vpnIssuer.createUser({
+      driverId: d.id,
+      telegramId: tgId,
+      displayName: fullName(d),
+    });
+  } catch (e) {
+    console.error("vpn create:", e);
+    return send(chat, "❌ Не удалось создать VPN-ключ. Попробуйте позже или обратитесь к диспетчеру.", MAIN_KB);
+  }
+
+  const { data: row, error } = await sb.from("i2_vpn").upsert({
+    driver_id: d.id,
+    telegram_id: tgId,
+    status: "pending",
+    provider: creds.provider,
+    provider_user_id: creds.providerUserId,
+    access_uri: creds.accessUri,
+    price: VPN_PRICE,
+    disabled_reason: null,
+  }, { onConflict: "driver_id" }).select().single();
+  if (error || !row) {
+    return send(chat, "❌ Ошибка записи VPN. Попробуйте позже.", MAIN_KB);
+  }
+
+  const now = new Date();
+  try {
+    await chargeDriver(
+      p, d, VPN_PRICE,
+      `VPN Интерсити 2 (бот), ${fmt(now.toISOString())}`,
+      row.id,
+    );
+  } catch (e) {
+    console.error("vpn charge:", e);
+    try { await vpnIssuer.disableUser(creds.providerUserId); } catch { /* ignore */ }
+    await sb.from("i2_vpn").update({
+      status: "disabled", disabled_reason: "списание не прошло",
+    }).eq("id", row.id);
+    return send(chat, "❌ Не удалось списать оплату VPN. Ключ не активирован.", MAIN_KB);
+  }
+
+  const next = new Date(now.getTime() + 30 * 86400_000);
+  await sb.from("i2_vpn").update({
+    status: "active",
+    started_at: now.toISOString(),
+    last_charged_at: now.toISOString(),
+    next_charge_at: next.toISOString(),
+    disabled_reason: null,
+  }).eq("id", row.id);
+  await sb.from("drivers").update({ balance: d.balance - VPN_PRICE }).eq("id", d.id);
+
+  const stubNote = creds.provider === "stub"
+    ? "\n\n⚠️ Сейчас включена заглушка VPN (нет панели в env). Ключ тестовый, в клиент не подключайте."
+    : "";
+  await send(chat,
+    `✅ VPN подключён · списано ${money(VPN_PRICE)}.\n` +
+    `Следующее списание через ~30 дней. При нехватке баланса доступ отключится.` +
+    stubNote,
+    MAIN_KB);
+  await sendVpnKey(chat, creds.accessUri);
+}
+
+async function sendVpnKey(chat: number, uri: string) {
+  await send(chat,
+    "🔐 <b>Ваш ключ (Hiddify / VLESS)</b>\n\n" +
+    "Импортируйте в Happ, v2rayNG, Hiddify или похожий клиент:\n\n" +
+    `<code>${esc(uri)}</code>`);
+}
+
+async function processVpnBilling(p: Park) {
+  const now = new Date().toISOString();
+  const { data: due } = await sb.from("i2_vpn")
+    .select("*")
+    .eq("status", "active")
+    .lte("next_charge_at", now)
+    .limit(50);
+  for (const row of due || []) {
+    const { data: d0 } = await sb.from("drivers").select("*").eq("id", row.driver_id).maybeSingle();
+    if (!d0) continue;
+    let d = { ...d0, balance: Number(d0.balance) } as Driver;
+    d = await refresh(p, d);
+    const price = Number(row.price) || VPN_PRICE;
+    if (d.balance < price) {
+      try {
+        if (row.provider_user_id) await vpnIssuer.disableUser(row.provider_user_id);
+      } catch (e) {
+        console.error("vpn disable:", e);
+      }
+      await sb.from("i2_vpn").update({
+        status: "disabled",
+        disabled_reason: `недостаточно средств на балансе (${money(d.balance)}), нужно ${money(price)}`,
+      }).eq("id", row.id);
+      if (row.telegram_id) {
+        await send(Number(row.telegram_id),
+          `🔐 VPN отключён: на балансе ${money(d.balance)}, нужно ${money(price)} для продления.`);
+      }
+      continue;
+    }
+    const idem = `${row.id}${String(row.next_charge_at || "").slice(0, 10)}`.replace(/-/g, "").slice(0, 32);
+    try {
+      await chargeDriver(p, d, price, `VPN Интерсити 2 (ежемесячно), ${fmt(now)}`, idem);
+    } catch (e) {
+      console.error("vpn rebill:", e);
+      try {
+        if (row.provider_user_id) await vpnIssuer.disableUser(row.provider_user_id);
+      } catch { /* ignore */ }
+      await sb.from("i2_vpn").update({
+        status: "disabled", disabled_reason: "ошибка списания",
+      }).eq("id", row.id);
+      continue;
+    }
+    const next = new Date(Date.now() + 30 * 86400_000).toISOString();
+    await sb.from("i2_vpn").update({
+      last_charged_at: now, next_charge_at: next,
+    }).eq("id", row.id);
+    await sb.from("drivers").update({ balance: d.balance - price }).eq("id", d.id);
+  }
+}
+
+// ---------- обработка ----------
+
+async function askPhone(chat: number) {
+  await send(chat,
+    "👋 <b>Бот парка «Интерсити 2»</b>\n\n" +
+    "Смена, трудовой договор и VPN — в одном боте.\n" +
+    "Нажмите кнопку ниже и отправьте <b>свой</b> номер телефона из профиля Яндекс Про.",
+    PHONE_KB);
+}
+
+async function onMessage(msg: any) {
+  if (msg.chat?.type !== "private") return;
+  const chat = msg.chat.id as number;
+  const tgId = msg.from.id as number;
+
+  if (msg.contact) {
+    if (msg.contact.user_id !== tgId) {
+      await send(chat, "⛔ Отправьте <b>свой</b> номер кнопкой «📱 Отправить номер телефона».", PHONE_KB);
+      return;
+    }
+    const phone = String(msg.contact.phone_number || "");
+    const p = await park();
+    if (!p) {
+      await send(chat, "Парк «Интерсити 2» пока не настроен в CRM. Обратитесь к диспетчеру.");
+      return;
+    }
+    const { data } = await sb.rpc("i2_bot_find", { p_phone: phone });
+    const found = ((data || []) as Driver[]).sort((a, b) =>
+      Number(b.work_status === "working") - Number(a.work_status === "working"));
+    if (!found.length) {
+      await send(chat,
+        `😔 Номер <b>${esc(phone)}</b> не найден в парке «Интерсити 2».\n\n` +
+        "Проверьте номер или обратитесь в парк — без профиля дальше пройти нельзя.",
+        PHONE_KB);
+      return;
+    }
+    const d = { ...found[0], balance: Number(found[0].balance) };
+    const isExisting = d.work_status === "working";
+    await sb.from("i2_telegram").upsert({
+      telegram_id: tgId, driver_id: d.id, phone, is_existing: isExisting, linked_at: new Date().toISOString(),
+    });
+    await clearDialog(tgId);
+    await send(chat,
+      `✅ Привязали к профилю в «Интерсити 2», <b>${esc(d.first_name || fullName(d))}</b>.\n` +
+      (isExisting
+        ? "Вы уже работаете в парке — смена и VPN доступны."
+        : "Для смены и VPN оформите трудовой договор (кнопка «📄 Трудовой договор»)."),
+      MAIN_KB);
+    const link = { telegram_id: tgId, driver_id: d.id, phone, is_existing: isExisting };
+    const [text, kb] = await cabinet(p, await refresh(p, d), link);
+    await send(chat, text, { inline_keyboard: kb });
+    return;
+  }
+
+  const linked = await linkedDriver(tgId);
+  if (!linked) return askPhone(chat);
+  const { link, driver: d0 } = linked;
+  const p = await park();
+  if (!p || p.id !== d0.park_id) {
+    // водитель должен быть именно в Интерсити 2
+    if (!p) return send(chat, "Парк временно недоступен.");
+  }
+  const parkOk = p!;
+  let d = d0;
+
+  const dialog = await getDialog(tgId);
+  if (dialog?.step?.startsWith("f") && msg.text && !msg.text.startsWith("/")) {
+    const idx = Number(dialog.step.slice(1));
+    const step = FIELD_STEPS[idx];
+    if (!step) {
+      await clearDialog(tgId);
+      return send(chat, "Сессия регистрации сброшена. Нажмите «📄 Трудовой договор».", MAIN_KB);
+    }
+    let value = String(msg.text).trim();
+    if (step.key.endsWith("_date") || step.key.includes("issued") || step.key.includes("expires") || step.key === "birth_date") {
+      const iso = parseRuDate(value);
+      if (!iso) {
+        await send(chat, "Не понял дату. Введите в формате <b>ДД.ММ.ГГГГ</b>.");
+        return;
+      }
+      value = iso;
+    }
+    const payload = { ...dialog.payload, [step.key]: value };
+    const next = idx + 1;
+    if (next < FIELD_STEPS.length) {
+      await setDialog(tgId, `f${next}`, payload);
+      await send(chat, `✅ Сохранил.\n\n${FIELD_STEPS[next].prompt}`);
+      return;
+    }
+    // подтверждение
+    await setDialog(tgId, "confirm", payload);
+    const dates = defaultContractDates();
+    await send(chat,
+      "Проверьте данные:\n\n" +
+      `ФИО: <b>${esc(payload.full_name)}</b>\n` +
+      `Гражданство: ${esc(payload.citizenship)}\n` +
+      `Дата рождения: ${esc(payload.birth_date)}\n` +
+      `Паспорт: ${esc(payload.passport_number)}\n` +
+      `ИНН: ${esc(payload.inn)} · СНИЛС: ${esc(payload.snils)}\n` +
+      `Адрес: ${esc(payload.address)}\n` +
+      `Срок договора: ${esc(payload.contract_start || dates.contract_start)} — ${esc(payload.contract_end || dates.contract_end)}\n` +
+      `Работодатель: ООО «АВТОСИЛА» · оклад 40 000 ₽`,
+      { inline_keyboard: [[btn("✅ Сформировать договор", "COK"), btn("❌ Заново", "C")]] });
+    return;
+  }
+
+  if (msg.text === BTN_LOGOUT) {
+    await sb.from("i2_telegram").delete().eq("telegram_id", tgId);
+    await clearDialog(tgId);
+    await send(chat, "👋 Вы вышли.", { remove_keyboard: true });
+    return askPhone(chat);
+  }
+  if (msg.text === BTN_CONTRACT || msg.text === "/contract") {
+    return startContract(chat, tgId, d);
+  }
+  if (msg.text === BTN_VPN || msg.text === "/vpn") {
+    return issueVpn(chat, tgId, parkOk, d, link);
+  }
+
+  if (msg.text === "/start") {
+    await send(chat, "Главное меню бота «Интерсити 2» 👇", MAIN_KB);
+  }
+  d = await refresh(parkOk, d);
+  const [text, kb] = await cabinet(parkOk, d, link);
+  await send(chat, text, { inline_keyboard: kb });
+}
+
+async function onCallback(cq: any) {
+  const chat = cq.message.chat.id as number;
+  const msgId = cq.message.message_id as number;
+  const data = String(cq.data || "");
+  const linked = await linkedDriver(cq.from.id);
+  if (!linked) {
+    await answer(cq.id, "Войдите заново");
+    return askPhone(chat);
+  }
+  const { link } = linked;
+  let d = linked.driver;
+  const p = await park();
+  if (!p) return answer(cq.id, "Парк недоступен");
+
+  if (data === "R") {
+    await answer(cq.id, "🔄 Обновляю…");
+    d = await refresh(p, d);
+    const [text, kb] = await cabinet(p, d, link);
+    return edit(chat, msgId, text, kb);
+  }
+
+  if (data === "C") {
+    await answer(cq.id);
+    return startContract(chat, cq.from.id, d);
+  }
+
+  if (data === "COK") {
+    const dialog = await getDialog(cq.from.id);
+    await answer(cq.id);
+    if (!dialog || dialog.step !== "confirm") {
+      return send(chat, "Данные устарели. Начните договор заново.", MAIN_KB);
+    }
+    return finishContract(chat, cq.from.id, d, dialog.payload);
+  }
+
+  if (data === "V" || data === "VSHOW") {
+    await answer(cq.id);
+    if (data === "VSHOW") {
+      const vpn = await getVpn(d.id);
+      if (vpn?.access_uri) return sendVpnKey(chat, vpn.access_uri);
+      return send(chat, "Ключ не найден. Нажмите «Получить VPN».", MAIN_KB);
+    }
+    return issueVpn(chat, cq.from.id, p, d, link);
+  }
+
+  if (data === "B") {
+    const contract = await getContract(d.id);
+    if (!unlocked(link, contract)) {
+      return answer(cq.id, "Сначала нужен подписанный договор", true);
+    }
+    const price = await shiftPrice(d.id);
+    await answer(cq.id);
+    if (!price) return edit(chat, msgId, "💳 Стоимость смены не назначена — спросите диспетчера.", [[btn("⬅️ Назад", "R")]]);
+    d = await refresh(p, d);
+    const until = new Date(Date.now() + MIN_DAYS * 86400_000).toISOString();
+    return edit(chat, msgId,
+      `🛒 <b>Купить смену за ${money(price)}?</b>\n\n` +
+      `Списание — в парк «Интерсити 2».\n` +
+      `💰 Баланс: ${money(d.balance)} → ${money(d.balance - price)}\n` +
+      `🔒 Отключить не раньше чем через <b>${MIN_DAYS} дней</b> — с ${fmt(until)}.`,
+      [[btn("✅ Купить", "Y"), btn("❌ Отмена", "R")]]);
+  }
+
+  if (data === "Y") return buyShift(cq, p, d, link);
+
+  if (data === "X") {
+    const contract = await getContract(d.id);
+    if (!unlocked(link, contract)) return answer(cq.id, "Нет доступа к смене", true);
+    const shift = await activeShift(d.id);
+    if (!shift) {
+      await answer(cq.id, "Смена не подключена");
+    } else if (Date.now() < Date.parse(shift.min_end_at)) {
+      return answer(cq.id, `🔒 Отключить можно с ${fmt(shift.min_end_at)}`, true);
+    } else {
+      await answer(cq.id);
+      return edit(chat, msgId, "⛔ <b>Отключить смену?</b>\n\nДеньги за смену не возвращаются.",
+        [[btn("✅ Отключить", "XY"), btn("❌ Отмена", "R")]]);
+    }
+    const [text, kb] = await cabinet(p, d, link);
+    return edit(chat, msgId, text, kb);
+  }
+
+  if (data === "XY") {
+    const shift = await activeShift(d.id);
+    if (shift && Date.now() < Date.parse(shift.min_end_at)) {
+      return answer(cq.id, `🔒 Отключить можно с ${fmt(shift.min_end_at)}`, true);
+    }
+    if (shift) {
+      await sb.from("shifts").update({ status: "ended", ended_at: new Date().toISOString() }).eq("id", shift.id);
+    }
+    await answer(cq.id, "Смена отключена");
+    const [text, kb] = await cabinet(p, d, link);
+    return edit(chat, msgId, "✅ <b>Смена отключена.</b>\n\n" + text, kb);
+  }
+
+  await answer(cq.id);
+}
+
+async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
+  const chat = cq.message.chat.id as number;
+  const msgId = cq.message.message_id as number;
+  const contract = await getContract(d.id);
+  if (!unlocked(link, contract)) return answer(cq.id, "Нужен подписанный договор", true);
+  const price = await shiftPrice(d.id);
+  if (!price) return answer(cq.id, "Стоимость смены не назначена", true);
+  if (await activeShift(d.id)) {
+    await answer(cq.id, "Смена уже подключена");
+    const [text, kb] = await cabinet(p, d, link);
+    return edit(chat, msgId, text, kb);
+  }
+  d = await refresh(p, d);
+  if (d.balance < price) {
+    return answer(cq.id, `Недостаточно средств: ${money(d.balance)}, смена ${money(price)}.`, true);
+  }
+
+  const now = new Date();
+  const { data: shift, error } = await sb.from("shifts").insert({
+    driver_id: d.id, park_id: p.id, price, status: "pending", telegram_id: cq.from.id,
+    started_at: now.toISOString(), min_end_at: new Date(now.getTime() + MIN_DAYS * 86400_000).toISOString(),
+  }).select().single();
+  if (error) return answer(cq.id, "Покупка уже обрабатывается…");
+  await answer(cq.id, "⏳ Покупаю смену…");
+
+  try {
+    await chargeDriver(
+      p, d, price,
+      `Покупка смены Интерсити 2 (бот), ${fmt(now.toISOString())}`,
+      shift.id,
+    );
+  } catch (e) {
+    console.error("списание смены:", e);
+    await sb.from("shifts").update({ status: "failed", error: String(e).slice(0, 500) }).eq("id", shift.id);
+    return edit(chat, msgId, "❌ Не удалось оплатить смену.", [[btn("⬅️ В кабинет", "R")]]);
+  }
+  await sb.from("shifts").update({ status: "active" }).eq("id", shift.id);
+  d = { ...d, balance: d.balance - price };
+  await sb.from("drivers").update({ balance: d.balance }).eq("id", d.id);
+  const [text, kb] = await cabinet(p, d, link);
+  return edit(chat, msgId, "✅ <b>Смена куплена!</b>\n\n" + text, kb);
+}
+
+// ---------- HTTP ----------
+
+Deno.serve(async (req) => {
+  const url = new URL(req.url);
+
+  // Ежемесячные списания VPN (cron / ручной вызов с секретом), без setWebhook.
+  if (url.searchParams.get("task") === "vpn_billing") {
+    const secret = req.headers.get("x-i2-secret") || "";
+    const expected = Deno.env.get("INTERCITY2_BILLING_SECRET") || "";
+    if (!expected || secret !== expected) return new Response("forbidden", { status: 403 });
+    try {
+      if (!settings) {
+        const { data, error } = await sb.rpc("i2_bot_settings").single();
+        if (!error && data) settings = data as { token: string; webhook_secret: string };
+      }
+      const p = await park();
+      if (!p) return new Response("no park", { status: 500 });
+      await processVpnBilling(p);
+      return new Response("ok");
+    } catch (e) {
+      console.error("vpn_billing:", e);
+      return new Response("error", { status: 500 });
+    }
+  }
+
+  if (!settings) {
+    const { data, error } = await sb.rpc("i2_bot_settings").single();
+    if (error || !data) return new Response("not configured", { status: 500 });
+    settings = data as { token: string; webhook_secret: string };
+  }
+  if (req.headers.get("x-telegram-bot-api-secret-token") !== settings.webhook_secret) {
+    return new Response("forbidden", { status: 403 });
+  }
+  try {
+    const update = await req.json();
+    if (update.callback_query) await onCallback(update.callback_query);
+    else if (update.message) await onMessage(update.message);
+  } catch (e) {
+    console.error("ошибка обработки:", e);
+  }
+  return new Response("ok");
+});
