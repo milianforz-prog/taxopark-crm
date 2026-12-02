@@ -1,0 +1,169 @@
+/** Создание профиля нового водителя в Fleet «Интерсити 2». */
+import type { SupabaseClient } from "jsr:@supabase/supabase-js@2";
+
+export type Park = {
+  id: string;
+  name: string;
+  fleet_park_id: string;
+  client_id: string;
+  api_key: string;
+};
+
+const FLEET = "https://fleet-api.taxi.yandex.net";
+
+export function phoneDigits(phone: string): string {
+  return String(phone || "").replace(/\D/g, "");
+}
+
+/** + и цифры, как требует Fleet `^\+\d{1,15}$`. */
+export function toFleetPhone(phone: string): string | null {
+  const d = phoneDigits(phone);
+  if (d.length < 10 || d.length > 15) return null;
+  if (d.length === 10) return `+7${d}`;
+  if (d.length === 11 && (d.startsWith("7") || d.startsWith("8"))) return `+7${d.slice(1)}`;
+  return `+${d}`;
+}
+
+export function phoneKey(phone: string): string {
+  const d = phoneDigits(phone);
+  return d.length >= 10 ? d.slice(-10) : "";
+}
+
+export function splitFio(raw: string): { last_name: string; first_name: string; middle_name: string | null } {
+  const parts = raw.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return { last_name: "Водитель", first_name: "Новый", middle_name: null };
+  if (parts.length === 1) return { last_name: parts[0], first_name: "—", middle_name: null };
+  if (parts.length === 2) return { last_name: parts[0], first_name: parts[1], middle_name: null };
+  return { last_name: parts[0], first_name: parts[1], middle_name: parts.slice(2).join(" ") };
+}
+
+async function fleetJson(
+  p: Park,
+  method: string,
+  path: string,
+  body?: unknown,
+  extra: Record<string, string> = {},
+) {
+  const res = await fetch(FLEET + path, {
+    method,
+    headers: {
+      "Content-Type": "application/json",
+      "Accept-Language": "ru",
+      "X-Client-ID": p.client_id,
+      "X-API-Key": p.api_key,
+      "X-Park-ID": p.fleet_park_id,
+      ...extra,
+    },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const text = await res.text();
+  if (!res.ok) throw new Error(`Fleet HTTP ${res.status}: ${text.slice(0, 400)}`);
+  return text ? JSON.parse(text) : {};
+}
+
+export async function resolveDefaultWorkRuleId(p: Park): Promise<string> {
+  const url = `/v1/parks/driver-work-rules?park_id=${encodeURIComponent(p.fleet_park_id)}`;
+  const data = await fleetJson(p, "GET", url);
+  const rules: { id: string; name?: string; is_enabled?: boolean }[] = data.rules || [];
+  const byName = rules.find((r) => String(r.name || "").trim() === "Штатный");
+  if (byName?.id) return byName.id;
+  const enabled = rules.find((r) => r.is_enabled);
+  if (enabled?.id) return enabled.id;
+  if (rules[0]?.id) return rules[0].id;
+  throw new Error("В парке нет условий работы");
+}
+
+export type CreateDriverInput = {
+  phone: string;
+  fullName: string;
+  licenseNumber: string;
+  licenseCountry: string;
+  licenseIssue: string; // YYYY-MM-DD
+  licenseExpiry: string;
+  telegramId: number;
+};
+
+export async function createDriverInPark(
+  sb: SupabaseClient,
+  p: Park,
+  input: CreateDriverInput,
+): Promise<{ driverId: string }> {
+  const phone = toFleetPhone(input.phone);
+  if (!phone) throw new Error("Некорректный телефон");
+  const fio = splitFio(input.fullName);
+  const workRuleId = await resolveDefaultWorkRuleId(p);
+  const hire = new Date().toISOString().slice(0, 10);
+  const country = input.licenseCountry.toLowerCase().slice(0, 3);
+  const idem = `i2new${input.telegramId}${phoneKey(phone)}${input.licenseNumber}`
+    .replace(/[^a-zA-Z0-9]/g, "")
+    .slice(0, 32);
+
+  const body = {
+    contractor: {
+      person: {
+        full_name: {
+          last_name: fio.last_name,
+          first_name: fio.first_name,
+          ...(fio.middle_name ? { middle_name: fio.middle_name } : {}),
+        },
+        contact_info: { phone },
+        driver_license: {
+          country,
+          number: input.licenseNumber.replace(/\s/g, ""),
+          issue_date: input.licenseIssue,
+          expiry_date: input.licenseExpiry,
+        },
+      },
+      profile: { hire_date: hire },
+      order_provider: { platform: true, partner: true },
+      account: {
+        balance_limit: "0",
+        work_rule_id: workRuleId,
+        block_orders_on_balance_below_limit: false,
+      },
+    },
+    profession: "taxi/driver",
+    employment: { type: "park_employee" },
+  };
+
+  const created = await fleetJson(
+    p,
+    "POST",
+    "/v1/parks/contractors/profile",
+    body,
+    { "X-Idempotency-Token": idem },
+  );
+  const driverId = String(
+    created.contractor_profile_id || created.id || created.driver_profile_id || "",
+  );
+  if (!driverId) throw new Error("Fleet не вернул id профиля");
+
+  const { error } = await sb.from("drivers").upsert({
+    id: driverId,
+    park_id: p.id,
+    last_name: fio.last_name,
+    first_name: fio.first_name,
+    middle_name: fio.middle_name,
+    phone,
+    work_status: "working",
+    current_status: "offline",
+    balance: 0,
+    hire_date: hire,
+    updated_at: new Date().toISOString(),
+  });
+  if (error) throw new Error(`CRM: ${error.message}`);
+
+  return { driverId };
+}
+
+export async function findInParkByPhone(
+  sb: SupabaseClient,
+  phone: string,
+): Promise<Record<string, unknown> | null> {
+  const { data } = await sb.rpc("i2_bot_find", { p_phone: phone });
+  const rows = (data || []) as Record<string, unknown>[];
+  if (!rows.length) return null;
+  rows.sort((a, b) =>
+    Number(b.work_status === "working") - Number(a.work_status === "working"));
+  return rows[0];
+}

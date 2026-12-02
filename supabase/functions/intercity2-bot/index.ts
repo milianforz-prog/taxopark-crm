@@ -32,6 +32,11 @@ import {
   type Staff,
 } from "./staff.ts";
 import { createVpnIssuer } from "./vpn/index.ts";
+import {
+  createDriverInPark,
+  findInParkByPhone,
+  toFleetPhone,
+} from "./park_add.ts";
 
 const FLEET = "https://fleet-api.taxi.yandex.net";
 const MIN_DAYS = 6;
@@ -288,8 +293,8 @@ function pathChoiceText(name: string): [string, Btn[][]] {
     "",
     "Выберите, как продолжить:",
     "",
-    "• <b>Новый водитель</b> — трудовой договор, затем смена и VPN",
-    "• <b>Уже работаю</b> — кабинет смены (включить; отключить после 6 дней) и VPN",
+    "• <b>Новый водитель</b> — свой номер → номер ВУ → добавим в парк → трудовой договор",
+    "• <b>Уже работаю</b> — кабинет смены (вкл.; выкл. после 6 дней) и VPN",
   ].join("\n");
   const kb: Btn[][] = [
     [btn("🆕 Новый водитель", "P|new")],
@@ -653,10 +658,30 @@ async function processVpnBilling(p: Park) {
 async function askPhone(chat: number) {
   await send(chat,
     "👋 <b>Бот парка «Интерсити 2»</b>\n\n" +
-    "Водителям: отправьте <b>свой</b> номер из Яндекс Про.\n" +
-    "Сотрудникам: если ваш Telegram id или телефон в whitelist — откроется админ-кабинет " +
-    "(можно просто нажать /start, если id уже в списке).",
-    PHONE_KB);
+    "Выберите режим. Сотрудникам из whitelist достаточно /start (или отправить контакт).",
+    { remove_keyboard: true });
+  const [text, kb] = pathChoiceText("Водитель");
+  await send(chat, text, { inline_keyboard: kb });
+}
+
+async function askContact(chat: number, hint: string) {
+  await send(chat, hint, PHONE_KB);
+}
+
+async function beginNewDriver(chat: number, tgId: number) {
+  await setDialog(tgId, "new_wait_phone", {});
+  await askContact(chat,
+    "🆕 <b>Новый водитель</b>\n\n" +
+    "Шаг 1. Отправьте <b>свой</b> номер кнопкой ниже.\n" +
+    "Потом — номер водительского удостоверения, и мы добавим вас в парк.\n" +
+    "Шаг 2 — трудовой договор.");
+}
+
+async function beginExistingDriver(chat: number, tgId: number) {
+  await setDialog(tgId, "exist_wait_phone", {});
+  await askContact(chat,
+    "✅ <b>Уже работаю</b>\n\n" +
+    "Отправьте номер из <b>Яндекс Про</b> (как в парке «Интерсити 2»).");
 }
 
 async function openStaffHome(chat: number, staff: Staff, alsoDriver: boolean) {
@@ -680,50 +705,180 @@ async function onMessage(msg: any) {
     const phone = String(msg.contact.phone_number || "");
     const staffByPhone = await loadStaff(sb, tgId, phone);
     const p = await park();
+    const dialog = await getDialog(tgId);
+    const step = dialog?.step || "";
 
-    const { data } = p ? await sb.rpc("i2_bot_find", { p_phone: phone }) : { data: [] };
-    const found = ((data || []) as Driver[]).sort((a, b) =>
-      Number(b.work_status === "working") - Number(a.work_status === "working"));
-
-    if (found.length && p) {
-      const d = { ...found[0], balance: Number(found[0].balance) };
-      await sb.from("i2_telegram").upsert({
-        telegram_id: tgId,
-        driver_id: d.id,
-        phone,
-        is_existing: false,
-        path: null,
-        linked_at: new Date().toISOString(),
-      });
-      await clearDialog(tgId);
-      const staff = staffByPhone || await loadStaff(sb, tgId);
+    // --- новый водитель: свой номер → дальше ВУ ---
+    if (step === "new_wait_phone" || step === "new_collect") {
+      if (!p) return send(chat, "Парк «Интерсити 2» не настроен.");
+      const existing = await findInParkByPhone(sb, phone);
+      if (existing) {
+        const d = { ...existing, balance: Number(existing.balance) } as Driver;
+        await sb.from("i2_telegram").upsert({
+          telegram_id: tgId, driver_id: d.id, phone,
+          is_existing: false, path: "new", linked_at: new Date().toISOString(),
+        });
+        await clearDialog(tgId);
+        const staff = staffByPhone || await loadStaff(sb, tgId);
+        await send(chat,
+          `✅ Вы уже есть в «Интерсити 2», <b>${esc(d.first_name || fullName(d))}</b>. Переходим к договору.`,
+          driverKb(!!staff));
+        return startContract(chat, tgId, d);
+      }
+      await setDialog(tgId, "new_fio", { contact_phone: phone });
       await send(chat,
-        `✅ Привязали к профилю в «Интерсити 2», <b>${esc(d.first_name || fullName(d))}</b>.` +
-        (staff ? "\n🛠 Вам также доступен админ-кабинет." : ""),
-        driverKb(!!staff));
-      const [text, kb] = pathChoiceText(d.first_name || fullName(d));
-      await send(chat, text, { inline_keyboard: kb });
+        "✅ Номер принят.\n\nВведите <b>ФИО</b> как в водительском удостоверении (Фамилия Имя Отчество):",
+        { remove_keyboard: true });
       return;
     }
 
+    // --- уже работаю: поиск в парке ---
+    if (step === "exist_wait_phone" || step.startsWith("exist_")) {
+      if (!p) return send(chat, "Парк «Интерсити 2» не настроен.");
+      const existing = await findInParkByPhone(sb, phone);
+      if (existing) {
+        const d = { ...existing, balance: Number(existing.balance) } as Driver;
+        await sb.from("i2_telegram").upsert({
+          telegram_id: tgId, driver_id: d.id, phone,
+          is_existing: true, path: "existing", linked_at: new Date().toISOString(),
+        });
+        await clearDialog(tgId);
+        const staff = staffByPhone || await loadStaff(sb, tgId);
+        await send(chat,
+          `✅ Привязали, <b>${esc(d.first_name || fullName(d))}</b>. Кабинет смены:`,
+          driverKb(!!staff));
+        const link: Link = {
+          telegram_id: tgId, driver_id: d.id, phone, is_existing: true, path: "existing",
+        };
+        const [text, kb] = await cabinet(p, await refresh(p, d), link);
+        await send(chat, text, { inline_keyboard: kb });
+        return;
+      }
+      if (staffByPhone) {
+        await clearDialog(tgId);
+        await send(chat, "✅ Вход сотрудника (водитель в парке не найден).", staffKeyboard(false));
+        return openStaffHome(chat, staffByPhone, false);
+      }
+      await send(chat,
+        `😔 Номер <b>${esc(phone)}</b> не найден в «Интерсити 2».\n\n` +
+        "Если вы новый — нажмите /start и выберите «🆕 Новый водитель».",
+        PHONE_KB);
+      return;
+    }
+
+    // контакт без выбранного режима — staff или подсказка
     if (staffByPhone) {
       await clearDialog(tgId);
       await send(chat, "✅ Вход сотрудника по телефону из whitelist.", staffKeyboard(false));
       return openStaffHome(chat, staffByPhone, false);
     }
-
     await send(chat,
-      `😔 Номер <b>${esc(phone)}</b> не найден среди водителей «Интерсити 2» и не в whitelist сотрудников.\n\n` +
-      "Водителям — проверьте номер в Яндекс Про. Сотрудникам — попросите владельца добавить id/телефон.",
-      PHONE_KB);
+      "Сначала выберите режим на экране /start:\n«🆕 Новый водитель» или «✅ Уже работаю».",
+      { remove_keyboard: true });
+    const [text, kb] = pathChoiceText("Водитель");
+    await send(chat, text, { inline_keyboard: kb });
     return;
   }
 
   let staff = await loadStaff(sb, tgId);
   const linked = await linkedDriver(tgId);
-  if (!linked && !staff) return askPhone(chat);
-
   const dialog = await getDialog(tgId);
+
+  if (msg.text === "/start") {
+    if (staff && !linked) {
+      return openStaffHome(chat, staff, false);
+    }
+    await clearDialog(tgId);
+    return askPhone(chat);
+  }
+
+  // --- онбординг нового водителя (ещё без привязки) ---
+  if (dialog?.step?.startsWith("new_") && msg.text && !msg.text.startsWith("/")) {
+    const p = await park();
+    if (!p) return send(chat, "Парк недоступен.");
+    const payload = { ...dialog.payload };
+    if (dialog.step === "new_fio") {
+      payload.full_name = String(msg.text).trim();
+      if (payload.full_name.split(/\s+/).length < 2) {
+        return send(chat, "Нужны минимум фамилия и имя. Введите ФИО полностью:");
+      }
+      await setDialog(tgId, "new_vu", payload);
+      return send(chat, "Введите <b>номер водительского удостоверения</b>:");
+    }
+    if (dialog.step === "new_vu") {
+      payload.license_number = String(msg.text).trim();
+      if (String(payload.license_number).replace(/\s/g, "").length < 5) {
+        return send(chat, "Слишком короткий номер ВУ. Введите ещё раз:");
+      }
+      await setDialog(tgId, "new_vu_country", payload);
+      return send(chat, "Страна выдачи ВУ:", {
+        inline_keyboard: [[
+          btn("🇰🇬 KGZ", "NVC|kgz"),
+          btn("🇷🇺 RUS", "NVC|rus"),
+          btn("🇺🇿 UZB", "NVC|uzb"),
+        ], [btn("🇰🇿 KAZ", "NVC|kaz"), btn("🇹🇯 TJK", "NVC|tjk")]],
+      });
+    }
+    if (dialog.step === "new_vu_issue") {
+      const iso = parseRuDate(String(msg.text));
+      if (!iso) return send(chat, "Дата выдачи ВУ в формате <b>ДД.ММ.ГГГГ</b>:");
+      payload.license_issue = iso;
+      await setDialog(tgId, "new_vu_expiry", payload);
+      return send(chat, "Срок действия ВУ <b>ДД.ММ.ГГГГ</b>:");
+    }
+    if (dialog.step === "new_vu_expiry") {
+      const iso = parseRuDate(String(msg.text));
+      if (!iso) return send(chat, "Срок действия ВУ в формате <b>ДД.ММ.ГГГГ</b>:");
+      payload.license_expiry = iso;
+      await setDialog(tgId, "new_creating", payload);
+      await send(chat, "⏳ Добавляю вас в парк «Интерсити 2»…");
+      try {
+        const phone = String(payload.contact_phone || "");
+        const { driverId } = await createDriverInPark(sb, p, {
+          phone,
+          fullName: String(payload.full_name || ""),
+          licenseNumber: String(payload.license_number || ""),
+          licenseCountry: String(payload.license_country || "kgz"),
+          licenseIssue: String(payload.license_issue || ""),
+          licenseExpiry: String(payload.license_expiry || ""),
+          telegramId: tgId,
+        });
+        const fleetPhone = toFleetPhone(phone) || phone;
+        await sb.from("i2_telegram").upsert({
+          telegram_id: tgId,
+          driver_id: driverId,
+          phone: fleetPhone,
+          is_existing: false,
+          path: "new",
+          linked_at: new Date().toISOString(),
+        });
+        await clearDialog(tgId);
+        const { data: d0 } = await sb.from("drivers").select("*").eq("id", driverId).maybeSingle();
+        const d = { ...(d0 as Driver), balance: Number(d0?.balance || 0) };
+        staff = staff || await loadStaff(sb, tgId);
+        await send(chat,
+          "✅ <b>Добавили в парк «Интерсити 2»</b>.\n\nШаг 2 — трудовой договор.",
+          driverKb(!!staff));
+        return startContract(chat, tgId, d);
+      } catch (e) {
+        console.error("park add:", e);
+        await setDialog(tgId, "new_vu_expiry", payload);
+        return send(chat,
+          `❌ Не удалось добавить в парк: ${esc(String(e).slice(0, 200))}\n\n` +
+          "Проверьте данные ВУ или напишите диспетчеру. Можно ввести срок действия ещё раз или /start.");
+      }
+    }
+  }
+
+  if (!linked && !staff) {
+    if (dialog?.step?.startsWith("new_") || dialog?.step?.startsWith("exist_")) {
+      if (dialog.step === "new_wait_phone") return beginNewDriver(chat, tgId);
+      if (dialog.step === "exist_wait_phone") return beginExistingDriver(chat, tgId);
+      return send(chat, "Продолжите ввод или нажмите /start.");
+    }
+    return askPhone(chat);
+  }
+
   if (staff && dialog?.step?.startsWith("staff_add") && msg.text && !msg.text.startsWith("/")) {
     const asOwner = dialog.step === "staff_add_owner";
     const result = await addStaffMember(sb, staff, msg.text, asOwner);
@@ -969,39 +1124,62 @@ async function onCallback(cq: any) {
     return onStaffCallback(cq, staff, !!linked);
   }
 
+  // выбор страны ВУ на онбординге
+  if (data.startsWith("NVC|")) {
+    const dialog = await getDialog(cq.from.id);
+    if (!dialog || dialog.step !== "new_vu_country") {
+      return answer(cq.id, "Начните с /start", true);
+    }
+    const country = data.slice(4);
+    await answer(cq.id, country.toUpperCase());
+    await setDialog(cq.from.id, "new_vu_issue", { ...dialog.payload, license_country: country });
+    return send(chat, "Дата выдачи ВУ в формате <b>ДД.ММ.ГГГГ</b>:");
+  }
+
+  // выбор режима — можно без привязки к парку
+  if (data === "P" || data === "P|new" || data === "P|existing") {
+    if (data === "P") {
+      await answer(cq.id);
+      const name = linked ? (linked.driver.first_name || fullName(linked.driver)) : "Водитель";
+      const [text, kb] = pathChoiceText(name);
+      return edit(chat, msgId, text, kb);
+    }
+    await answer(cq.id, data === "P|existing" ? "Уже работаю" : "Новый водитель");
+    if (data === "P|new") {
+      if (linked) {
+        await setDriverPath(cq.from.id, "new");
+        await send(chat,
+          "🆕 Режим <b>новый водитель</b> — оформляем трудовой договор.",
+          driverKb(!!staff));
+        return startContract(chat, cq.from.id, linked.driver);
+      }
+      return beginNewDriver(chat, cq.from.id);
+    }
+    // existing
+    if (linked) {
+      await setDriverPath(cq.from.id, "existing");
+      const p = await park();
+      if (!p) return send(chat, "Парк недоступен.");
+      const d = await refresh(p, linked.driver);
+      const freshLink: Link = { ...linked.link, path: "existing", is_existing: true };
+      const [text, kb] = await cabinet(p, d, freshLink);
+      return edit(chat, msgId, "✅ Кабинет смены:\n\n" + text, kb);
+    }
+    return beginExistingDriver(chat, cq.from.id);
+  }
+
   if (!linked) {
     if (staff) {
       await answer(cq.id);
       return openStaffHome(chat, staff, false);
     }
-    await answer(cq.id, "Войдите заново");
+    await answer(cq.id, "Выберите режим");
     return askPhone(chat);
   }
   const { link } = linked;
   let d = linked.driver;
   const p = await park();
   if (!p) return answer(cq.id, "Парк недоступен");
-
-  if (data === "P" || data === "P|new" || data === "P|existing") {
-    if (data === "P") {
-      await answer(cq.id);
-      const [text, kb] = pathChoiceText(d.first_name || fullName(d));
-      return edit(chat, msgId, text, kb);
-    }
-    const path = data === "P|existing" ? "existing" : "new";
-    await setDriverPath(cq.from.id, path);
-    const freshLink: Link = { ...link, path, is_existing: path === "existing" };
-    await answer(cq.id, path === "existing" ? "Режим: уже работаю" : "Режим: новый водитель");
-    if (path === "new") {
-      await send(chat,
-        "🆕 Режим <b>новый водитель</b>.\nОформите трудовой договор — после статуса «подписан» откроются смена и VPN.",
-        driverKb(!!staff));
-      return startContract(chat, cq.from.id, d);
-    }
-    d = await refresh(p, d);
-    const [text, kb] = await cabinet(p, d, freshLink);
-    return edit(chat, msgId, "✅ Режим <b>уже работаю</b>. Кабинет смены:\n\n" + text, kb);
-  }
 
   if (!link.path) {
     await answer(cq.id);
