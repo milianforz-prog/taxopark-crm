@@ -1,0 +1,408 @@
+/** Кабинет сотрудника в боте «Интерсити 2» (без веб-CRM). */
+import type { SupabaseClient } from "jsr:@supabase/supabase-js@2";
+
+export type Staff = {
+  id: string;
+  telegram_id: number | null;
+  phone: string | null;
+  phone_key: string | null;
+  role: "owner" | "manager";
+  active: boolean;
+  note: string | null;
+};
+
+export type Btn = { text: string; callback_data: string };
+
+const PAGE = 8;
+const TZ = "Europe/Moscow";
+
+export const BTN_ADMIN = "🛠 Админ";
+export const BTN_DRIVER = "👤 Кабинет водителя";
+export const BTN_STAFF_HOME = "📋 Очереди";
+export const BTN_STAFF_TEAM = "👥 Сотрудники";
+export const BTN_LOGOUT = "🚪 Выйти";
+
+export const STAFF_KB = {
+  keyboard: [
+    [{ text: BTN_STAFF_HOME }, { text: BTN_STAFF_TEAM }],
+    [{ text: BTN_LOGOUT }],
+  ],
+  resize_keyboard: true,
+  is_persistent: true,
+};
+
+export const STAFF_AND_DRIVER_KB = {
+  keyboard: [
+    [{ text: BTN_DRIVER }, { text: BTN_ADMIN }],
+    [{ text: BTN_STAFF_HOME }, { text: BTN_STAFF_TEAM }],
+    [{ text: BTN_LOGOUT }],
+  ],
+  resize_keyboard: true,
+  is_persistent: true,
+};
+
+const esc = (s: unknown) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+const btn = (text: string, data: string): Btn => ({ text, callback_data: data });
+const fmt = (iso: string) =>
+  new Intl.DateTimeFormat("ru-RU", {
+    timeZone: TZ, day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit",
+  }).format(new Date(iso)).replace(",", "");
+const phoneKey = (phone: string | null | undefined) => {
+  const d = String(phone || "").replace(/\D/g, "");
+  return d.length >= 10 ? d.slice(-10) : "";
+};
+const shortId = (id: string) => id.replace(/-/g, "").slice(0, 10);
+
+export function staffKeyboard(alsoDriver: boolean) {
+  return alsoDriver ? STAFF_AND_DRIVER_KB : STAFF_KB;
+}
+
+export async function loadStaff(
+  sb: SupabaseClient,
+  telegramId: number,
+  phone?: string | null,
+): Promise<Staff | null> {
+  const { data, error } = await sb.rpc("i2_bot_staff", {
+    p_telegram_id: telegramId,
+    p_phone: phone || null,
+  });
+  if (error) {
+    console.error("i2_bot_staff:", error.message);
+    return null;
+  }
+  const row = Array.isArray(data) ? data[0] : data;
+  return row ? (row as Staff) : null;
+}
+
+type Counts = {
+  contracts_issued: number;
+  contracts_requested: number;
+  vpn_disabled: number;
+  shifts_active: number;
+};
+
+async function counts(sb: SupabaseClient, parkId: string): Promise<Counts> {
+  const [issued, requested, vpnOff, shifts] = await Promise.all([
+    sb.from("i2_contracts").select("id", { count: "exact", head: true }).eq("status", "issued"),
+    sb.from("i2_contracts").select("id", { count: "exact", head: true }).eq("status", "requested"),
+    sb.from("i2_vpn").select("id", { count: "exact", head: true }).eq("status", "disabled"),
+    sb.from("shifts").select("id", { count: "exact", head: true }).eq("park_id", parkId).eq("status", "active"),
+  ]);
+  return {
+    contracts_issued: issued.count ?? 0,
+    contracts_requested: requested.count ?? 0,
+    vpn_disabled: vpnOff.count ?? 0,
+    shifts_active: shifts.count ?? 0,
+  };
+}
+
+export async function staffHome(
+  sb: SupabaseClient,
+  parkId: string,
+  staff: Staff,
+): Promise<[string, Btn[][]]> {
+  const c = await counts(sb, parkId);
+  const text = [
+    `🛠 <b>Админ · Интерсити 2</b>`,
+    `Роль: <b>${staff.role === "owner" ? "владелец" : "менеджер"}</b>`,
+    "",
+    `📄 Договоры к подписи (выдан): <b>${c.contracts_issued}</b>`,
+    `📝 Договоры запрошены: <b>${c.contracts_requested}</b>`,
+    `🔐 VPN отключён: <b>${c.vpn_disabled}</b>`,
+    `🕐 Активные смены: <b>${c.shifts_active}</b>`,
+    "",
+    "Выберите очередь:",
+  ].join("\n");
+  const kb: Btn[][] = [
+    [btn(`📄 К подписи (${c.contracts_issued})`, "SC|0")],
+    [btn(`📝 Запрошены (${c.contracts_requested})`, "SCR|0")],
+    [btn(`🔐 VPN проблемы (${c.vpn_disabled})`, "SV|0")],
+    [btn(`🕐 Смены (${c.shifts_active})`, "SH|0")],
+    [btn("👥 Сотрудники", "ST")],
+  ];
+  return [text, kb];
+}
+
+async function driverLabel(sb: SupabaseClient, driverId: string): Promise<string> {
+  const { data } = await sb.from("drivers")
+    .select("last_name, first_name, middle_name, phone")
+    .eq("id", driverId).maybeSingle();
+  if (!data) return driverId.slice(0, 8);
+  const name = [data.last_name, data.first_name, data.middle_name].filter(Boolean).join(" ") || "Без имени";
+  const ph = data.phone ? ` · ${data.phone}` : "";
+  return `${name}${ph}`;
+}
+
+export async function staffContractsPage(
+  sb: SupabaseClient,
+  status: "issued" | "requested",
+  page: number,
+): Promise<[string, Btn[][]]> {
+  const from = page * PAGE;
+  const { data, count } = await sb.from("i2_contracts")
+    .select("id, driver_id, full_name, status, issued_at, requested_at", { count: "exact" })
+    .eq("status", status)
+    .order(status === "issued" ? "issued_at" : "requested_at", { ascending: false })
+    .range(from, from + PAGE - 1);
+  const total = count ?? 0;
+  const title = status === "issued" ? "Договоры к подписи (выдан)" : "Договоры запрошены";
+  if (!data?.length) {
+    return [`📄 <b>${title}</b>\n\nСписок пуст.`, [[btn("⬅️ Админ", "S")]]];
+  }
+  const lines = [`📄 <b>${title}</b> · стр. ${page + 1}`, ""];
+  const kb: Btn[][] = [];
+  for (const row of data) {
+    const label = row.full_name || await driverLabel(sb, row.driver_id);
+    const when = row.issued_at || row.requested_at;
+    lines.push(`• ${esc(label)}${when ? ` · ${fmt(when)}` : ""}`);
+    if (status === "issued") {
+      kb.push([btn(`✅ Подписан · ${String(label).slice(0, 24)}`, `SCS|${row.driver_id}`)]);
+    } else {
+      kb.push([btn(`ℹ️ ${String(label).slice(0, 28)}`, `SCI|${row.driver_id}`)]);
+    }
+  }
+  const nav: Btn[] = [];
+  if (page > 0) nav.push(btn("⬅️", `${status === "issued" ? "SC" : "SCR"}|${page - 1}`));
+  if (from + PAGE < total) nav.push(btn("➡️", `${status === "issued" ? "SC" : "SCR"}|${page + 1}`));
+  if (nav.length) kb.push(nav);
+  kb.push([btn("⬅️ Админ", "S")]);
+  return [lines.join("\n"), kb];
+}
+
+export async function markContractSigned(
+  sb: SupabaseClient,
+  driverId: string,
+): Promise<{ ok: boolean; name?: string; error?: string }> {
+  const { data: before } = await sb.from("i2_contracts")
+    .select("full_name, status, telegram_id")
+    .eq("driver_id", driverId).maybeSingle();
+  if (!before) return { ok: false, error: "Договор не найден" };
+  if (before.status === "signed") return { ok: false, error: "Уже подписан" };
+  const { error } = await sb.from("i2_contracts").update({
+    status: "signed",
+    signed_at: new Date().toISOString(),
+  }).eq("driver_id", driverId).in("status", ["requested", "issued"]);
+  if (error) return { ok: false, error: error.message };
+  return { ok: true, name: before.full_name || undefined };
+}
+
+export async function contractInfo(
+  sb: SupabaseClient,
+  driverId: string,
+): Promise<[string, Btn[][]]> {
+  const { data } = await sb.from("i2_contracts").select("*").eq("driver_id", driverId).maybeSingle();
+  if (!data) return ["Договор не найден.", [[btn("⬅️", "SCR|0")]]];
+  const text = [
+    `📄 <b>${esc(data.full_name || await driverLabel(sb, driverId))}</b>`,
+    `Статус: <b>${data.status}</b>`,
+    data.citizenship ? `Гражданство: ${esc(data.citizenship)}` : "",
+    data.passport_number ? `Паспорт: ${esc(data.passport_number)}` : "",
+    data.inn ? `ИНН: ${esc(data.inn)}` : "",
+    data.address ? `Адрес: ${esc(data.address)}` : "",
+    "",
+    data.status !== "signed"
+      ? "Можно отметить подписанным, когда бумажный экземпляр готов."
+      : "Уже подписан.",
+  ].filter(Boolean).join("\n");
+  const kb: Btn[][] = [];
+  if (data.status !== "signed") kb.push([btn("✅ Отметить подписанным", `SCS|${driverId}`)]);
+  kb.push([btn("⬅️ К списку", data.status === "issued" ? "SC|0" : "SCR|0")]);
+  return [text, kb];
+}
+
+export async function staffVpnPage(
+  sb: SupabaseClient,
+  page: number,
+): Promise<[string, Btn[][]]> {
+  const from = page * PAGE;
+  const { data, count } = await sb.from("i2_vpn")
+    .select("id, driver_id, status, disabled_reason, price, next_charge_at", { count: "exact" })
+    .eq("status", "disabled")
+    .order("created_at", { ascending: false })
+    .range(from, from + PAGE - 1);
+  const total = count ?? 0;
+  if (!data?.length) {
+    return ["🔐 <b>VPN · отключённые</b>\n\nСписок пуст.", [[btn("⬅️ Админ", "S")]]];
+  }
+  const lines = [`🔐 <b>VPN · отключённые</b> · стр. ${page + 1}`, ""];
+  for (const row of data) {
+    const label = await driverLabel(sb, row.driver_id);
+    lines.push(`• ${esc(label)}`);
+    lines.push(`  ${esc(row.disabled_reason || "причина не указана")}`);
+  }
+  const kb: Btn[][] = [];
+  const nav: Btn[] = [];
+  if (page > 0) nav.push(btn("⬅️", `SV|${page - 1}`));
+  if (from + PAGE < total) nav.push(btn("➡️", `SV|${page + 1}`));
+  if (nav.length) kb.push(nav);
+  kb.push([btn("⬅️ Админ", "S")]);
+  return [lines.join("\n"), kb];
+}
+
+export async function staffShiftsPage(
+  sb: SupabaseClient,
+  parkId: string,
+  page: number,
+): Promise<[string, Btn[][]]> {
+  const from = page * PAGE;
+  const { data, count } = await sb.from("shifts")
+    .select("id, driver_id, price, started_at, min_end_at, status", { count: "exact" })
+    .eq("park_id", parkId)
+    .eq("status", "active")
+    .order("started_at", { ascending: false })
+    .range(from, from + PAGE - 1);
+  const total = count ?? 0;
+  if (!data?.length) {
+    return ["🕐 <b>Активные смены</b>\n\nСписок пуст.", [[btn("⬅️ Админ", "S")]]];
+  }
+  const lines = [`🕐 <b>Активные смены</b> · стр. ${page + 1}`, ""];
+  const kb: Btn[][] = [];
+  for (const row of data) {
+    const label = await driverLabel(sb, row.driver_id);
+    const days = Math.floor((Date.now() - Date.parse(row.started_at)) / 86400_000) + 1;
+    const canEnd = Date.now() >= Date.parse(row.min_end_at);
+    lines.push(`• ${esc(label)}`);
+    lines.push(`  с ${fmt(row.started_at)} · ${days}-й день · ${canEnd ? "можно снять" : `до ${fmt(row.min_end_at)}`}`);
+    if (canEnd) kb.push([btn(`⛔ Снять · ${String(label).slice(0, 20)}`, `SHE|${row.id}`)]);
+  }
+  const nav: Btn[] = [];
+  if (page > 0) nav.push(btn("⬅️", `SH|${page - 1}`));
+  if (from + PAGE < total) nav.push(btn("➡️", `SH|${page + 1}`));
+  if (nav.length) kb.push(nav);
+  kb.push([btn("⬅️ Админ", "S")]);
+  return [lines.join("\n"), kb];
+}
+
+export async function staffEndShift(
+  sb: SupabaseClient,
+  shiftId: string,
+): Promise<{ ok: boolean; error?: string }> {
+  const { data, error } = await sb.from("shifts").update({
+    status: "ended",
+    ended_at: new Date().toISOString(),
+    error: "завершена сотрудником (бот Интерсити 2)",
+  }).eq("id", shiftId).eq("status", "active").select("id").maybeSingle();
+  if (error) return { ok: false, error: error.message };
+  if (!data) return { ok: false, error: "Смена не найдена или уже снята" };
+  return { ok: true };
+}
+
+export async function staffTeamPage(
+  sb: SupabaseClient,
+  me: Staff,
+): Promise<[string, Btn[][]]> {
+  const { data } = await sb.from("i2_staff")
+    .select("id, telegram_id, phone, role, active, note")
+    .eq("active", true)
+    .order("created_at", { ascending: true });
+  const lines = [
+    "👥 <b>Сотрудники бота</b>",
+    "Whitelist: Telegram id и/или телефон (как TELEGRAM_CHAT_ID у balance-бота).",
+    "Bootstrap: private.settings → <code>intercity2_staff_telegram_ids</code>, <code>intercity2_staff_phones</code>.",
+    "",
+  ];
+  const kb: Btn[][] = [];
+  for (const s of data || []) {
+    const who = s.telegram_id ? `tg:${s.telegram_id}` : "";
+    const ph = s.phone ? `tel:${s.phone}` : "";
+    lines.push(`• <b>${s.role}</b> ${esc([who, ph].filter(Boolean).join(" · ") || shortId(s.id))}`);
+    if (me.role === "owner" && s.id !== me.id) {
+      kb.push([btn(`🗑 Убрать ${s.telegram_id || s.phone || shortId(s.id)}`.slice(0, 40), `STR|${s.id}`)]);
+    }
+  }
+  if (!data?.length) lines.push("Пока никого нет — добавьте или пропишите bootstrap в settings.");
+  kb.push([btn("➕ Добавить (id или телефон)", "STA")]);
+  if (me.role === "owner") kb.push([btn("➕ Добавить владельца", "STAO")]);
+  kb.push([btn("⬅️ Админ", "S")]);
+  return [lines.join("\n"), kb];
+}
+
+export async function addStaffMember(
+  sb: SupabaseClient,
+  me: Staff,
+  raw: string,
+  asOwner: boolean,
+): Promise<{ ok: boolean; error?: string; label?: string }> {
+  const text = raw.trim();
+  if (!text) return { ok: false, error: "Пустое значение" };
+  if (asOwner && me.role !== "owner") return { ok: false, error: "Только владелец может добавлять владельцев" };
+
+  const role = asOwner ? "owner" : "manager";
+  const rawLower = text.toLowerCase().trim();
+  // tg:123 — явно Telegram id; 10–11 цифр / «+…» — телефон; иначе чистое число — Telegram id
+  let asTelegramId: number | null = null;
+  const pkGuess = phoneKey(text);
+  if (rawLower.startsWith("tg:")) {
+    const n = rawLower.slice(3).replace(/\D/g, "");
+    if (!n) return { ok: false, error: "После tg: нужен числовой id" };
+    asTelegramId = Number(n);
+  } else if (/^\d+$/.test(rawLower) && !(pkGuess.length === 10 && (rawLower.length === 10 || rawLower.length === 11))) {
+    asTelegramId = Number(rawLower);
+  }
+
+  if (asTelegramId != null) {
+    const tid = asTelegramId;
+    const { error } = await sb.from("i2_staff").upsert({
+      telegram_id: tid,
+      role,
+      active: true,
+      note: `added by tg:${me.telegram_id}`,
+      created_by_telegram_id: me.telegram_id,
+    }, { onConflict: "telegram_id" });
+    if (error) return { ok: false, error: error.message };
+    await sb.from("i2_staff").update({ active: true, role }).eq("telegram_id", tid);
+    return { ok: true, label: `tg:${tid} (${role})` };
+  }
+
+  const pk = phoneKey(text);
+  if (!pk) {
+    return { ok: false, error: "Нужен телефон или Telegram id (числом / tg:123)" };
+  }
+
+  const { data: existing } = await sb.from("i2_staff").select("id").eq("phone_key", pk).maybeSingle();
+  if (existing) {
+    const { error } = await sb.from("i2_staff").update({
+      active: true, role, phone: text, phone_key: pk,
+      note: `added by tg:${me.telegram_id}`,
+    }).eq("id", existing.id);
+    if (error) return { ok: false, error: error.message };
+    return { ok: true, label: `tel:…${pk} (${role})` };
+  }
+  const { error } = await sb.from("i2_staff").insert({
+    phone: text,
+    phone_key: pk,
+    role,
+    active: true,
+    note: `added by tg:${me.telegram_id}`,
+    created_by_telegram_id: me.telegram_id,
+  });
+  if (error) return { ok: false, error: error.message };
+  return { ok: true, label: `tel:…${pk} (${role})` };
+}
+
+export async function removeStaffMember(
+  sb: SupabaseClient,
+  me: Staff,
+  staffId: string,
+): Promise<{ ok: boolean; error?: string }> {
+  if (me.role !== "owner") return { ok: false, error: "Убирать может только владелец" };
+  if (staffId === me.id) return { ok: false, error: "Нельзя убрать себя" };
+  const { data: target } = await sb.from("i2_staff").select("role").eq("id", staffId).maybeSingle();
+  if (!target) return { ok: false, error: "Не найден" };
+  const { error } = await sb.from("i2_staff").update({ active: false }).eq("id", staffId);
+  if (error) return { ok: false, error: error.message };
+  return { ok: true };
+}
+
+export async function notifyDriverSigned(
+  sendFn: (chat: number, text: string, markup?: unknown) => Promise<unknown>,
+  sb: SupabaseClient,
+  driverId: string,
+) {
+  const { data } = await sb.from("i2_contracts").select("telegram_id, full_name").eq("driver_id", driverId).maybeSingle();
+  if (data?.telegram_id) {
+    await sendFn(Number(data.telegram_id),
+      `✅ Договор <b>${esc(data.full_name || "")}</b> отмечен как <b>подписан</b>.\n` +
+      "Смена и VPN теперь доступны в кабинете.");
+  }
+}

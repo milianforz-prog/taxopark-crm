@@ -1,7 +1,7 @@
 # Бот парка «Интерсити 2»
 
 Отдельный Telegram-бот (не путать с `@…` driver-bot и balance-ботом).  
-Код: `supabase/functions/intercity2-bot/`. Миграция: `supabase/migrations/005_intercity2_bot.sql`.
+Код: `supabase/functions/intercity2-bot/`. Миграции: `005_intercity2_bot.sql`, `006_intercity2_staff.sql`.
 
 В этой версии: **только код и PR**. Деплой, `setWebhook` и запись секретов в прод — отдельно, по команде.
 
@@ -30,7 +30,7 @@
 4. Работодатель фиксированный: **ООО «АВТОСИЛА»**, оклад **40 000 ₽**, должность водитель такси.
 5. Водителю уходят **картинка-превью**, **Word (.docx)** и **PDF**.
 6. Статусы: `requested` → `issued` → `signed`. Подпись/печать в боте нет.
-7. Статус «подписан» ставит сотрудник: `select public.i2_mark_contract_signed('<driver_id>');`
+7. Статус «подписан» ставит **сотрудник в админ-кабинете** этого же бота (кнопка «✅ Подписан»).
 
 Шаблон-оригинал (для сверки реквизитов): `supabase/functions/intercity2-bot/assets/contract-template.pdf`.
 
@@ -48,6 +48,37 @@ POST /functions/v1/intercity2-bot?task=vpn_billing
 Header: x-i2-secret: <INTERCITY2_BILLING_SECRET>
 ```
 
+## Для сотрудника (админ-кабинет в том же боте)
+
+Веб-CRM UI для этих операций **не делаем** — всё в Telegram.
+
+### Как получить доступ
+1. Владелец (или bootstrap) добавляет вас в whitelist таблицы `i2_staff` **по Telegram id и/или телефону** — тот же принцип, что `TELEGRAM_CHAT_ID` у balance-бота.
+2. Bootstrap без UI (один раз в `private.settings`):
+   - `intercity2_staff_telegram_ids` = `111111111,222222222` (через запятую)
+   - `intercity2_staff_phones` = `+79001234567,+79007654321`
+3. Дальше сотрудники с ролью **owner** добавляют других прямо в боте («👥 Сотрудники» → «➕ Добавить»).
+4. Вход:
+   - если ваш **Telegram id** уже в whitelist → `/start` сразу открывает админ-кабинет;
+   - если в whitelist только **телефон** → отправьте контакт кнопкой, бот привяжет id к записи;
+   - если вы ещё и водитель парка — будут обе клавиатуры (водитель + «🛠 Админ»).
+
+### Кнопки сотрудника
+Клавиатура:
+- **📋 Очереди** / **🛠 Админ** — сводка и меню очередей
+- **👥 Сотрудники** — whitelist
+- **👤 Кабинет водителя** — только если есть привязка водителя
+- **🚪 Выйти**
+
+Внутри админ-экрана (inline):
+- **📄 К подписи** — договоры со статусом «выдан»; кнопка **✅ Подписан**
+- **📝 Запрошены** — договоры в процессе заполнения; карточка + при необходимости «подписан»
+- **🔐 VPN проблемы** — отключённые подписки и причина
+- **🕐 Смены** — активные смены; **⛔ Снять** если уже прошли 6 дней
+- **👥 Сотрудники** — список; **➕ Добавить** (телефон или `tg:123` / числовой id); владелец может добавить владельца и убрать менеджера
+
+Роли: `owner` (полный доступ к whitelist), `manager` (очереди и подпись договоров; добавляет менеджеров).
+
 ## Секреты и настройки (не коммитить, не печатать в чат)
 
 ### `private.settings` (Supabase)
@@ -56,6 +87,8 @@ Header: x-i2-secret: <INTERCITY2_BILLING_SECRET>
 | `intercity2_bot_token` | токен Telegram-бота Интерсити 2 |
 | `intercity2_bot_webhook_secret` | `secret_token` для webhook |
 | `intercity2_park_id` | опционально UUID парка в CRM, если имя не «Интерсити 2» |
+| `intercity2_staff_telegram_ids` | bootstrap whitelist Telegram id через запятую |
+| `intercity2_staff_phones` | bootstrap whitelist телефонов через запятую |
 
 ### Env функции `intercity2-bot`
 | переменная | назначение |
@@ -70,7 +103,8 @@ Header: x-i2-secret: <INTERCITY2_BILLING_SECRET>
 
 Пока нет реальной панели — оставляйте `VPN_PROVIDER=stub`. Заглушка **не выдаёт живые credentials** (URI с `127.0.0.1` / `stub.invalid`).
 
-Интерфейс выдачи ключей: `vpn/types.ts` → `VpnIssuer`; реализации `vpn/stub.ts`, `vpn/hiddify.ts`; фабрика `vpn/index.ts`.
+Интерфейс выдачи ключей: `vpn/types.ts` → `VpnIssuer`; реализации `vpn/stub.ts`, `vpn/hiddify.ts`; фабрика `vpn/index.ts`.  
+Админ-кабинет: `staff.ts`.
 
 ## Что не трогаем
 - `supabase/functions/driver-bot/` — старый бот водителей

@@ -4,6 +4,26 @@
 import { createClient } from "jsr:@supabase/supabase-js@2";
 import { defaultContractDates, type ContractFields } from "./contract/employer.ts";
 import { generateContractFiles } from "./contract/generate.ts";
+import {
+  addStaffMember,
+  BTN_ADMIN,
+  BTN_DRIVER,
+  BTN_STAFF_HOME,
+  BTN_STAFF_TEAM,
+  contractInfo,
+  loadStaff,
+  markContractSigned,
+  notifyDriverSigned,
+  removeStaffMember,
+  staffContractsPage,
+  staffEndShift,
+  staffHome,
+  staffKeyboard,
+  staffShiftsPage,
+  staffTeamPage,
+  staffVpnPage,
+  type Staff,
+} from "./staff.ts";
 import { createVpnIssuer } from "./vpn/index.ts";
 
 const FLEET = "https://fleet-api.taxi.yandex.net";
@@ -86,6 +106,19 @@ const MAIN_KB = {
   resize_keyboard: true,
   is_persistent: true,
 };
+const MAIN_KB_WITH_ADMIN = {
+  keyboard: [
+    [{ text: BTN_CABINET }, { text: BTN_CONTRACT }],
+    [{ text: BTN_VPN }, { text: BTN_ADMIN }],
+    [{ text: BTN_LOGOUT }],
+  ],
+  resize_keyboard: true,
+  is_persistent: true,
+};
+
+function driverKb(isStaffMember: boolean) {
+  return isStaffMember ? MAIN_KB_WITH_ADMIN : MAIN_KB;
+}
 const PHONE_KB = {
   keyboard: [[{ text: "📱 Отправить номер телефона", request_contact: true }]],
   resize_keyboard: true,
@@ -292,13 +325,13 @@ function parseRuDate(text: string): string | null {
 async function startContract(chat: number, tgId: number, d: Driver) {
   const existing = await getContract(d.id);
   if (existing?.status === "signed") {
-    return send(chat, `✅ Договор уже <b>подписан</b> (${esc(existing.full_name || "")}).`, MAIN_KB);
+    return send(chat, `✅ Договор уже <b>подписан</b> (${esc(existing.full_name || "")}).`, driverKb(false));
   }
   if (existing?.status === "issued") {
     return send(chat,
       `📄 Договор <b>выдан</b>. Подпишите бумажный экземпляр в парке.\n` +
-      `Статус «подписан» ставит диспетчер — после этого откроются смена и VPN.`,
-      MAIN_KB);
+      `Статус «подписан» ставит сотрудник в админ-кабинете бота — после этого откроются смена и VPN.`,
+      driverKb(false));
   }
   const dates = defaultContractDates();
   await sb.from("i2_contracts").upsert({
@@ -375,8 +408,8 @@ async function finishContract(chat: number, tgId: number, d: Driver, payload: Re
   await send(chat,
     "✅ Договор <b>выдан</b>.\n\n" +
     "Подпись и печать в боте не ставятся. Распечатайте/сохраните файлы и подпишите в парке.\n" +
-    "Когда диспетчер отметит статус «подписан», откроются смена и VPN.",
-    MAIN_KB);
+    "Когда сотрудник отметит статус «подписан» в админ-кабинете, откроются смена и VPN.",
+    driverKb(false));
 }
 
 // ---------- VPN ----------
@@ -394,7 +427,7 @@ async function chargeDriver(p: Park, d: Driver, amount: number, description: str
 async function issueVpn(chat: number, tgId: number, p: Park, d: Driver, link: Link) {
   const contract = await getContract(d.id);
   if (!unlocked(link, contract)) {
-    return send(chat, "🔒 VPN для новых водителей доступен после статуса договора «подписан».", MAIN_KB);
+    return send(chat, "🔒 VPN для новых водителей доступен после статуса договора «подписан».", driverKb(false));
   }
   let vpn = await getVpn(d.id);
   if (vpn?.status === "active" && vpn.access_uri) {
@@ -405,7 +438,7 @@ async function issueVpn(chat: number, tgId: number, p: Park, d: Driver, link: Li
   if (d.balance < VPN_PRICE) {
     return send(chat,
       `❌ Недостаточно средств для VPN: нужно ${money(VPN_PRICE)}, на балансе ${money(d.balance)}.`,
-      MAIN_KB);
+      driverKb(false));
   }
 
   await send(chat, "⏳ Выдаю VPN-ключ и списываю первый месяц…");
@@ -418,7 +451,7 @@ async function issueVpn(chat: number, tgId: number, p: Park, d: Driver, link: Li
     });
   } catch (e) {
     console.error("vpn create:", e);
-    return send(chat, "❌ Не удалось создать VPN-ключ. Попробуйте позже или обратитесь к диспетчеру.", MAIN_KB);
+    return send(chat, "❌ Не удалось создать VPN-ключ. Попробуйте позже или обратитесь к диспетчеру.", driverKb(false));
   }
 
   const { data: row, error } = await sb.from("i2_vpn").upsert({
@@ -432,7 +465,7 @@ async function issueVpn(chat: number, tgId: number, p: Park, d: Driver, link: Li
     disabled_reason: null,
   }, { onConflict: "driver_id" }).select().single();
   if (error || !row) {
-    return send(chat, "❌ Ошибка записи VPN. Попробуйте позже.", MAIN_KB);
+    return send(chat, "❌ Ошибка записи VPN. Попробуйте позже.", driverKb(false));
   }
 
   const now = new Date();
@@ -448,7 +481,7 @@ async function issueVpn(chat: number, tgId: number, p: Park, d: Driver, link: Li
     await sb.from("i2_vpn").update({
       status: "disabled", disabled_reason: "списание не прошло",
     }).eq("id", row.id);
-    return send(chat, "❌ Не удалось списать оплату VPN. Ключ не активирован.", MAIN_KB);
+    return send(chat, "❌ Не удалось списать оплату VPN. Ключ не активирован.", driverKb(false));
   }
 
   const next = new Date(now.getTime() + 30 * 86400_000);
@@ -468,7 +501,7 @@ async function issueVpn(chat: number, tgId: number, p: Park, d: Driver, link: Li
     `✅ VPN подключён · списано ${money(VPN_PRICE)}.\n` +
     `Следующее списание через ~30 дней. При нехватке баланса доступ отключится.` +
     stubNote,
-    MAIN_KB);
+    driverKb(false));
   await sendVpnKey(chat, creds.accessUri);
 }
 
@@ -534,9 +567,18 @@ async function processVpnBilling(p: Park) {
 async function askPhone(chat: number) {
   await send(chat,
     "👋 <b>Бот парка «Интерсити 2»</b>\n\n" +
-    "Смена, трудовой договор и VPN — в одном боте.\n" +
-    "Нажмите кнопку ниже и отправьте <b>свой</b> номер телефона из профиля Яндекс Про.",
+    "Водителям: отправьте <b>свой</b> номер из Яндекс Про.\n" +
+    "Сотрудникам: если ваш Telegram id или телефон в whitelist — откроется админ-кабинет " +
+    "(можно просто нажать /start, если id уже в списке).",
     PHONE_KB);
+}
+
+async function openStaffHome(chat: number, staff: Staff, alsoDriver: boolean) {
+  const p = await park();
+  if (!p) return send(chat, "Парк «Интерсити 2» не настроен.", staffKeyboard(alsoDriver));
+  const [text, kb] = await staffHome(sb, p.id, staff);
+  await send(chat, "🛠 Кабинет сотрудника 👇", staffKeyboard(alsoDriver));
+  await send(chat, text, { inline_keyboard: kb });
 }
 
 async function onMessage(msg: any) {
@@ -550,57 +592,102 @@ async function onMessage(msg: any) {
       return;
     }
     const phone = String(msg.contact.phone_number || "");
+    const staffByPhone = await loadStaff(sb, tgId, phone);
     const p = await park();
-    if (!p) {
-      await send(chat, "Парк «Интерсити 2» пока не настроен в CRM. Обратитесь к диспетчеру.");
-      return;
-    }
-    const { data } = await sb.rpc("i2_bot_find", { p_phone: phone });
+
+    const { data } = p ? await sb.rpc("i2_bot_find", { p_phone: phone }) : { data: [] };
     const found = ((data || []) as Driver[]).sort((a, b) =>
       Number(b.work_status === "working") - Number(a.work_status === "working"));
-    if (!found.length) {
+
+    if (found.length && p) {
+      const d = { ...found[0], balance: Number(found[0].balance) };
+      const isExisting = d.work_status === "working";
+      await sb.from("i2_telegram").upsert({
+        telegram_id: tgId, driver_id: d.id, phone, is_existing: isExisting, linked_at: new Date().toISOString(),
+      });
+      await clearDialog(tgId);
+      const staff = staffByPhone || await loadStaff(sb, tgId);
       await send(chat,
-        `😔 Номер <b>${esc(phone)}</b> не найден в парке «Интерсити 2».\n\n` +
-        "Проверьте номер или обратитесь в парк — без профиля дальше пройти нельзя.",
-        PHONE_KB);
+        `✅ Привязали к профилю в «Интерсити 2», <b>${esc(d.first_name || fullName(d))}</b>.` +
+        (staff ? "\n🛠 Вам также доступен админ-кабинет." : "") +
+        (isExisting
+          ? "\nВы уже работаете в парке — смена и VPN доступны."
+          : "\nДля смены и VPN оформите трудовой договор."),
+        driverKb(!!staff));
+      const link = { telegram_id: tgId, driver_id: d.id, phone, is_existing: isExisting };
+      const [text, kb] = await cabinet(p, await refresh(p, d), link);
+      await send(chat, text, { inline_keyboard: kb });
       return;
     }
-    const d = { ...found[0], balance: Number(found[0].balance) };
-    const isExisting = d.work_status === "working";
-    await sb.from("i2_telegram").upsert({
-      telegram_id: tgId, driver_id: d.id, phone, is_existing: isExisting, linked_at: new Date().toISOString(),
-    });
-    await clearDialog(tgId);
+
+    if (staffByPhone) {
+      await clearDialog(tgId);
+      await send(chat, "✅ Вход сотрудника по телефону из whitelist.", staffKeyboard(false));
+      return openStaffHome(chat, staffByPhone, false);
+    }
+
     await send(chat,
-      `✅ Привязали к профилю в «Интерсити 2», <b>${esc(d.first_name || fullName(d))}</b>.\n` +
-      (isExisting
-        ? "Вы уже работаете в парке — смена и VPN доступны."
-        : "Для смены и VPN оформите трудовой договор (кнопка «📄 Трудовой договор»)."),
-      MAIN_KB);
-    const link = { telegram_id: tgId, driver_id: d.id, phone, is_existing: isExisting };
-    const [text, kb] = await cabinet(p, await refresh(p, d), link);
+      `😔 Номер <b>${esc(phone)}</b> не найден среди водителей «Интерсити 2» и не в whitelist сотрудников.\n\n` +
+      "Водителям — проверьте номер в Яндекс Про. Сотрудникам — попросите владельца добавить id/телефон.",
+      PHONE_KB);
+    return;
+  }
+
+  let staff = await loadStaff(sb, tgId);
+  const linked = await linkedDriver(tgId);
+  if (!linked && !staff) return askPhone(chat);
+
+  const dialog = await getDialog(tgId);
+  if (staff && dialog?.step?.startsWith("staff_add") && msg.text && !msg.text.startsWith("/")) {
+    const asOwner = dialog.step === "staff_add_owner";
+    const result = await addStaffMember(sb, staff, msg.text, asOwner);
+    await clearDialog(tgId);
+    if (!result.ok) {
+      await send(chat, `❌ ${esc(result.error)}`, staffKeyboard(!!linked));
+      return;
+    }
+    await send(chat, `✅ Добавлен: <b>${esc(result.label)}</b>`, staffKeyboard(!!linked));
+    const [text, kb] = await staffTeamPage(sb, staff);
     await send(chat, text, { inline_keyboard: kb });
     return;
   }
 
-  const linked = await linkedDriver(tgId);
-  if (!linked) return askPhone(chat);
+  // --- сотрудник (без обязательного профиля водителя) ---
+  if (staff && (
+    msg.text === BTN_ADMIN || msg.text === BTN_STAFF_HOME || msg.text === "/admin" ||
+    msg.text === BTN_STAFF_TEAM || (msg.text === "/start" && !linked)
+  )) {
+    if (msg.text === BTN_STAFF_TEAM) {
+      const [text, kb] = await staffTeamPage(sb, staff);
+      await send(chat, text, { inline_keyboard: kb });
+      return;
+    }
+    return openStaffHome(chat, staff, !!linked);
+  }
+
+  if (!linked) {
+    // сотрудник без водительского профиля
+    if (msg.text === BTN_LOGOUT) {
+      await clearDialog(tgId);
+      await send(chat, "👋 Вы вышли из меню сотрудника. Напишите /start, чтобы снова войти.", { remove_keyboard: true });
+      return;
+    }
+    return openStaffHome(chat, staff!, false);
+  }
+
   const { link, driver: d0 } = linked;
   const p = await park();
-  if (!p || p.id !== d0.park_id) {
-    // водитель должен быть именно в Интерсити 2
-    if (!p) return send(chat, "Парк временно недоступен.");
-  }
-  const parkOk = p!;
+  if (!p) return send(chat, "Парк временно недоступен.");
+  const parkOk = p;
   let d = d0;
+  staff = staff || await loadStaff(sb, tgId);
 
-  const dialog = await getDialog(tgId);
   if (dialog?.step?.startsWith("f") && msg.text && !msg.text.startsWith("/")) {
     const idx = Number(dialog.step.slice(1));
     const step = FIELD_STEPS[idx];
     if (!step) {
       await clearDialog(tgId);
-      return send(chat, "Сессия регистрации сброшена. Нажмите «📄 Трудовой договор».", MAIN_KB);
+      return send(chat, "Сессия регистрации сброшена. Нажмите «📄 Трудовой договор».", driverKb(!!staff));
     }
     let value = String(msg.text).trim();
     if (step.key.endsWith("_date") || step.key.includes("issued") || step.key.includes("expires") || step.key === "birth_date") {
@@ -618,7 +705,6 @@ async function onMessage(msg: any) {
       await send(chat, `✅ Сохранил.\n\n${FIELD_STEPS[next].prompt}`);
       return;
     }
-    // подтверждение
     await setDialog(tgId, "confirm", payload);
     const dates = defaultContractDates();
     await send(chat,
@@ -647,21 +733,117 @@ async function onMessage(msg: any) {
   if (msg.text === BTN_VPN || msg.text === "/vpn") {
     return issueVpn(chat, tgId, parkOk, d, link);
   }
+  if (msg.text === BTN_DRIVER) {
+    await send(chat, "Кабинет водителя 👇", driverKb(!!staff));
+  }
 
   if (msg.text === "/start") {
-    await send(chat, "Главное меню бота «Интерсити 2» 👇", MAIN_KB);
+    await send(chat, "Главное меню бота «Интерсити 2» 👇", driverKb(!!staff));
   }
   d = await refresh(parkOk, d);
   const [text, kb] = await cabinet(parkOk, d, link);
   await send(chat, text, { inline_keyboard: kb });
 }
 
+async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
+  const chat = cq.message.chat.id as number;
+  const msgId = cq.message.message_id as number;
+  const data = String(cq.data || "");
+  const p = await park();
+  if (!p) return answer(cq.id, "Парк недоступен");
+
+  if (data === "S") {
+    await answer(cq.id);
+    const [text, kb] = await staffHome(sb, p.id, staff);
+    return edit(chat, msgId, text, kb);
+  }
+  if (data.startsWith("SC|") || data.startsWith("SCR|")) {
+    await answer(cq.id);
+    const status = data.startsWith("SCR") ? "requested" : "issued";
+    const page = Number(data.split("|")[1] || 0);
+    const [text, kb] = await staffContractsPage(sb, status, page);
+    return edit(chat, msgId, text, kb);
+  }
+  if (data.startsWith("SCI|")) {
+    await answer(cq.id);
+    const driverId = data.slice(4);
+    const [text, kb] = await contractInfo(sb, driverId);
+    return edit(chat, msgId, text, kb);
+  }
+  if (data.startsWith("SCS|")) {
+    const driverId = data.slice(4);
+    const result = await markContractSigned(sb, driverId);
+    if (!result.ok) return answer(cq.id, result.error || "Ошибка", true);
+    await answer(cq.id, "Подписан");
+    await notifyDriverSigned(send, sb, driverId);
+    const [text, kb] = await staffContractsPage(sb, "issued", 0);
+    return edit(chat, msgId, `✅ Договор отмечен подписанным${result.name ? `: ${esc(result.name)}` : ""}.\n\n` + text, kb);
+  }
+  if (data.startsWith("SV|")) {
+    await answer(cq.id);
+    const page = Number(data.split("|")[1] || 0);
+    const [text, kb] = await staffVpnPage(sb, page);
+    return edit(chat, msgId, text, kb);
+  }
+  if (data.startsWith("SH|")) {
+    await answer(cq.id);
+    const page = Number(data.split("|")[1] || 0);
+    const [text, kb] = await staffShiftsPage(sb, p.id, page);
+    return edit(chat, msgId, text, kb);
+  }
+  if (data.startsWith("SHE|")) {
+    const shiftId = data.slice(4);
+    const result = await staffEndShift(sb, shiftId);
+    if (!result.ok) return answer(cq.id, result.error || "Ошибка", true);
+    await answer(cq.id, "Смена снята");
+    const [text, kb] = await staffShiftsPage(sb, p.id, 0);
+    return edit(chat, msgId, "✅ Смена снята сотрудником.\n\n" + text, kb);
+  }
+  if (data === "ST") {
+    await answer(cq.id);
+    const [text, kb] = await staffTeamPage(sb, staff);
+    return edit(chat, msgId, text, kb);
+  }
+  if (data === "STA" || data === "STAO") {
+    await answer(cq.id);
+    await setDialog(cq.from.id, data === "STAO" ? "staff_add_owner" : "staff_add", {});
+    return send(chat,
+      "➕ Пришлите одним сообщением:\n" +
+      "• Telegram id числом или <code>tg:123456789</code>\n" +
+      "• или телефон сотрудника\n\n" +
+      (data === "STAO" ? "Роль: <b>владелец</b>." : "Роль: <b>менеджер</b>."),
+      staffKeyboard(alsoDriver));
+  }
+  if (data.startsWith("STR|")) {
+    const id = data.slice(4);
+    const result = await removeStaffMember(sb, staff, id);
+    if (!result.ok) return answer(cq.id, result.error || "Ошибка", true);
+    await answer(cq.id, "Убран");
+    const [text, kb] = await staffTeamPage(sb, staff);
+    return edit(chat, msgId, text, kb);
+  }
+  await answer(cq.id);
+}
+
 async function onCallback(cq: any) {
   const chat = cq.message.chat.id as number;
   const msgId = cq.message.message_id as number;
   const data = String(cq.data || "");
+  const staff = await loadStaff(sb, cq.from.id);
   const linked = await linkedDriver(cq.from.id);
+
+  // админ-колбэки (S…) — только сотрудникам, профиль водителя не обязателен
+  if (data === "S" || data.startsWith("SC") || data.startsWith("SV") || data.startsWith("SH") ||
+      data === "ST" || data.startsWith("STA") || data.startsWith("STR")) {
+    if (!staff) return answer(cq.id, "Нет доступа сотрудника", true);
+    return onStaffCallback(cq, staff, !!linked);
+  }
+
   if (!linked) {
+    if (staff) {
+      await answer(cq.id);
+      return openStaffHome(chat, staff, false);
+    }
     await answer(cq.id, "Войдите заново");
     return askPhone(chat);
   }
@@ -686,7 +868,7 @@ async function onCallback(cq: any) {
     const dialog = await getDialog(cq.from.id);
     await answer(cq.id);
     if (!dialog || dialog.step !== "confirm") {
-      return send(chat, "Данные устарели. Начните договор заново.", MAIN_KB);
+      return send(chat, "Данные устарели. Начните договор заново.", driverKb(!!staff));
     }
     return finishContract(chat, cq.from.id, d, dialog.payload);
   }
@@ -696,7 +878,7 @@ async function onCallback(cq: any) {
     if (data === "VSHOW") {
       const vpn = await getVpn(d.id);
       if (vpn?.access_uri) return sendVpnKey(chat, vpn.access_uri);
-      return send(chat, "Ключ не найден. Нажмите «Получить VPN».", MAIN_KB);
+      return send(chat, "Ключ не найден. Нажмите «Получить VPN».", driverKb(!!staff));
     }
     return issueVpn(chat, cq.from.id, p, d, link);
   }
