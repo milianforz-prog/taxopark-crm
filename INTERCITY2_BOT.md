@@ -95,11 +95,17 @@ Header: x-i2-secret: <INTERCITY2_BILLING_SECRET>
 |------------|------------|
 | `SUPABASE_URL` / `SUPABASE_SERVICE_ROLE_KEY` | как у других функций |
 | `VPN_PROVIDER` | `stub` (по умолчанию) или `hiddify` |
-| `VPN_PANEL_URL` | базовый URL панели (без ключа в логах) |
-| `VPN_PANEL_API_KEY` | API-ключ панели |
+| `VPN_PANEL_URL` | origin панели (`https://intersity.ru`) **или** origin+admin path |
+| `VPN_PANEL_ADMIN_PATH` | Hiddify **Proxy Path for Admins** (если URL без path). Обязателен для API |
+| `VPN_PANEL_API_KEY` | **UUID админа** из admin-ссылки (`…/<admin_path>/<UUID>/admin/`). Это **не** «общий секретный ключ» из Settings |
+| `VPN_PANEL_CLIENT_PATH` | Hiddify **Proxy Path for Clients** — для subscription URI `https://domain/<client>/<user_uuid>/` |
 | `VPN_INBOUND_ID` | опционально id inbound/profile |
 | `VPN_REMARK_PREFIX` | префикс имени клиента (по умолчанию `intercity2`) |
+| `VPN_PACKAGE_DAYS` | опционально срок пакета в панели (по умолчанию `3650`; биллинг бота гасит через `enable=false`) |
+| `VPN_USAGE_LIMIT_GB` | опционально лимит GB (по умолчанию `1000`) |
 | `INTERCITY2_BILLING_SECRET` | секрет для `?task=vpn_billing` |
+
+Hiddify Admin API v2: `POST https://<domain>/<ADMIN_PATH>/api/v2/admin/user/` с заголовком `Hiddify-API-Key: <ADMIN_UUID>`. Без admin path корень домена отдаёт decoy-сайт (не панель) → 404/HTML и ошибка «Не удалось создать VPN-ключ».
 
 Пока нет реальной панели — оставляйте `VPN_PROVIDER=stub`. Заглушка **не выдаёт живые credentials** (URI с `127.0.0.1` / `stub.invalid`).
 
