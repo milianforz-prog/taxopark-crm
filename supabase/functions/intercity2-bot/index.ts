@@ -34,6 +34,7 @@ import {
   staffShiftsPage,
   staffTeamPage,
   staffVpnPage,
+  staffWorkingPage,
   type CarClass,
   type Staff,
 } from "./staff.ts";
@@ -1025,15 +1026,28 @@ async function onMessage(msg: any) {
     return;
   }
 
-  let staff = await loadStaff(sb, tgId);
   const linked = await linkedDriver(tgId);
+  // staff по TG или по телефону привязанного водителя (owner +996… и т.п.)
+  let staff = await loadStaff(sb, tgId, linked?.link.phone || linked?.driver.phone);
   const dialog = await getDialog(tgId);
 
   if (msg.text === "/start") {
+    await clearDialog(tgId);
     if (staff && !linked) {
       return openStaffHome(chat, staff, false);
     }
-    await clearDialog(tgId);
+    if (linked) {
+      const p = await park();
+      if (!p) return send(chat, "Парк временно недоступен.", driverKb(!!staff));
+      const d = await refresh(p, linked.driver);
+      const greet = staff
+        ? "Главное меню 👇\nДоступны кабинет водителя и кнопка <b>🛠 Админ</b>."
+        : "Главное меню бота «Интерсити 2» 👇";
+      await send(chat, greet, driverKb(!!staff));
+      const [text, kb] = await cabinet(p, d, linked.link);
+      await send(chat, text, { inline_keyboard: kb });
+      return;
+    }
     return askPhone(chat);
   }
 
@@ -1316,13 +1330,12 @@ async function onMessage(msg: any) {
   if (msg.text === BTN_VPN || msg.text === "/vpn") {
     return askVpnPaymentConfirm(chat, parkOk, d, link);
   }
-  if (msg.text === BTN_DRIVER) {
-    await send(chat, "Кабинет водителя 👇", driverKb(!!staff));
-  }
-
-  if (msg.text === "/start") {
-    await send(chat, "Главное меню бота «Интерсити 2» 👇", driverKb(!!staff));
-  }
+  // любая кнопка reply-меню / неизвестный текст → кабинет + постоянная reply-клава
+  await send(chat,
+    msg.text === BTN_DRIVER || msg.text === BTN_CABINET
+      ? "Кабинет водителя 👇"
+      : "Главное меню бота «Интерсити 2» 👇",
+    driverKb(!!staff));
   d = await refresh(parkOk, d);
   const [text, kb] = await cabinet(parkOk, d, link);
   await send(chat, text, { inline_keyboard: kb });
@@ -1447,6 +1460,12 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
     await answer(cq.id);
     const page = Number(data.split("|")[1] || 0);
     const [text, kb] = await staffShiftsPage(sb, p.id, page);
+    return edit(chat, msgId, text, kb);
+  }
+  if (data.startsWith("SW|")) {
+    await answer(cq.id);
+    const page = Number(data.split("|")[1] || 0);
+    const [text, kb] = await staffWorkingPage(sb, p.id, page);
     return edit(chat, msgId, text, kb);
   }
   if (data.startsWith("SHE|")) {
@@ -1583,11 +1602,12 @@ async function onCallback(cq: any) {
   const chat = cq.message.chat.id as number;
   const msgId = cq.message.message_id as number;
   const data = String(cq.data || "");
-  const staff = await loadStaff(sb, cq.from.id);
   const linked = await linkedDriver(cq.from.id);
+  const staff = await loadStaff(sb, cq.from.id, linked?.link.phone || linked?.driver.phone);
 
   // админ-колбэки (S…) — только сотрудникам, профиль водителя не обязателен
   if (data === "S" || data.startsWith("SC") || data.startsWith("SV") || data.startsWith("SH") ||
+      data.startsWith("SW") ||
       data === "SP" || data.startsWith("SPE") || data.startsWith("SA") || data.startsWith("SD") ||
       data === "SSY" || data === "SB" || data === "SBY" || data === "SBN" ||
       data === "ST" || data.startsWith("STA") || data.startsWith("STR")) {
