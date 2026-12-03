@@ -88,37 +88,67 @@ type Counts = {
   tg_linked: number;
 };
 
+/** Count park drivers among given ids (no FK embed — i2_* не ссылаются на drivers в схеме). */
+async function countParkDriverIds(
+  sb: SupabaseClient,
+  parkId: string,
+  driverIds: string[],
+): Promise<number> {
+  if (!driverIds.length) return 0;
+  let total = 0;
+  for (let i = 0; i < driverIds.length; i += 200) {
+    const chunk = driverIds.slice(i, i + 200);
+    const { count, error } = await sb.from("drivers")
+      .select("id", { count: "exact", head: true })
+      .eq("park_id", parkId)
+      .in("id", chunk);
+    if (error) {
+      console.error("countParkDriverIds:", error.message);
+      continue;
+    }
+    total += count ?? 0;
+  }
+  return total;
+}
+
 async function counts(sb: SupabaseClient, parkId: string): Promise<Counts> {
   const [
-    issued, requested, vpnOff, vpnOn, shifts, apps,
-    driversTotal, driversActive, driversFired, driversWorking, tgLinked,
+    issued, requested, vpnOff, shifts, apps,
+    driversTotal, driversActive, driversFired, driversWorking,
+    vpnActiveRows, tgRows,
   ] = await Promise.all([
     sb.from("i2_contracts").select("id", { count: "exact", head: true }).eq("status", "issued"),
     sb.from("i2_contracts").select("id", { count: "exact", head: true }).eq("status", "requested"),
     sb.from("i2_vpn").select("id", { count: "exact", head: true }).eq("status", "disabled"),
-    sb.from("i2_vpn").select("id, drivers!inner(park_id)", { count: "exact", head: true })
-      .eq("status", "active").eq("drivers.park_id", parkId),
     sb.from("shifts").select("id", { count: "exact", head: true }).eq("park_id", parkId).eq("status", "active"),
     sb.from("i2_park_applications").select("id", { count: "exact", head: true }).eq("status", "pending"),
     sb.from("drivers").select("id", { count: "exact", head: true }).eq("park_id", parkId),
     sb.from("drivers").select("id", { count: "exact", head: true }).eq("park_id", parkId).neq("work_status", "fired"),
     sb.from("drivers").select("id", { count: "exact", head: true }).eq("park_id", parkId).eq("work_status", "fired"),
     sb.from("drivers").select("id", { count: "exact", head: true }).eq("park_id", parkId).eq("work_status", "working"),
-    sb.from("i2_telegram").select("telegram_id, drivers!inner(park_id)", { count: "exact", head: true })
-      .eq("drivers.park_id", parkId),
+    sb.from("i2_vpn").select("driver_id").eq("status", "active"),
+    sb.from("i2_telegram").select("driver_id"),
   ]);
+
+  const vpnIds = [...new Set((vpnActiveRows.data || []).map((r) => String(r.driver_id)).filter(Boolean))];
+  const tgIds = [...new Set((tgRows.data || []).map((r) => String(r.driver_id)).filter(Boolean))];
+  const [vpn_active, tg_linked] = await Promise.all([
+    countParkDriverIds(sb, parkId, vpnIds),
+    countParkDriverIds(sb, parkId, tgIds),
+  ]);
+
   return {
     contracts_issued: issued.count ?? 0,
     contracts_requested: requested.count ?? 0,
     vpn_disabled: vpnOff.count ?? 0,
-    vpn_active: vpnOn.count ?? 0,
+    vpn_active,
     shifts_active: shifts.count ?? 0,
     apps_pending: apps.count ?? 0,
     drivers_total: driversTotal.count ?? 0,
     drivers_active: driversActive.count ?? 0,
     drivers_fired: driversFired.count ?? 0,
     drivers_working: driversWorking.count ?? 0,
-    tg_linked: tgLinked.count ?? 0,
+    tg_linked,
   };
 }
 
@@ -182,7 +212,7 @@ export async function staffDriversPage(
   const { data, count } = await sb.from("drivers")
     .select("id, last_name, first_name, middle_name, phone, work_status, balance", { count: "exact" })
     .eq("park_id", parkId)
-    .order("last_name", { ascending: true, nullsFirst: false })
+    .order("last_name", { ascending: true })
     .range(from, from + PAGE - 1);
   const total = count ?? 0;
   const lines = [

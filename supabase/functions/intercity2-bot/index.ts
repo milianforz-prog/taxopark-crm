@@ -106,8 +106,14 @@ async function tgForm(method: string, form: FormData) {
   return res.json();
 }
 
-const send = (chat: number, text: string, markup?: unknown) =>
-  tg("sendMessage", { chat_id: chat, text, parse_mode: "HTML", disable_web_page_preview: true, reply_markup: markup });
+const send = (chat: number, text: string, markup?: unknown) => {
+  const params: Record<string, unknown> = {
+    chat_id: chat, text, parse_mode: "HTML", disable_web_page_preview: true,
+  };
+  // не слать reply_markup: undefined — и всегда передавать валидную клавиатуру целиком
+  if (markup != null) params.reply_markup = markup;
+  return tg("sendMessage", params);
+};
 
 const edit = (chat: number, msg: number, text: string, kb: Btn[][]) =>
   tg("editMessageText", {
