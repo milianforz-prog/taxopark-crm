@@ -17,7 +17,7 @@ import {
   EMP_LABEL,
   listStaffTelegramIds,
   loadStaff,
-  markContractSigned,
+  markContractSignedWithFile,
   notifyDriverSigned,
   removeStaffMember,
   setClassPrice,
@@ -357,7 +357,10 @@ async function cabinet(p: Park, d: Driver, link: Link): Promise<[string, Btn[][]
     offer.carClass ? `🏷 Класс: <b>${esc(offer.label)}</b>` : "🏷 Класс авто: не определён",
     `📍 Сейчас: ${STATUS[d.current_status || "offline"] || STATUS.offline}`,
     "",
-    `📄 Договор: <b>${contract ? CONTRACT_STATUS[contract.status] : "не оформлен"}</b>` +
+    `📄 Договор: <b>${
+      contract?.status === "issued" ? "на подписи у админа" :
+      contract ? CONTRACT_STATUS[contract.status] : "не оформлен"
+    }</b>` +
     (contract?.status === "signed" ? "" : " (можно оформить позже)"),
     "",
   ];
@@ -434,8 +437,9 @@ async function startContract(chat: number, tgId: number, d: Driver) {
   }
   if (existing?.status === "issued") {
     return send(chat,
-      `📄 Договор <b>выдан</b>. Подпишите бумажный экземпляр в парке.\n` +
-      `Статус «подписан» ставит сотрудник в админ-кабинете бота — после этого откроются смена и VPN.`,
+      `📄 Договор на подписи у администрации.\n` +
+      `Черновик уже у сотрудников. Вы получите <b>подписанный файл</b> в боте только после того, ` +
+      `как админ загрузит его обратно.`,
       driverKb(false));
   }
   const dates = defaultContractDates();
@@ -500,23 +504,40 @@ async function finishContract(chat: number, tgId: number, d: Driver, payload: Re
   const asBlobPart = (u: Uint8Array) =>
     u.buffer.slice(u.byteOffset, u.byteOffset + u.byteLength) as ArrayBuffer;
 
-  const pdf = new FormData();
-  pdf.append("chat_id", String(chat));
-  pdf.append("caption", `📄 Трудовой договор — ${fields.full_name}\nФормат: PDF · статус: выдан`);
-  pdf.append("document", new Blob([asBlobPart(files.pdf)], { type: "application/pdf" }), `${files.fileBase}.pdf`);
-  await tgForm("sendDocument", pdf);
+  // Черновик — только сотрудникам. Водителю файл после загрузки админом.
+  const staffIds = await listStaffTelegramIds(sb);
+  for (const staffChat of staffIds) {
+    try {
+      const pdf = new FormData();
+      pdf.append("chat_id", String(staffChat));
+      pdf.append("caption",
+        `📄 <b>Договор на подпись</b>\n` +
+        `${fields.full_name}\n` +
+        `Водитель TG: <code>${tgId}</code>\n` +
+        `Подпишите и загрузите файл: Админ → «📄 К подписи» → «📤 Загрузить».`);
+      pdf.append("parse_mode", "HTML");
+      pdf.append("document", new Blob([asBlobPart(files.pdf)], { type: "application/pdf" }), `${files.fileBase}.pdf`);
+      await tgForm("sendDocument", pdf);
 
-  const docx = new FormData();
-  docx.append("chat_id", String(chat));
-  docx.append("document", new Blob([asBlobPart(files.docx)], {
-    type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-  }), `${files.fileBase}.docx`);
-  await tgForm("sendDocument", docx);
+      const docx = new FormData();
+      docx.append("chat_id", String(staffChat));
+      docx.append("document", new Blob([asBlobPart(files.docx)], {
+        type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      }), `${files.fileBase}.docx`);
+      await tgForm("sendDocument", docx);
+
+      await send(staffChat,
+        `📤 После подписи: Админ → «📄 К подписи» → выберите водителя → «📤 Загрузить подписанный».\n` +
+        `Только загруженный файл уйдёт водителю.`);
+    } catch (e) {
+      console.error("contract notify staff:", staffChat, e);
+    }
+  }
 
   await send(chat,
-    "✅ Договор <b>выдан</b> (PDF + Word).\n\n" +
-    "Подпись и печать в боте не ставятся. Распечатайте и подпишите в парке.\n" +
-    "Смена уже доступна; статус «подписан» ставит сотрудник в админ-кабинете.",
+    "✅ Анкета принята. Черновик договора <b>отправлен сотрудникам на подпись</b>.\n\n" +
+    "Вам придёт <b>подписанный файл</b> в этот чат только после того, как админ загрузит его в бота.\n" +
+    "Смена уже доступна; статус «подписан» появится после загрузки файла админом.",
     driverKb(false));
 }
 
@@ -991,6 +1012,52 @@ async function onMessage(msg: any) {
   const chat = msg.chat.id as number;
   const tgId = msg.from.id as number;
 
+  // админ загружает подписанный договор (документ)
+  if (msg.document) {
+    const dialogUp = await getDialog(tgId);
+    if (dialogUp?.step === "staff_contract_upload") {
+      const staffUp = await loadStaff(sb, tgId);
+      if (!staffUp) {
+        await clearDialog(tgId);
+        return send(chat, "Нет доступа сотрудника.");
+      }
+      const driverId = String(dialogUp.payload.driver_id || "");
+      if (!driverId) {
+        await clearDialog(tgId);
+        return send(chat, "Сессия загрузки сброшена. Откройте договор снова.", staffKeyboard(false));
+      }
+      const fileId = String(msg.document.file_id || "");
+      const fileName = msg.document.file_name ? String(msg.document.file_name) : "signed.pdf";
+      const result = await markContractSignedWithFile(sb, driverId, fileId, fileName, tgId);
+      if (!result.ok) {
+        return send(chat, `❌ ${esc(result.error || "Ошибка")}`, staffKeyboard(true));
+      }
+      await clearDialog(tgId);
+      await send(chat,
+        `✅ Договор <b>${esc(result.name || "")}</b> подписан (файл принят).\n` +
+        "Отправляю файл водителю…",
+        staffKeyboard(true));
+      if (result.telegramId) {
+        try {
+          await notifyDriverSigned(send, sb, driverId);
+          await tg("sendDocument", {
+            chat_id: result.telegramId,
+            document: fileId,
+            caption: `📄 Подписанный трудовой договор — ${result.name || ""}`,
+          });
+        } catch (e) {
+          console.error("send signed to driver:", e);
+          await send(chat, "⚠️ Файл принят, но не удалось отправить водителю в TG. Перешлите вручную.");
+        }
+      } else {
+        await send(chat, "⚠️ У договора нет telegram_id водителя — перешлите файл вручную.");
+      }
+      const [text, kb] = await staffContractsPage(sb, "issued", 0);
+      await send(chat, text, { inline_keyboard: kb });
+      return;
+    }
+  }
+
   if (msg.contact) {
     if (msg.contact.user_id !== tgId) {
       await send(chat, "⛔ Отправьте <b>свой</b> номер кнопкой «📱 Отправить номер телефона».", PHONE_KB);
@@ -1441,14 +1508,19 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
     const [text, kb] = await contractInfo(sb, driverId);
     return edit(chat, msgId, text, kb);
   }
-  if (data.startsWith("SCS|")) {
+  if (data.startsWith("SCU|")) {
     const driverId = data.slice(4);
-    const result = await markContractSigned(sb, driverId);
-    if (!result.ok) return answer(cq.id, result.error || "Ошибка", true);
-    await answer(cq.id, "Подписан");
-    await notifyDriverSigned(send, sb, driverId);
-    const [text, kb] = await staffContractsPage(sb, "issued", 0);
-    return edit(chat, msgId, `✅ Договор отмечен подписанным${result.name ? `: ${esc(result.name)}` : ""}.\n\n` + text, kb);
+    await answer(cq.id);
+    await setDialog(cq.from.id, "staff_contract_upload", { driver_id: driverId });
+    return send(chat,
+      "📤 Пришлите <b>подписанный файл</b> договора (PDF/DOC) одним сообщением-документом.\n" +
+      "После приёма файла статус станет «подписан» и <b>этот же файл</b> уйдёт водителю.\n" +
+      "Без загрузки файла водитель договор не получит.",
+      staffKeyboard(alsoDriver));
+  }
+  // старая кнопка «отметить подписанным» без файла — больше не действует
+  if (data.startsWith("SCS|")) {
+    return answer(cq.id, "Нужна загрузка файла: «📤 Загрузить подписанный»", true);
   }
   if (data.startsWith("SV|")) {
     await answer(cq.id);
@@ -1461,6 +1533,25 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
     const page = Number(data.split("|")[1] || 0);
     const [text, kb] = await staffShiftsPage(sb, p.id, page);
     return edit(chat, msgId, text, kb);
+  }
+  if (data === "SHRF") {
+    await answer(cq.id, "Обновляю статусы…");
+    const { data: active } = await sb.from("shifts")
+      .select("driver_id")
+      .eq("park_id", p.id)
+      .eq("status", "active");
+    const ids = [...new Set((active || []).map((r) => String(r.driver_id)))];
+    let ok = 0;
+    for (const id of ids) {
+      const { data: d0 } = await sb.from("drivers").select("*").eq("id", id).maybeSingle();
+      if (!d0) continue;
+      await refresh(p, { ...d0, balance: Number(d0.balance) } as Driver);
+      ok++;
+    }
+    const [text, kb] = await staffShiftsPage(sb, p.id, 0);
+    return edit(chat, msgId,
+      `🔄 Обновлены статусы Fleet для <b>${ok}</b> водителей с активной сменой бота.\n\n` + text,
+      kb);
   }
   if (data.startsWith("SW|")) {
     await answer(cq.id);
@@ -1607,7 +1698,7 @@ async function onCallback(cq: any) {
 
   // админ-колбэки (S…) — только сотрудникам, профиль водителя не обязателен
   if (data === "S" || data.startsWith("SC") || data.startsWith("SV") || data.startsWith("SH") ||
-      data.startsWith("SW") ||
+      data === "SHRF" || data.startsWith("SW") ||
       data === "SP" || data.startsWith("SPE") || data.startsWith("SA") || data.startsWith("SD") ||
       data === "SSY" || data === "SB" || data === "SBY" || data === "SBN" ||
       data === "ST" || data.startsWith("STA") || data.startsWith("STR")) {
