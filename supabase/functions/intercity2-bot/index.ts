@@ -522,6 +522,98 @@ async function chargeDriver(p: Park, d: Driver, amount: number, description: str
   }, { "X-Idempotency-Token": idempotency.replace(/-/g, "").slice(0, 32) });
 }
 
+/** Подтянуть всех водителей парка из Fleet в CRM `drivers` (как sync). */
+async function syncParkDriversFromFleet(p: Park): Promise<{ count: number }> {
+  const rows: Record<string, unknown>[] = [];
+  let offset = 0;
+  while (true) {
+    const resp = await fleet(p, "/v1/parks/driver-profiles/list", {
+      query: { park: { id: p.fleet_park_id } },
+      fields: {
+        account: ["balance", "last_transaction_date"],
+        driver_profile: ["id", "first_name", "last_name", "middle_name", "phones", "work_status", "hire_date"],
+        current_status: ["status", "status_updated_at"],
+        car: ["brand", "model", "number"],
+      },
+      limit: 1000,
+      offset,
+    });
+    const page = resp.driver_profiles ?? [];
+    for (const item of page) {
+      const dp = item.driver_profile ?? {};
+      const acc = item.accounts?.[0] ?? {};
+      const st = item.current_status ?? {};
+      const car = item.car ?? {};
+      if (!dp.id) continue;
+      rows.push({
+        id: dp.id,
+        park_id: p.id,
+        last_name: dp.last_name ?? null,
+        first_name: dp.first_name ?? null,
+        middle_name: dp.middle_name ?? null,
+        phone: dp.phones?.[0] ?? null,
+        work_status: dp.work_status ?? null,
+        current_status: st.status ?? null,
+        status_updated_at: st.status_updated_at ?? null,
+        balance: Number(acc.balance ?? 0),
+        last_transaction_at: acc.last_transaction_date ?? null,
+        hire_date: dp.hire_date ? String(dp.hire_date).slice(0, 10) : null,
+        car: [car.brand, car.model].filter(Boolean).join(" ") || null,
+        car_number: car.number ?? null,
+        updated_at: new Date().toISOString(),
+      });
+    }
+    offset += page.length;
+    if (!page.length || offset >= (resp.total ?? 0)) break;
+  }
+  for (let i = 0; i < rows.length; i += 200) {
+    const chunk = rows.slice(i, i + 200);
+    const { error } = await sb.from("drivers").upsert(chunk, { onConflict: "id" });
+    if (error) throw new Error(`drivers upsert: ${error.message}`);
+  }
+  return { count: rows.length };
+}
+
+async function listChargeableDrivers(parkId: string): Promise<Driver[]> {
+  const { data, error } = await sb.from("drivers")
+    .select("id, park_id, first_name, last_name, middle_name, phone, balance, work_status, current_status")
+    .eq("park_id", parkId)
+    .neq("work_status", "fired");
+  if (error) throw new Error(error.message);
+  return (data || []).map((d) => ({ ...d, balance: Number(d.balance) })) as Driver[];
+}
+
+/** Массовое списание partner_service_manual со всех неуволенных водителей парка. */
+async function bulkChargeParkDrivers(
+  p: Park,
+  amount: number,
+  staffTgId: number,
+): Promise<{ ok: number; fail: number; errors: string[] }> {
+  const drivers = await listChargeableDrivers(p.id);
+  const desc = `Массовое списание (бот Интерсити 2), ${amount.toFixed(2)} ₽`;
+  const batch = crypto.randomUUID().replace(/-/g, "").slice(0, 10);
+  let ok = 0;
+  let fail = 0;
+  const errors: string[] = [];
+  for (const d of drivers) {
+    const idem = `i2b${batch}${String(d.id).replace(/-/g, "").slice(0, 16)}`.slice(0, 32);
+    try {
+      await chargeDriver(p, d, amount, desc, idem);
+      ok++;
+      await sb.from("drivers").update({ balance: Number(d.balance) - amount }).eq("id", d.id);
+    } catch (e) {
+      fail++;
+      const name = fullName(d) || d.id.slice(0, 8);
+      if (errors.length < 15) {
+        errors.push(`${name}: ${String(e).replace(/^Error:\s*/, "").slice(0, 120)}`);
+      }
+      console.error("bulk charge:", d.id, e);
+    }
+  }
+  console.log(`bulk charge by ${staffTgId}: amount=${amount} ok=${ok} fail=${fail}`);
+  return { ok, fail, errors };
+}
+
 /** Показать подтверждение оплаты VPN (без списания). */
 async function askVpnPaymentConfirm(chat: number, p: Park, d: Driver, link: Link) {
   const contract = await getContract(d.id);
@@ -1085,6 +1177,32 @@ async function onMessage(msg: any) {
     await send(chat, text, { inline_keyboard: kb });
     return;
   }
+  if (staff && dialog?.step === "staff_bulk_amount" && msg.text && !msg.text.startsWith("/")) {
+    const pOk = await park();
+    if (!pOk) {
+      await clearDialog(tgId);
+      return send(chat, "Парк недоступен.", staffKeyboard(!!linked));
+    }
+    const raw = String(msg.text).replace(/\s/g, "").replace(",", ".");
+    const amount = Number(raw);
+    if (!Number.isFinite(amount) || amount <= 0 || amount > 1_000_000) {
+      return send(chat, "Введите сумму числом, например <b>500</b> (от 0.01 до 1 000 000 ₽):");
+    }
+    const drivers = await listChargeableDrivers(pOk.id);
+    await setDialog(tgId, "staff_bulk_confirm", { amount });
+    return send(chat,
+      `💸 <b>Подтверждение массового списания</b>\n\n` +
+      `Сумма с <b>каждого</b> водителя: <b>${money(amount)}</b>\n` +
+      `Водителей (не уволены): <b>${drivers.length}</b>\n` +
+      `Итого ориентир: <b>${money(amount * drivers.length)}</b>\n` +
+      `Категория Fleet: <code>partner_service_manual</code>\n\n` +
+      `Списать сейчас?`,
+      {
+        inline_keyboard: [
+          [btn(`✅ Списать ${money(amount)} × ${drivers.length}`, "SBY"), btn("❌ Отмена", "SBN")],
+        ],
+      });
+  }
 
   // --- сотрудник (без обязательного профиля водителя) ---
   if (staff && (
@@ -1330,6 +1448,69 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
       `💰 Введите стоимость смены для класса <b>${CAR_CLASS_LABEL[carClass]}</b> (числом, ₽):`,
       staffKeyboard(alsoDriver));
   }
+  if (data === "SSY") {
+    await answer(cq.id, "Синхронизирую…");
+    try {
+      const result = await syncParkDriversFromFleet(p);
+      const [text, kb] = await staffHome(sb, p.id, staff);
+      return edit(chat, msgId,
+        `🔄 Синк из Fleet: в CRM <b>${result.count}</b> водителей.\n` +
+        `(Telegram-привязки i2_telegram не трогаем — они появляются при /start.)\n\n` + text,
+        kb);
+    } catch (e) {
+      console.error("staff sync:", e);
+      return send(chat, `❌ Синк не удался: ${esc(String(e).slice(0, 280))}`);
+    }
+  }
+  if (data === "SB") {
+    await answer(cq.id);
+    await setDialog(cq.from.id, "staff_bulk_amount", {});
+    return send(chat,
+      "💸 <b>Массовое списание</b>\n\n" +
+      "Введите сумму в ₽, которую списать <b>с каждого</b> водителя парка " +
+      "(неуволенные в CRM).\n" +
+      "Перед списанием лучше нажать «🔄 Синк водителей».",
+      staffKeyboard(alsoDriver));
+  }
+  if (data === "SBN") {
+    await clearDialog(cq.from.id);
+    await answer(cq.id, "Отменено");
+    const [text, kb] = await staffHome(sb, p.id, staff);
+    return edit(chat, msgId, "❌ Массовое списание отменено.\n\n" + text, kb);
+  }
+  if (data === "SBY") {
+    const dialog = await getDialog(cq.from.id);
+    if (!dialog || dialog.step !== "staff_bulk_confirm") {
+      return answer(cq.id, "Сначала введите сумму заново", true);
+    }
+    const amount = Number(dialog.payload.amount);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      await clearDialog(cq.from.id);
+      return answer(cq.id, "Сумма устарела", true);
+    }
+    await answer(cq.id, "Списываю…");
+    await edit(chat, msgId,
+      `⏳ Списываю <b>${money(amount)}</b> с каждого водителя…\nЭто может занять минуту.`,
+      []);
+    try {
+      const report = await bulkChargeParkDrivers(p, amount, cq.from.id);
+      await clearDialog(cq.from.id);
+      const errBlock = report.errors.length
+        ? "\n\nОшибки (до 15):\n" + report.errors.map((e) => `• ${esc(e)}`).join("\n")
+        : "";
+      const [text, kb] = await staffHome(sb, p.id, staff);
+      return edit(chat, msgId,
+        `💸 <b>Массовое списание ${money(amount)}</b>\n` +
+        `✅ Успех: <b>${report.ok}</b>\n` +
+        `❌ Ошибки: <b>${report.fail}</b>` +
+        errBlock + `\n\n` + text,
+        kb);
+    } catch (e) {
+      console.error("bulk charge run:", e);
+      await clearDialog(cq.from.id);
+      return send(chat, `❌ Сбой массового списания: ${esc(String(e).slice(0, 280))}`);
+    }
+  }
   if (data === "ST") {
     await answer(cq.id);
     const [text, kb] = await staffTeamPage(sb, staff);
@@ -1366,6 +1547,7 @@ async function onCallback(cq: any) {
   // админ-колбэки (S…) — только сотрудникам, профиль водителя не обязателен
   if (data === "S" || data.startsWith("SC") || data.startsWith("SV") || data.startsWith("SH") ||
       data === "SP" || data.startsWith("SPE") || data.startsWith("SA") ||
+      data === "SSY" || data === "SB" || data === "SBY" || data === "SBN" ||
       data === "ST" || data.startsWith("STA") || data.startsWith("STR")) {
     if (!staff) return answer(cq.id, "Нет доступа сотрудника", true);
     return onStaffCallback(cq, staff, !!linked);

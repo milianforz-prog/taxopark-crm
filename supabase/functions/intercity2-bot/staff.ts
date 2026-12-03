@@ -80,15 +80,17 @@ type Counts = {
   vpn_disabled: number;
   shifts_active: number;
   apps_pending: number;
+  drivers_park: number;
 };
 
 async function counts(sb: SupabaseClient, parkId: string): Promise<Counts> {
-  const [issued, requested, vpnOff, shifts, apps] = await Promise.all([
+  const [issued, requested, vpnOff, shifts, apps, drivers] = await Promise.all([
     sb.from("i2_contracts").select("id", { count: "exact", head: true }).eq("status", "issued"),
     sb.from("i2_contracts").select("id", { count: "exact", head: true }).eq("status", "requested"),
     sb.from("i2_vpn").select("id", { count: "exact", head: true }).eq("status", "disabled"),
     sb.from("shifts").select("id", { count: "exact", head: true }).eq("park_id", parkId).eq("status", "active"),
     sb.from("i2_park_applications").select("id", { count: "exact", head: true }).eq("status", "pending"),
+    sb.from("drivers").select("id", { count: "exact", head: true }).eq("park_id", parkId).neq("work_status", "fired"),
   ]);
   return {
     contracts_issued: issued.count ?? 0,
@@ -96,6 +98,7 @@ async function counts(sb: SupabaseClient, parkId: string): Promise<Counts> {
     vpn_disabled: vpnOff.count ?? 0,
     shifts_active: shifts.count ?? 0,
     apps_pending: apps.count ?? 0,
+    drivers_park: drivers.count ?? 0,
   };
 }
 
@@ -124,6 +127,7 @@ export async function staffHome(
     `🛠 <b>Админ · Интерсити 2</b>`,
     `Роль: <b>${staff.role === "owner" ? "владелец" : "менеджер"}</b>`,
     "",
+    `🚕 Водители в CRM: <b>${c.drivers_park}</b>`,
     `🆕 Заявки в парк: <b>${c.apps_pending}</b>`,
     `📄 Договоры к подписи (выдан): <b>${c.contracts_issued}</b>`,
     `📝 Договоры запрошены: <b>${c.contracts_requested}</b>`,
@@ -139,6 +143,8 @@ export async function staffHome(
     [btn(`🔐 VPN проблемы (${c.vpn_disabled})`, "SV|0")],
     [btn(`🕐 Смены (${c.shifts_active})`, "SH|0")],
     [btn("💰 Цены смен", "SP")],
+    [btn("🔄 Синк водителей из Fleet", "SSY")],
+    [btn(`💸 Списать со всех (${c.drivers_park})`, "SB")],
     [btn("👥 Сотрудники", "ST")],
   ];
   return [text, kb];
