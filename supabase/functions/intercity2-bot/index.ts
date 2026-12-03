@@ -24,6 +24,9 @@ import {
   staffAppCard,
   staffAppsPage,
   staffContractsPage,
+  staffDriverCard,
+  staffDriverSearch,
+  staffDriversPage,
   staffEndShift,
   staffHome,
   staffKeyboard,
@@ -1190,10 +1193,14 @@ async function onMessage(msg: any) {
     }
     const drivers = await listChargeableDrivers(pOk.id);
     await setDialog(tgId, "staff_bulk_confirm", { amount });
+    const { count: totalAll } = await sb.from("drivers")
+      .select("id", { count: "exact", head: true }).eq("park_id", pOk.id);
     return send(chat,
       `💸 <b>Подтверждение массового списания</b>\n\n` +
-      `Сумма с <b>каждого</b> водителя: <b>${money(amount)}</b>\n` +
-      `Водителей (не уволены): <b>${drivers.length}</b>\n` +
+      `Сумма с <b>каждого активного</b> водителя: <b>${money(amount)}</b>\n` +
+      `В CRM всего: <b>${totalAll ?? 0}</b>\n` +
+      `К списанию (не уволены): <b>${drivers.length}</b>\n` +
+      `Уволенные не трогаем: <b>${Math.max(0, (totalAll ?? 0) - drivers.length)}</b>\n` +
       `Итого ориентир: <b>${money(amount * drivers.length)}</b>\n` +
       `Категория Fleet: <code>partner_service_manual</code>\n\n` +
       `Списать сейчас?`,
@@ -1202,6 +1209,16 @@ async function onMessage(msg: any) {
           [btn(`✅ Списать ${money(amount)} × ${drivers.length}`, "SBY"), btn("❌ Отмена", "SBN")],
         ],
       });
+  }
+  if (staff && dialog?.step === "staff_driver_search" && msg.text && !msg.text.startsWith("/")) {
+    const pOk = await park();
+    if (!pOk) {
+      await clearDialog(tgId);
+      return send(chat, "Парк недоступен.", staffKeyboard(!!linked));
+    }
+    await clearDialog(tgId);
+    const [text, kb] = await staffDriverSearch(sb, pOk.id, String(msg.text));
+    return send(chat, text, { inline_keyboard: kb });
   }
 
   // --- сотрудник (без обязательного профиля водителя) ---
@@ -1448,14 +1465,33 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
       `💰 Введите стоимость смены для класса <b>${CAR_CLASS_LABEL[carClass]}</b> (числом, ₽):`,
       staffKeyboard(alsoDriver));
   }
+  if (data.startsWith("SD|")) {
+    await answer(cq.id);
+    const page = Number(data.split("|")[1] || 0);
+    const [text, kb] = await staffDriversPage(sb, p.id, page);
+    return edit(chat, msgId, text, kb);
+  }
+  if (data === "SDS") {
+    await answer(cq.id);
+    await setDialog(cq.from.id, "staff_driver_search", {});
+    return send(chat,
+      "🔎 Введите <b>ФИО</b> или <b>телефон</b> (фрагмент) для поиска водителя в CRM:",
+      staffKeyboard(alsoDriver));
+  }
+  if (data.startsWith("SDI|")) {
+    await answer(cq.id);
+    const [text, kb] = await staffDriverCard(sb, p.id, data.slice(4));
+    return edit(chat, msgId, text, kb);
+  }
   if (data === "SSY") {
     await answer(cq.id, "Синхронизирую…");
     try {
       const result = await syncParkDriversFromFleet(p);
       const [text, kb] = await staffHome(sb, p.id, staff);
       return edit(chat, msgId,
-        `🔄 Синк из Fleet: в CRM <b>${result.count}</b> водителей.\n` +
-        `(Telegram-привязки i2_telegram не трогаем — они появляются при /start.)\n\n` + text,
+        `🔄 Синк из Fleet: загружено <b>${result.count}</b> (это «всего» в CRM, включая уволенных).\n` +
+        `Списание идёт только с <b>активных</b> (не fired).\n` +
+        `(TG-привязки не трогаем — они при /start.)\n\n` + text,
         kb);
     } catch (e) {
       console.error("staff sync:", e);
@@ -1467,9 +1503,9 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
     await setDialog(cq.from.id, "staff_bulk_amount", {});
     return send(chat,
       "💸 <b>Массовое списание</b>\n\n" +
-      "Введите сумму в ₽, которую списать <b>с каждого</b> водителя парка " +
-      "(неуволенные в CRM).\n" +
-      "Перед списанием лучше нажать «🔄 Синк водителей».",
+      "Введите сумму в ₽ для списания с <b>каждого активного</b> водителя " +
+      "(work_status ≠ fired). Уволенные не списываются.\n" +
+      "Перед списанием лучше «🔄 Синк водителей».",
       staffKeyboard(alsoDriver));
   }
   if (data === "SBN") {
@@ -1546,7 +1582,7 @@ async function onCallback(cq: any) {
 
   // админ-колбэки (S…) — только сотрудникам, профиль водителя не обязателен
   if (data === "S" || data.startsWith("SC") || data.startsWith("SV") || data.startsWith("SH") ||
-      data === "SP" || data.startsWith("SPE") || data.startsWith("SA") ||
+      data === "SP" || data.startsWith("SPE") || data.startsWith("SA") || data.startsWith("SD") ||
       data === "SSY" || data === "SB" || data === "SBY" || data === "SBN" ||
       data === "ST" || data.startsWith("STA") || data.startsWith("STR")) {
     if (!staff) return answer(cq.id, "Нет доступа сотрудника", true);

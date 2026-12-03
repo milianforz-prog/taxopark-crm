@@ -78,27 +78,47 @@ type Counts = {
   contracts_issued: number;
   contracts_requested: number;
   vpn_disabled: number;
+  vpn_active: number;
   shifts_active: number;
   apps_pending: number;
-  drivers_park: number;
+  drivers_total: number;
+  drivers_active: number;
+  drivers_fired: number;
+  drivers_working: number;
+  tg_linked: number;
 };
 
 async function counts(sb: SupabaseClient, parkId: string): Promise<Counts> {
-  const [issued, requested, vpnOff, shifts, apps, drivers] = await Promise.all([
+  const [
+    issued, requested, vpnOff, vpnOn, shifts, apps,
+    driversTotal, driversActive, driversFired, driversWorking, tgLinked,
+  ] = await Promise.all([
     sb.from("i2_contracts").select("id", { count: "exact", head: true }).eq("status", "issued"),
     sb.from("i2_contracts").select("id", { count: "exact", head: true }).eq("status", "requested"),
     sb.from("i2_vpn").select("id", { count: "exact", head: true }).eq("status", "disabled"),
+    sb.from("i2_vpn").select("id, drivers!inner(park_id)", { count: "exact", head: true })
+      .eq("status", "active").eq("drivers.park_id", parkId),
     sb.from("shifts").select("id", { count: "exact", head: true }).eq("park_id", parkId).eq("status", "active"),
     sb.from("i2_park_applications").select("id", { count: "exact", head: true }).eq("status", "pending"),
+    sb.from("drivers").select("id", { count: "exact", head: true }).eq("park_id", parkId),
     sb.from("drivers").select("id", { count: "exact", head: true }).eq("park_id", parkId).neq("work_status", "fired"),
+    sb.from("drivers").select("id", { count: "exact", head: true }).eq("park_id", parkId).eq("work_status", "fired"),
+    sb.from("drivers").select("id", { count: "exact", head: true }).eq("park_id", parkId).eq("work_status", "working"),
+    sb.from("i2_telegram").select("telegram_id, drivers!inner(park_id)", { count: "exact", head: true })
+      .eq("drivers.park_id", parkId),
   ]);
   return {
     contracts_issued: issued.count ?? 0,
     contracts_requested: requested.count ?? 0,
     vpn_disabled: vpnOff.count ?? 0,
+    vpn_active: vpnOn.count ?? 0,
     shifts_active: shifts.count ?? 0,
     apps_pending: apps.count ?? 0,
-    drivers_park: drivers.count ?? 0,
+    drivers_total: driversTotal.count ?? 0,
+    drivers_active: driversActive.count ?? 0,
+    drivers_fired: driversFired.count ?? 0,
+    drivers_working: driversWorking.count ?? 0,
+    tg_linked: tgLinked.count ?? 0,
   };
 }
 
@@ -127,16 +147,18 @@ export async function staffHome(
     `🛠 <b>Админ · Интерсити 2</b>`,
     `Роль: <b>${staff.role === "owner" ? "владелец" : "менеджер"}</b>`,
     "",
-    `🚕 Водители в CRM: <b>${c.drivers_park}</b>`,
+    `🚕 Водители CRM: <b>${c.drivers_total}</b> всего · <b>${c.drivers_active}</b> активных · <b>${c.drivers_fired}</b> увол.`,
+    `   working: <b>${c.drivers_working}</b> · TG-привязок: <b>${c.tg_linked}</b>`,
     `🆕 Заявки в парк: <b>${c.apps_pending}</b>`,
     `📄 Договоры к подписи (выдан): <b>${c.contracts_issued}</b>`,
     `📝 Договоры запрошены: <b>${c.contracts_requested}</b>`,
-    `🔐 VPN отключён: <b>${c.vpn_disabled}</b>`,
-    `🕐 Активные смены: <b>${c.shifts_active}</b>`,
+    `🔐 VPN: активных <b>${c.vpn_active}</b> · отключён <b>${c.vpn_disabled}</b>`,
+    `🕐 Смены бота (active): <b>${c.shifts_active}</b>`,
     "",
     "Выберите очередь:",
   ].join("\n");
   const kb: Btn[][] = [
+    [btn(`🚕 Водители (${c.drivers_total})`, "SD|0")],
     [btn(`🆕 Заявки в парк (${c.apps_pending})`, "SA|0")],
     [btn(`📄 К подписи (${c.contracts_issued})`, "SC|0")],
     [btn(`📝 Запрошены (${c.contracts_requested})`, "SCR|0")],
@@ -144,10 +166,121 @@ export async function staffHome(
     [btn(`🕐 Смены (${c.shifts_active})`, "SH|0")],
     [btn("💰 Цены смен", "SP")],
     [btn("🔄 Синк водителей из Fleet", "SSY")],
-    [btn(`💸 Списать со всех (${c.drivers_park})`, "SB")],
+    [btn(`💸 Списать с активных (${c.drivers_active})`, "SB")],
     [btn("👥 Сотрудники", "ST")],
   ];
   return [text, kb];
+}
+
+export async function staffDriversPage(
+  sb: SupabaseClient,
+  parkId: string,
+  page: number,
+): Promise<[string, Btn[][]]> {
+  const c = await counts(sb, parkId);
+  const from = page * PAGE;
+  const { data, count } = await sb.from("drivers")
+    .select("id, last_name, first_name, middle_name, phone, work_status, balance", { count: "exact" })
+    .eq("park_id", parkId)
+    .order("last_name", { ascending: true, nullsFirst: false })
+    .range(from, from + PAGE - 1);
+  const total = count ?? 0;
+  const lines = [
+    `🚕 <b>Водители парка</b> · стр. ${page + 1}`,
+    `Всего <b>${c.drivers_total}</b> · активных <b>${c.drivers_active}</b> · увол. <b>${c.drivers_fired}</b>`,
+    `working <b>${c.drivers_working}</b> · TG <b>${c.tg_linked}</b> · VPN on <b>${c.vpn_active}</b> · смены <b>${c.shifts_active}</b>`,
+    "",
+  ];
+  const kb: Btn[][] = [[btn("🔎 Поиск ФИО/телефон", "SDS")]];
+  if (!data?.length) {
+    lines.push("Список пуст — нажмите «Синк водителей».");
+  } else {
+    for (const row of data) {
+      const name = [row.last_name, row.first_name, row.middle_name].filter(Boolean).join(" ") || "без имени";
+      const st = row.work_status || "?";
+      lines.push(`• ${esc(name)} · ${esc(row.phone || "—")} · ${esc(st)} · ${Number(row.balance).toFixed(0)} ₽`);
+      kb.push([btn(`ℹ️ ${String(name).slice(0, 28)}`, `SDI|${row.id}`)]);
+    }
+  }
+  const nav: Btn[] = [];
+  if (page > 0) nav.push(btn("⬅️", `SD|${page - 1}`));
+  if (from + PAGE < total) nav.push(btn("➡️", `SD|${page + 1}`));
+  if (nav.length) kb.push(nav);
+  kb.push([btn("⬅️ Админ", "S")]);
+  return [lines.join("\n"), kb];
+}
+
+export async function staffDriverCard(
+  sb: SupabaseClient,
+  parkId: string,
+  driverId: string,
+): Promise<[string, Btn[][]]> {
+  const { data } = await sb.from("drivers").select("*").eq("id", driverId).eq("park_id", parkId).maybeSingle();
+  if (!data) return ["Водитель не найден в CRM этого парка.", [[btn("⬅️ К списку", "SD|0")]]];
+  const name = [data.last_name, data.first_name, data.middle_name].filter(Boolean).join(" ") || "—";
+  const [{ data: link }, { data: vpn }, { data: shift }, { data: contract }] = await Promise.all([
+    sb.from("i2_telegram").select("telegram_id, phone, path").eq("driver_id", driverId).maybeSingle(),
+    sb.from("i2_vpn").select("status, next_charge_at, price").eq("driver_id", driverId).maybeSingle(),
+    sb.from("shifts").select("id, status, price").eq("driver_id", driverId).eq("status", "active").maybeSingle(),
+    sb.from("i2_contracts").select("status").eq("driver_id", driverId).maybeSingle(),
+  ]);
+  const text = [
+    `🚕 <b>${esc(name)}</b>`,
+    `Телефон: <b>${esc(data.phone || "—")}</b>`,
+    `Статус работы: <b>${esc(data.work_status || "—")}</b>`,
+    `Онлайн (Fleet): <b>${esc(data.current_status || "—")}</b>`,
+    `Баланс: <b>${Number(data.balance).toFixed(2)} ₽</b>`,
+    data.car || data.car_number
+      ? `Авто: ${esc([data.car, data.car_number].filter(Boolean).join(" · "))}`
+      : "",
+    `TG: ${link ? `<code>${link.telegram_id}</code> · path=${esc(link.path || "—")}` : "не привязан"}`,
+    `VPN: ${vpn ? `${esc(vpn.status)} · ${Number(vpn.price)} ₽` : "нет"}`,
+    `Смена бота: ${shift ? `active · ${Number(shift.price)} ₽` : "нет"}`,
+    `Договор: ${contract ? esc(contract.status) : "нет"}`,
+    `<code>${esc(driverId)}</code>`,
+  ].filter(Boolean).join("\n");
+  return [text, [[btn("⬅️ К списку", "SD|0")], [btn("⬅️ Админ", "S")]]];
+}
+
+export async function staffDriverSearch(
+  sb: SupabaseClient,
+  parkId: string,
+  query: string,
+): Promise<[string, Btn[][]]> {
+  const q = query.trim().replace(/[%_,]/g, " ").replace(/\s+/g, " ").trim();
+  if (q.length < 2) {
+    return ["Введите минимум 2 символа (ФИО или телефон).", [[btn("⬅️ К списку", "SD|0")]]];
+  }
+  const digits = q.replace(/\D/g, "");
+  let rows: Array<Record<string, unknown>> = [];
+  if (digits.length >= 4) {
+    const { data } = await sb.from("drivers")
+      .select("id, last_name, first_name, middle_name, phone, work_status, balance")
+      .eq("park_id", parkId)
+      .ilike("phone", `%${digits.slice(-10)}%`)
+      .limit(20);
+    rows = data || [];
+  }
+  if (!rows.length) {
+    const { data } = await sb.from("drivers")
+      .select("id, last_name, first_name, middle_name, phone, work_status, balance")
+      .eq("park_id", parkId)
+      .or(`last_name.ilike.%${q}%,first_name.ilike.%${q}%,middle_name.ilike.%${q}%`)
+      .limit(20);
+    rows = data || [];
+  }
+  if (!rows.length) {
+    return [`Никого не нашли по «${esc(q)}».`, [[btn("🔎 Ещё поиск", "SDS")], [btn("⬅️ К списку", "SD|0")]]];
+  }
+  const lines = [`🔎 Найдено: <b>${rows.length}</b> (макс. 20)`, ""];
+  const kb: Btn[][] = [];
+  for (const row of rows) {
+    const name = [row.last_name, row.first_name, row.middle_name].filter(Boolean).join(" ") || "без имени";
+    lines.push(`• ${esc(name)} · ${esc(row.phone || "—")} · ${esc(row.work_status || "?")}`);
+    kb.push([btn(`ℹ️ ${String(name).slice(0, 28)}`, `SDI|${row.id}`)]);
+  }
+  kb.push([btn("🔎 Ещё поиск", "SDS"), btn("⬅️ К списку", "SD|0")]);
+  return [lines.join("\n"), kb];
 }
 
 export type ParkApplication = {
