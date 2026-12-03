@@ -25,10 +25,23 @@ export interface VpnIssuer {
 export type VpnEnv = {
   /** stub | hiddify */
   provider: string;
+  /** Origin или origin+admin path панели */
   panelUrl?: string;
+  /**
+   * API key = UUID админа из admin-ссылки Hiddify
+   * (https://domain/<admin_path>/<ADMIN_UUID>/admin/), не «общий секретный ключ».
+   */
   apiKey?: string;
-  /** id inbound / profile в панели */
+  /** Proxy Path for Admins, если panelUrl без path */
+  adminPath?: string;
+  /** Proxy Path for Clients — для сборки https://domain/<client>/<uuid>/ */
+  clientPath?: string;
+  /** id inbound / profile в панели (редко нужен в Hiddify v2) */
   inboundId?: string;
   /** префикс remark для клиентов */
   remarkPrefix?: string;
+  /** срок пакета в панели (дни); биллинг бота управляет enable */
+  packageDays?: number;
+  /** лимит трафика GB в панели */
+  usageLimitGb?: number;
 };
