@@ -190,7 +190,6 @@ export class HiddifyVpnIssuer implements VpnIssuer {
       comment: `${prefix};tg:${input.telegramId};driver:${input.driverId}`,
       telegram_id: input.telegramId,
       enable: true,
-      is_active: true,
       package_days: packageDays,
       usage_limit_GB: usageLimitGb,
       start_date: startDate,
@@ -253,7 +252,6 @@ export class HiddifyVpnIssuer implements VpnIssuer {
       package_days: packageDays,
       start_date: this.todayDate(),
       enable: true,
-      is_active: true,
     }, "extendPackage");
   }
 
@@ -269,7 +267,6 @@ export class HiddifyVpnIssuer implements VpnIssuer {
       package_days: this.packageDays(),
       start_date: this.todayDate(),
       enable: true,
-      is_active: true,
     }, "syncPresentation");
   }
 
