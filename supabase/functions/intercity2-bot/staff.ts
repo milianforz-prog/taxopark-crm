@@ -161,14 +161,39 @@ export const EMP_LABEL: Record<string, string> = {
   individual_entrepreneur: "ИП",
 };
 
-export const CAR_CLASSES = ["econom", "comfort", "comfort_plus", "business"] as const;
+export const CAR_CLASSES = [
+  "econom", "comfort", "comfort_plus", "business", "premier", "ultima",
+] as const;
 export type CarClass = (typeof CAR_CLASSES)[number];
 export const CAR_CLASS_LABEL: Record<CarClass, string> = {
   econom: "Эконом",
   comfort: "Комфорт",
   comfort_plus: "Комфорт+",
   business: "Бизнес",
+  premier: "Премьер",
+  ultima: "Ультима",
 };
+
+/** Проценты условий работы для фильтра разового списания. */
+export const PARK_PERCENTS = [3, 4, 6, 8] as const;
+export type ParkPercent = (typeof PARK_PERCENTS)[number];
+
+export const CITY_LABEL: Record<"spb" | "msk" | "other", string> = {
+  spb: "Санкт-Петербург",
+  msk: "Москва",
+  other: "Другой город → СПб",
+};
+
+/** Из названия условия Fleet («6 смена», «3 проц», «4 ») достаём процент. */
+export function parseWorkRulePercent(name: string): number | null {
+  const raw = String(name || "").trim();
+  if (!raw || /штатн/i.test(raw)) return null;
+  const m = raw.match(/(\d+(?:[.,]\d+)?)/);
+  if (!m) return null;
+  const n = Number(String(m[1]).replace(",", "."));
+  if (!Number.isFinite(n) || n <= 0 || n > 100) return null;
+  return Math.round(n);
+}
 
 export async function staffHome(
   sb: SupabaseClient,
@@ -201,7 +226,7 @@ export async function staffHome(
     [btn(`🔐 VPN проблемы (${c.vpn_disabled})`, "SV|0")],
     [btn("💰 Цены смен", "SP")],
     [btn("🔄 Синк водителей из Fleet", "SSY")],
-    [btn(`💸 Списать с активных (${c.drivers_active})`, "SB")],
+    [btn("💸 Разовое списание по %", "SB")],
     [btn("👥 Сотрудники", "ST")],
   ];
   return [text, kb];
@@ -333,6 +358,8 @@ export type ParkApplication = {
   license_country: string;
   license_issue: string;
   license_expiry: string;
+  city: string | null;
+  park_percent: number | null;
   created_at: string;
 };
 
@@ -354,7 +381,13 @@ export async function staffAppsPage(
   const kb: Btn[][] = [];
   for (const row of data as ParkApplication[]) {
     const emp = EMP_LABEL[row.employment_type] || row.employment_type;
-    lines.push(`• ${esc(row.full_name)} · ${esc(row.yandex_phone)} · ${emp}`);
+    const city = row.city && row.city in CITY_LABEL
+      ? CITY_LABEL[row.city as keyof typeof CITY_LABEL]
+      : null;
+    const pct = row.park_percent != null ? `${Number(row.park_percent)}%` : null;
+    const extra = [city, pct].filter(Boolean).join(" · ");
+    lines.push(`• ${esc(row.full_name)} · ${esc(row.yandex_phone)} · ${emp}` +
+      (extra ? ` · ${esc(extra)}` : ""));
     kb.push([btn(`ℹ️ ${String(row.full_name).slice(0, 28)}`, `SAI|${row.id}`)]);
   }
   const nav: Btn[] = [];
@@ -373,12 +406,17 @@ export async function staffAppCard(
   if (!data) return ["Заявка не найдена.", [[btn("⬅️ К заявкам", "SA|0")]]];
   const row = data as ParkApplication;
   const emp = EMP_LABEL[row.employment_type] || row.employment_type;
+  const cityLabel = row.city && row.city in CITY_LABEL
+    ? CITY_LABEL[row.city as keyof typeof CITY_LABEL]
+    : row.city;
   const text = [
     `🆕 <b>Заявка в парк</b>`,
     `Статус: <b>${row.status}</b>`,
     `ФИО: <b>${esc(row.full_name)}</b>`,
     `Телефон Про: <b>${esc(row.yandex_phone)}</b>`,
     `Занятость: <b>${emp}</b>`,
+    cityLabel ? `Город: <b>${esc(cityLabel)}</b>` : "",
+    row.park_percent != null ? `Условия парка: <b>${Number(row.park_percent)}%</b>` : "",
     row.selfemployed_phone ? `Мой налог: ${esc(row.selfemployed_phone)}` : "",
     row.tax_system ? `Налогообложение: ${esc(row.tax_system)}` : "",
     row.id_doc_address ? `Адрес ИП: ${esc(row.id_doc_address)}` : "",
@@ -661,7 +699,7 @@ export async function staffPricesPage(
   const byClass = new Map((data || []).map((r) => [r.car_class as CarClass, r]));
   const lines = [
     "💰 <b>Цены смен по классу авто</b>",
-    "Водитель платит цену класса своего авто из Яндекс Про.",
+    "Водитель выбирает авто → цена берётся по классу (эконом…ультима).",
     "",
   ];
   const kb: Btn[][] = [];

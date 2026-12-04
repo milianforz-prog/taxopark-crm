@@ -64,10 +64,58 @@ async function fleetJson(
   return text ? JSON.parse(text) : {};
 }
 
-export async function resolveDefaultWorkRuleId(p: Park): Promise<string> {
+export type WorkRule = { id: string; name?: string; is_enabled?: boolean };
+
+export async function listWorkRules(p: Park): Promise<WorkRule[]> {
   const url = `/v1/parks/driver-work-rules?park_id=${encodeURIComponent(p.fleet_park_id)}`;
   const data = await fleetJson(p, "GET", url);
-  const rules: { id: string; name?: string; is_enabled?: boolean }[] = data.rules || [];
+  return (data.rules || []) as WorkRule[];
+}
+
+/** Из названия условия Fleet («6 смена», «3 проц», «4 ») достаём процент. */
+export function parseWorkRulePercent(name: string): number | null {
+  const raw = String(name || "").trim();
+  if (!raw || /штатн/i.test(raw)) return null;
+  const m = raw.match(/(\d+(?:[.,]\d+)?)/);
+  if (!m) return null;
+  const n = Number(String(m[1]).replace(",", "."));
+  if (!Number.isFinite(n) || n <= 0 || n > 100) return null;
+  return Math.round(n);
+}
+
+/** СПб → 6%, Москва → 8%, другой город → как СПб (6%). */
+export function parkPercentForCity(city: "spb" | "msk" | "other"): number {
+  return city === "msk" ? 8 : 6;
+}
+
+/**
+ * Найти условие работы по проценту (6 → «6 смена», 8 → «8 смена», 3 → «3 проц»…).
+ * Предпочитаем enabled и имена со «смена» при прочих равных.
+ */
+export async function resolveWorkRuleByPercent(
+  p: Park,
+  percent: number,
+): Promise<{ id: string; name: string; percent: number }> {
+  const rules = await listWorkRules(p);
+  const matched = rules
+    .map((r) => ({ ...r, percent: parseWorkRulePercent(String(r.name || "")) }))
+    .filter((r) => r.percent === percent && r.id);
+  if (!matched.length) {
+    throw new Error(
+      `В парке нет условия работы на ${percent}% (проверьте названия в Диспетчерской)`,
+    );
+  }
+  matched.sort((a, b) => {
+    const score = (r: typeof matched[number]) =>
+      (r.is_enabled === false ? 0 : 2) + (/смена/i.test(String(r.name || "")) ? 1 : 0);
+    return score(b) - score(a);
+  });
+  const best = matched[0];
+  return { id: best.id, name: String(best.name || ""), percent };
+}
+
+export async function resolveDefaultWorkRuleId(p: Park): Promise<string> {
+  const rules = await listWorkRules(p);
   const byName = rules.find((r) => String(r.name || "").trim() === "Штатный");
   if (byName?.id) return byName.id;
   const enabled = rules.find((r) => r.is_enabled);
@@ -93,6 +141,10 @@ export type CreateDriverInput = {
   /** НДС для УСН/УСНП: true/false */
   valueAddedTax?: boolean;
   inn?: string;
+  /** Город регистрации: spb / msk / other */
+  city?: "spb" | "msk" | "other";
+  /** % условий работы (6 для СПб, 8 для Москвы) */
+  parkPercent?: number;
 };
 
 export async function createDriverInPark(
@@ -103,7 +155,18 @@ export async function createDriverInPark(
   const phone = toFleetPhone(input.phone);
   if (!phone) throw new Error("Некорректный телефон Яндекс Про");
   const fio = splitFio(input.fullName);
-  const workRuleId = await resolveDefaultWorkRuleId(p);
+  const city = input.city || "spb";
+  const parkPercent = input.parkPercent ?? parkPercentForCity(city);
+  let workRuleId: string;
+  let workRuleName: string | null = null;
+  try {
+    const rule = await resolveWorkRuleByPercent(p, parkPercent);
+    workRuleId = rule.id;
+    workRuleName = rule.name;
+  } catch (e) {
+    console.error("work rule by percent fallback:", parkPercent, e);
+    workRuleId = await resolveDefaultWorkRuleId(p);
+  }
   const hire = new Date().toISOString().slice(0, 10);
   const country = input.licenseCountry.toLowerCase().slice(0, 3);
   const idem = `i2new${input.telegramId}${phoneKey(phone)}${input.licenseNumber}${input.employmentType}`
@@ -207,10 +270,17 @@ export async function createDriverInPark(
     current_status: "offline",
     balance: 0,
     hire_date: hire,
+    work_rule_id: workRuleId,
+    park_percent: parkPercent,
+    city,
     updated_at: new Date().toISOString(),
   });
   if (error) throw new Error(`CRM: ${error.message}`);
 
+  console.log(
+    `createDriverInPark: ${driverId} city=${city} percent=${parkPercent}` +
+      (workRuleName ? ` rule=${workRuleName}` : ""),
+  );
   return { driverId };
 }
 

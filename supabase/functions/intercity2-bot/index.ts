@@ -13,12 +13,15 @@ import {
   BTN_STAFF_TEAM,
   CAR_CLASS_LABEL,
   CAR_CLASSES,
+  CITY_LABEL,
   contractInfo,
   EMP_LABEL,
   listStaffTelegramIds,
   loadStaff,
   markContractSignedWithFile,
   notifyDriverSigned,
+  PARK_PERCENTS,
+  parseWorkRulePercent,
   removeStaffMember,
   setClassPrice,
   staffAppCard,
@@ -42,6 +45,8 @@ import { createVpnIssuer } from "./vpn/index.ts";
 import {
   createDriverInPark,
   findInParkByPhone,
+  listWorkRules,
+  parkPercentForCity,
   toFleetPhone,
   type EmploymentType,
   type TaxSystem,
@@ -52,7 +57,16 @@ const MIN_DAYS = 6;
 const VPN_PRICE = 500;
 const TZ = "Europe/Moscow";
 const CLASS_RANK: Record<CarClass, number> = {
-  econom: 1, comfort: 2, comfort_plus: 3, business: 4,
+  econom: 1, comfort: 2, comfort_plus: 3, business: 4, premier: 5, ultima: 6,
+};
+
+type FleetCar = {
+  id: string;
+  brand: string | null;
+  model: string | null;
+  number: string | null;
+  category: string[];
+  status?: string | null;
 };
 
 const sb = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!, {
@@ -194,6 +208,20 @@ async function fleet(p: Park, path: string, body: unknown, extra: Record<string,
   return text ? JSON.parse(text) : {};
 }
 
+async function fleetPutQuery(p: Park, path: string, query: Record<string, string>) {
+  const qs = new URLSearchParams(query).toString();
+  const res = await fetch(`${FLEET}${path}?${qs}`, {
+    method: "PUT",
+    headers: {
+      "Accept-Language": "ru",
+      "X-Client-ID": p.client_id, "X-API-Key": p.api_key, "X-Park-ID": p.fleet_park_id,
+    },
+  });
+  const text = await res.text();
+  if (!res.ok) throw new Error(`Fleet HTTP ${res.status}: ${text.slice(0, 300)}`);
+  return text ? JSON.parse(text) : {};
+}
+
 async function refresh(p: Park, d: Driver): Promise<Driver> {
   try {
     const resp = await fleet(p, "/v1/parks/driver-profiles/list", {
@@ -241,31 +269,83 @@ async function linkedDriver(tgId: number): Promise<{ link: Link; driver: Driver 
 }
 
 function pickCarClass(categories: unknown): CarClass | null {
-  const list = Array.isArray(categories) ? categories.map((c) => String(c).toLowerCase().replace(/-/g, "_")) : [];
+  const list = Array.isArray(categories)
+    ? categories.map((c) => String(c).toLowerCase().replace(/-/g, "_"))
+    : [];
   let best: CarClass | null = null;
   for (const c of list) {
     let mapped: CarClass | null = null;
-    if (c === "econom" || c === "eco") mapped = "econom";
+    if (c === "econom" || c === "eco" || c === "start" || c === "standart") mapped = "econom";
     else if (c === "comfort") mapped = "comfort";
     else if (c === "comfort_plus" || c === "comfortplus") mapped = "comfort_plus";
-    else if (c === "business" || c === "vip" || c === "maybach") mapped = "business";
+    else if (c === "business" || c === "vip") mapped = "business";
+    else if (c === "ultimate" || c === "premier") mapped = "premier";
+    else if (c === "maybach" || c === "ultima") mapped = "ultima";
     if (mapped && (!best || CLASS_RANK[mapped] > CLASS_RANK[best])) best = mapped;
   }
   return best;
 }
 
-async function driverCarClass(p: Park, driverId: string): Promise<CarClass | null> {
+function carLabel(car: FleetCar): string {
+  return [car.brand, car.model, car.number].filter(Boolean).join(" ") || car.id.slice(0, 8);
+}
+
+function normalizeCar(raw: Record<string, unknown> | null | undefined): FleetCar | null {
+  if (!raw?.id) return null;
+  const cats = raw.category ?? raw.categories;
+  return {
+    id: String(raw.id),
+    brand: raw.brand ? String(raw.brand) : null,
+    model: raw.model ? String(raw.model) : null,
+    number: raw.number ? String(raw.number) : null,
+    category: Array.isArray(cats) ? cats.map(String) : [],
+    status: raw.status ? String(raw.status) : null,
+  };
+}
+
+async function driverBoundCar(p: Park, driverId: string): Promise<FleetCar | null> {
   try {
     const resp = await fleet(p, "/v1/parks/driver-profiles/list", {
       query: { park: { id: p.fleet_park_id, driver_profile: { id: [driverId] } } },
-      fields: { car: ["categories"], driver_profile: ["id"] },
+      fields: {
+        car: ["id", "brand", "model", "number", "category", "status"],
+        driver_profile: ["id"],
+      },
       limit: 1,
     });
-    return pickCarClass(resp.driver_profiles?.[0]?.car?.categories);
+    return normalizeCar(resp.driver_profiles?.[0]?.car);
   } catch (e) {
-    console.error("car class:", e);
+    console.error("bound car:", e);
     return null;
   }
+}
+
+async function findCarsByPlate(p: Park, plate: string): Promise<FleetCar[]> {
+  const text = String(plate || "").trim();
+  if (text.length < 3) return [];
+  const resp = await fleet(p, "/v1/parks/cars/list", {
+    query: { park: { id: p.fleet_park_id }, text },
+    fields: { car: ["id", "brand", "model", "number", "category", "status"] },
+    limit: 12,
+  });
+  return (resp.cars || []).map((c: Record<string, unknown>) => normalizeCar(c)).filter(Boolean) as FleetCar[];
+}
+
+async function getCarById(p: Park, carId: string): Promise<FleetCar | null> {
+  const resp = await fleet(p, "/v1/parks/cars/list", {
+    query: { park: { id: p.fleet_park_id, car: { id: [carId] } } },
+    fields: { car: ["id", "brand", "model", "number", "category", "status"] },
+    limit: 1,
+  });
+  return normalizeCar(resp.cars?.[0]);
+}
+
+async function bindCarToDriver(p: Park, driverId: string, carId: string) {
+  await fleetPutQuery(p, "/v1/parks/driver-profiles/car-bindings", {
+    park_id: p.fleet_park_id,
+    driver_profile_id: driverId,
+    car_id: carId,
+  });
 }
 
 async function getContract(driverId: string): Promise<Contract | null> {
@@ -289,12 +369,73 @@ async function classShiftPrice(carClass: CarClass): Promise<number | null> {
 }
 
 async function resolveShiftOffer(p: Park, driverId: string): Promise<{
-  carClass: CarClass | null; price: number | null; label: string;
+  carClass: CarClass | null; price: number | null; label: string; car: FleetCar | null;
 }> {
-  const carClass = await driverCarClass(p, driverId);
-  if (!carClass) return { carClass: null, price: null, label: "класс авто не определён" };
+  const car = await driverBoundCar(p, driverId);
+  if (!car) return { carClass: null, price: null, label: "авто не привязано", car: null };
+  const carClass = pickCarClass(car.category);
+  if (!carClass) return { carClass: null, price: null, label: "класс авто не определён", car };
   const price = await classShiftPrice(carClass);
-  return { carClass, price, label: CAR_CLASS_LABEL[carClass] };
+  return { carClass, price, label: CAR_CLASS_LABEL[carClass], car };
+}
+
+async function resolveShiftOfferForCar(car: FleetCar): Promise<{
+  carClass: CarClass | null; price: number | null; label: string; car: FleetCar;
+}> {
+  const carClass = pickCarClass(car.category);
+  if (!carClass) return { carClass: null, price: null, label: "класс авто не определён", car };
+  const price = await classShiftPrice(carClass);
+  return { carClass, price, label: CAR_CLASS_LABEL[carClass], car };
+}
+
+async function shiftCarPickScreen(p: Park, d: Driver): Promise<[string, Btn[][]]> {
+  const bound = await driverBoundCar(p, d.id);
+  const lines = [
+    "🛒 <b>Включить смену</b>",
+    "Выберите авто — цена подставится по классу.",
+    "",
+  ];
+  const kb: Btn[][] = [];
+  if (bound) {
+    const offer = await resolveShiftOfferForCar(bound);
+    const pricePart = offer.price
+      ? ` · ${offer.label} · ${money(offer.price)}`
+      : offer.carClass
+      ? ` · ${offer.label} · цена не задана`
+      : " · класс не определён";
+    lines.push(`Сейчас привязано: <b>${esc(carLabel(bound))}</b>${pricePart}`);
+    kb.push([btn(`✅ ${carLabel(bound).slice(0, 40)}`, `BC|${bound.id}`)]);
+  } else {
+    lines.push("Авто не привязано в Яндекс Про — найдите по госномеру.");
+  }
+  lines.push("", "Или найдите другое авто по госномеру.");
+  kb.push([btn("🔍 Найти авто по номеру", "BS")]);
+  kb.push([btn("⬅️ Назад", "R")]);
+  return [lines.join("\n"), kb];
+}
+
+async function shiftConfirmScreen(
+  p: Park,
+  d: Driver,
+  car: FleetCar,
+): Promise<[string, Btn[][]] | { error: string }> {
+  const offer = await resolveShiftOfferForCar(car);
+  if (!offer.carClass) {
+    return { error: "Класс авто не определён — спросите диспетчера" };
+  }
+  if (!offer.price) {
+    return { error: `Цена для класса «${offer.label}» не задана — спросите диспетчера` };
+  }
+  d = await refresh(p, d);
+  const until = new Date(Date.now() + MIN_DAYS * 86400_000).toISOString();
+  const text =
+    `🛒 <b>Включить смену?</b>\n\n` +
+    `🚗 ${esc(carLabel(car))}\n` +
+    `🏷 Класс: <b>${esc(offer.label)}</b>\n` +
+    `💳 К оплате: <b>${money(offer.price)}</b>\n` +
+    `💰 Баланс: ${money(d.balance)} → ${money(d.balance - offer.price)}\n` +
+    `🔒 Отключить не раньше чем через <b>${MIN_DAYS} дней</b> — с ${fmt(until)}.`;
+  return [text, [[btn("✅ Оплатить и включить", "Y"), btn("❌ Отмена", "R")]]];
 }
 
 /** После появления в парке смена/VPN доступны; договор — по желанию позже. */
@@ -377,14 +518,16 @@ async function cabinet(p: Park, d: Driver, link: Link): Promise<[string, Btn[][]
     kb.push([btn("⛔ Отключить смену", "X")]);
   } else {
     lines.push("🕐 Смена не подключена");
-    if (offer.price) {
-      lines.push(`💳 Смена · ${esc(offer.label)}: <b>${money(offer.price)}</b>`);
-      kb.push([btn(`🛒 Включить смену · ${money(offer.price)}`, "B")]);
-    } else if (!offer.carClass) {
-      lines.push("💳 Класс авто не определён в Яндекс Про — спросите диспетчера");
-    } else {
+    if (offer.car && offer.price) {
+      lines.push(`💳 Смена · ${esc(carLabel(offer.car))} · ${esc(offer.label)}: <b>${money(offer.price)}</b>`);
+    } else if (offer.car && offer.carClass && !offer.price) {
       lines.push(`💳 Цена для класса «${esc(offer.label)}» не задана — спросите диспетчера`);
+    } else if (offer.car && !offer.carClass) {
+      lines.push("💳 Класс авто не определён — спросите диспетчера");
+    } else {
+      lines.push("💳 Чтобы включить смену — выберите авто");
     }
+    kb.push([btn("🛒 Включить смену", "B")]);
   }
   lines.push("");
   if (vpn?.status === "active") {
@@ -555,6 +698,11 @@ async function chargeDriver(p: Park, d: Driver, amount: number, description: str
 
 /** Подтянуть всех водителей парка из Fleet в CRM `drivers` (как sync). */
 async function syncParkDriversFromFleet(p: Park): Promise<{ count: number }> {
+  const rules = await listWorkRules(p);
+  const percentByRule = new Map<string, number | null>();
+  for (const r of rules) {
+    if (r.id) percentByRule.set(r.id, parseWorkRulePercent(String(r.name || "")));
+  }
   const rows: Record<string, unknown>[] = [];
   let offset = 0;
   while (true) {
@@ -562,7 +710,10 @@ async function syncParkDriversFromFleet(p: Park): Promise<{ count: number }> {
       query: { park: { id: p.fleet_park_id } },
       fields: {
         account: ["balance", "last_transaction_date"],
-        driver_profile: ["id", "first_name", "last_name", "middle_name", "phones", "work_status", "hire_date"],
+        driver_profile: [
+          "id", "first_name", "last_name", "middle_name", "phones",
+          "work_status", "hire_date", "work_rule_id",
+        ],
         current_status: ["status", "status_updated_at"],
         car: ["brand", "model", "number"],
       },
@@ -576,6 +727,10 @@ async function syncParkDriversFromFleet(p: Park): Promise<{ count: number }> {
       const st = item.current_status ?? {};
       const car = item.car ?? {};
       if (!dp.id) continue;
+      const workRuleId = dp.work_rule_id ? String(dp.work_rule_id) : null;
+      const parkPercent = workRuleId && percentByRule.has(workRuleId)
+        ? percentByRule.get(workRuleId) ?? null
+        : null;
       rows.push({
         id: dp.id,
         park_id: p.id,
@@ -591,6 +746,8 @@ async function syncParkDriversFromFleet(p: Park): Promise<{ count: number }> {
         hire_date: dp.hire_date ? String(dp.hire_date).slice(0, 10) : null,
         car: [car.brand, car.model].filter(Boolean).join(" ") || null,
         car_number: car.number ?? null,
+        work_rule_id: workRuleId,
+        park_percent: parkPercent,
         updated_at: new Date().toISOString(),
       });
     }
@@ -605,23 +762,41 @@ async function syncParkDriversFromFleet(p: Park): Promise<{ count: number }> {
   return { count: rows.length };
 }
 
-async function listChargeableDrivers(parkId: string): Promise<Driver[]> {
+async function listChargeableDrivers(parkId: string, parkPercent: number): Promise<Driver[]> {
   const { data, error } = await sb.from("drivers")
-    .select("id, park_id, first_name, last_name, middle_name, phone, balance, work_status, current_status")
+    .select("id, park_id, first_name, last_name, middle_name, phone, balance, work_status, current_status, park_percent, work_rule_id")
     .eq("park_id", parkId)
+    .eq("park_percent", parkPercent)
     .neq("work_status", "fired");
   if (error) throw new Error(error.message);
   return (data || []).map((d) => ({ ...d, balance: Number(d.balance) })) as Driver[];
 }
 
-/** Массовое списание partner_service_manual со всех неуволенных водителей парка. */
+async function countDriversByPercent(parkId: string): Promise<Map<number, number>> {
+  const { data, error } = await sb.from("drivers")
+    .select("park_percent")
+    .eq("park_id", parkId)
+    .neq("work_status", "fired")
+    .not("park_percent", "is", null);
+  if (error) throw new Error(error.message);
+  const map = new Map<number, number>();
+  for (const row of data || []) {
+    const pct = Number(row.park_percent);
+    if (!Number.isFinite(pct)) continue;
+    map.set(pct, (map.get(pct) || 0) + 1);
+  }
+  return map;
+}
+
+/** Разовое списание partner_service_manual только с водителей выбранного %. */
 async function bulkChargeParkDrivers(
   p: Park,
   amount: number,
+  parkPercent: number,
   staffTgId: number,
-): Promise<{ ok: number; fail: number; errors: string[] }> {
-  const drivers = await listChargeableDrivers(p.id);
-  const desc = `Массовое списание (бот Интерсити 2), ${amount.toFixed(2)} ₽`;
+): Promise<{ ok: number; fail: number; errors: string[]; total: number }> {
+  const drivers = await listChargeableDrivers(p.id, parkPercent);
+  const desc = `Разовое списание ${parkPercent}% (бот Интерсити 2), ${amount.toFixed(2)} ₽`;
   const batch = crypto.randomUUID().replace(/-/g, "").slice(0, 10);
   let ok = 0;
   let fail = 0;
@@ -641,8 +816,10 @@ async function bulkChargeParkDrivers(
       console.error("bulk charge:", d.id, e);
     }
   }
-  console.log(`bulk charge by ${staffTgId}: amount=${amount} ok=${ok} fail=${fail}`);
-  return { ok, fail, errors };
+  console.log(
+    `bulk charge by ${staffTgId}: percent=${parkPercent} amount=${amount} ok=${ok} fail=${fail}`,
+  );
+  return { ok, fail, errors, total: drivers.length };
 }
 
 /** Показать подтверждение оплаты VPN (без списания). */
@@ -846,13 +1023,40 @@ async function beginNewDriver(chat: number, tgId: number) {
     { remove_keyboard: true });
 }
 
-async function notifyStaffNewApplication(appId: string, fullName: string, phone: string, emp: string) {
+async function askCity(chat: number) {
+  await send(chat,
+    "Выберите <b>город</b> работы.\n\n" +
+    "• <b>Санкт-Петербург</b> — условия парка <b>6%</b>\n" +
+    "• <b>Москва</b> — условия парка <b>8%</b>\n" +
+    "• <b>Другой город</b> — как СПб, условия <b>6%</b>",
+    {
+      inline_keyboard: [
+        [btn("🏙 Санкт-Петербург · 6%", "NCY|spb")],
+        [btn("🏙 Москва · 8%", "NCY|msk")],
+        [btn("Другой город → СПб · 6%", "NCY|other")],
+      ],
+    });
+}
+
+async function notifyStaffNewApplication(
+  appId: string,
+  fullName: string,
+  phone: string,
+  emp: string,
+  city?: string | null,
+  parkPercent?: number | null,
+) {
   const ids = await listStaffTelegramIds(sb);
   const empLabel = EMP_LABEL[emp] || emp;
+  const cityLabel = city && city in CITY_LABEL
+    ? CITY_LABEL[city as keyof typeof CITY_LABEL]
+    : city || "";
+  const pct = parkPercent != null ? `${parkPercent}%` : "";
   const text =
     `🆕 <b>Новая заявка в парк</b>\n` +
-    `${esc(fullName)} · ${esc(phone)} · ${empLabel}\n` +
-    `Откройте «🆕 Заявки в парк» в админ-кабинете.`;
+    `${esc(fullName)} · ${esc(phone)} · ${empLabel}` +
+    (cityLabel || pct ? `\n${esc([cityLabel, pct].filter(Boolean).join(" · "))}` : "") +
+    `\nОткройте «🆕 Заявки в парк» в админ-кабинете.`;
   for (const id of ids) {
     try {
       await send(id, text, {
@@ -1134,8 +1338,8 @@ async function onMessage(msg: any) {
       if (payload.full_name.split(/\s+/).length < 2) {
         return send(chat, "Нужны минимум фамилия и имя. Введите ФИО полностью:");
       }
-      await setDialog(tgId, "new_employment", payload);
-      return askEmploymentType(chat);
+      await setDialog(tgId, "new_city", payload);
+      return askCity(chat);
     }
     if (dialog.step === "new_self_phone") {
       const fleet = toFleetPhone(String(msg.text));
@@ -1191,6 +1395,10 @@ async function onMessage(msg: any) {
       await sb.from("i2_park_applications")
         .update({ status: "rejected", reject_reason: "заменена новой заявкой", reviewed_at: new Date().toISOString() })
         .eq("telegram_id", tgId).eq("status", "pending");
+      const city = (payload.city === "msk" || payload.city === "other" || payload.city === "spb")
+        ? payload.city
+        : "spb";
+      const parkPercent = Number(payload.park_percent) || parkPercentForCity(city);
       const { data: app, error } = await sb.from("i2_park_applications").insert({
         telegram_id: tgId,
         status: "pending",
@@ -1205,6 +1413,8 @@ async function onMessage(msg: any) {
         license_country: String(payload.license_country || "kgz"),
         license_issue: String(payload.license_issue || ""),
         license_expiry: iso,
+        city,
+        park_percent: parkPercent,
         payload,
       }).select("id").single();
       if (error || !app) {
@@ -1213,7 +1423,9 @@ async function onMessage(msg: any) {
         return send(chat, "❌ Не удалось сохранить заявку. Попробуйте ещё раз или /start.");
       }
       await clearDialog(tgId);
-      await notifyStaffNewApplication(app.id, String(payload.full_name || ""), yandexPhone, emp);
+      await notifyStaffNewApplication(
+        app.id, String(payload.full_name || ""), yandexPhone, emp, city, parkPercent,
+      );
       return send(chat,
         "✅ <b>Заявка отправлена</b> сотрудникам парка.\n\n" +
         "Когда админ или сотрудник подтвердит — вас добавят в «Интерсити 2» и откроется кабинет.\n" +
@@ -1273,29 +1485,67 @@ async function onMessage(msg: any) {
       await clearDialog(tgId);
       return send(chat, "Парк недоступен.", staffKeyboard(!!linked));
     }
+    const parkPercent = Number(dialog.payload.park_percent);
+    if (!PARK_PERCENTS.includes(parkPercent as typeof PARK_PERCENTS[number])) {
+      await clearDialog(tgId);
+      return send(chat,
+        "Сначала выберите процент условий (3 / 4 / 6 / 8).",
+        staffKeyboard(!!linked));
+    }
     const raw = String(msg.text).replace(/\s/g, "").replace(",", ".");
     const amount = Number(raw);
     if (!Number.isFinite(amount) || amount <= 0 || amount > 1_000_000) {
       return send(chat, "Введите сумму числом, например <b>500</b> (от 0.01 до 1 000 000 ₽):");
     }
-    const drivers = await listChargeableDrivers(pOk.id);
-    await setDialog(tgId, "staff_bulk_confirm", { amount });
-    const { count: totalAll } = await sb.from("drivers")
-      .select("id", { count: "exact", head: true }).eq("park_id", pOk.id);
+    const drivers = await listChargeableDrivers(pOk.id, parkPercent);
+    await setDialog(tgId, "staff_bulk_confirm", { amount, park_percent: parkPercent });
     return send(chat,
-      `💸 <b>Подтверждение массового списания</b>\n\n` +
-      `Сумма с <b>каждого активного</b> водителя: <b>${money(amount)}</b>\n` +
-      `В CRM всего: <b>${totalAll ?? 0}</b>\n` +
-      `К списанию (не уволены): <b>${drivers.length}</b>\n` +
-      `Уволенные не трогаем: <b>${Math.max(0, (totalAll ?? 0) - drivers.length)}</b>\n` +
+      `💸 <b>Подтверждение разового списания</b>\n\n` +
+      `Фильтр условий: <b>${parkPercent}%</b>\n` +
+      `Сумма с каждого: <b>${money(amount)}</b>\n` +
+      `К списанию: <b>${drivers.length}</b> (не уволены, park_percent=${parkPercent})\n` +
       `Итого ориентир: <b>${money(amount * drivers.length)}</b>\n` +
       `Категория Fleet: <code>partner_service_manual</code>\n\n` +
+      (drivers.length === 0
+        ? "⚠️ Никого с таким % в CRM. Сначала «🔄 Синк водителей».\n\n"
+        : "") +
       `Списать сейчас?`,
       {
         inline_keyboard: [
-          [btn(`✅ Списать ${money(amount)} × ${drivers.length}`, "SBY"), btn("❌ Отмена", "SBN")],
+          drivers.length
+            ? [btn(`✅ Списать ${money(amount)} × ${drivers.length}`, "SBY"), btn("❌ Отмена", "SBN")]
+            : [btn("❌ Отмена", "SBN")],
         ],
       });
+  }
+  if (linked && dialog?.step === "shift_car_search" && msg.text && !msg.text.startsWith("/")) {
+    const pOk = await park();
+    if (!pOk) {
+      await clearDialog(tgId);
+      return send(chat, "Парк недоступен.", driverKb(!!staff));
+    }
+    const plate = String(msg.text).trim();
+    try {
+      const cars = await findCarsByPlate(pOk, plate);
+      if (!cars.length) {
+        return send(chat,
+          `Ничего не найдено по «${esc(plate)}». Введите госномер ещё раз или /start.`,
+          driverKb(!!staff));
+      }
+      await clearDialog(tgId);
+      const kb: Btn[][] = cars.map((c) => {
+        const offerClass = pickCarClass(c.category);
+        const label = offerClass ? CAR_CLASS_LABEL[offerClass] : "?";
+        return [btn(`${carLabel(c).slice(0, 48)} · ${label}`, `BC|${c.id}`)];
+      });
+      kb.push([btn("🔍 Другой номер", "BS")], [btn("⬅️ Назад", "R")]);
+      return send(chat,
+        `🔍 Найдено по «${esc(plate)}» — выберите авто:`,
+        { inline_keyboard: kb });
+    } catch (e) {
+      console.error("car search:", e);
+      return send(chat, `❌ Поиск не удался: ${esc(String(e).slice(0, 200))}`, driverKb(!!staff));
+    }
   }
   if (staff && dialog?.step === "staff_driver_search" && msg.text && !msg.text.startsWith("/")) {
     const pOk = await park();
@@ -1439,6 +1689,12 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
     }
     await answer(cq.id, "Добавляю в парк…");
     try {
+      const city = (app.city === "msk" || app.city === "other" || app.city === "spb")
+        ? app.city
+        : "spb";
+      const parkPercent = app.park_percent != null
+        ? Number(app.park_percent)
+        : parkPercentForCity(city);
       const { driverId } = await createDriverInPark(sb, p, {
         phone: String(app.yandex_phone),
         fullName: String(app.full_name),
@@ -1452,6 +1708,8 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
         taxSystem: app.tax_system as TaxSystem | undefined,
         idDocAddress: app.id_doc_address ? String(app.id_doc_address) : undefined,
         valueAddedTax: typeof app.value_added_tax === "boolean" ? app.value_added_tax : undefined,
+        city,
+        parkPercent,
       });
       await sb.from("i2_park_applications").update({
         status: "approved",
@@ -1616,43 +1874,78 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
   }
   if (data === "SB") {
     await answer(cq.id);
-    await setDialog(cq.from.id, "staff_bulk_amount", {});
+    let counts: Map<number, number>;
+    try {
+      counts = await countDriversByPercent(p.id);
+    } catch (e) {
+      console.error("percent counts:", e);
+      counts = new Map();
+    }
+    const lines = [
+      "💸 <b>Разовое списание</b>",
+      "Сначала выберите <b>условия работы %</b> — без фильтра списание всем запрещено.",
+      "",
+      "В CRM сейчас (не уволены):",
+    ];
+    for (const pct of PARK_PERCENTS) {
+      lines.push(`• <b>${pct}%</b> — ${counts.get(pct) || 0} чел.`);
+    }
+    lines.push("", "Перед списанием лучше «🔄 Синк водителей» (подтянет %).");
+    const kb: Btn[][] = [
+      PARK_PERCENTS.slice(0, 2).map((pct) => btn(`${pct}% · ${counts.get(pct) || 0}`, `SB%|${pct}`)),
+      PARK_PERCENTS.slice(2).map((pct) => btn(`${pct}% · ${counts.get(pct) || 0}`, `SB%|${pct}`)),
+      [btn("⬅️ Админ", "S")],
+    ];
+    return edit(chat, msgId, lines.join("\n"), kb);
+  }
+  if (data.startsWith("SB%|")) {
+    const parkPercent = Number(data.split("|")[1]);
+    if (!PARK_PERCENTS.includes(parkPercent as typeof PARK_PERCENTS[number])) {
+      return answer(cq.id, "Неизвестный процент", true);
+    }
+    await answer(cq.id);
+    await setDialog(cq.from.id, "staff_bulk_amount", { park_percent: parkPercent });
     return send(chat,
-      "💸 <b>Массовое списание</b>\n\n" +
-      "Введите сумму в ₽ для списания с <b>каждого активного</b> водителя " +
-      "(work_status ≠ fired). Уволенные не списываются.\n" +
-      "Перед списанием лучше «🔄 Синк водителей».",
+      `💸 <b>Разовое списание · ${parkPercent}%</b>\n\n` +
+      `Введите сумму в ₽ для списания с каждого водителя с условиями <b>${parkPercent}%</b> ` +
+      `(не уволенные). Остальные % не трогаем.`,
       staffKeyboard(alsoDriver));
   }
   if (data === "SBN") {
     await clearDialog(cq.from.id);
     await answer(cq.id, "Отменено");
     const [text, kb] = await staffHome(sb, p.id, staff);
-    return edit(chat, msgId, "❌ Массовое списание отменено.\n\n" + text, kb);
+    return edit(chat, msgId, "❌ Разовое списание отменено.\n\n" + text, kb);
   }
   if (data === "SBY") {
     const dialog = await getDialog(cq.from.id);
     if (!dialog || dialog.step !== "staff_bulk_confirm") {
-      return answer(cq.id, "Сначала введите сумму заново", true);
+      return answer(cq.id, "Сначала выберите % и сумму заново", true);
     }
     const amount = Number(dialog.payload.amount);
+    const parkPercent = Number(dialog.payload.park_percent);
     if (!Number.isFinite(amount) || amount <= 0) {
       await clearDialog(cq.from.id);
       return answer(cq.id, "Сумма устарела", true);
     }
+    if (!PARK_PERCENTS.includes(parkPercent as typeof PARK_PERCENTS[number])) {
+      await clearDialog(cq.from.id);
+      return answer(cq.id, "Сначала выберите процент", true);
+    }
     await answer(cq.id, "Списываю…");
     await edit(chat, msgId,
-      `⏳ Списываю <b>${money(amount)}</b> с каждого водителя…\nЭто может занять минуту.`,
+      `⏳ Списываю <b>${money(amount)}</b> с водителей <b>${parkPercent}%</b>…\nЭто может занять минуту.`,
       []);
     try {
-      const report = await bulkChargeParkDrivers(p, amount, cq.from.id);
+      const report = await bulkChargeParkDrivers(p, amount, parkPercent, cq.from.id);
       await clearDialog(cq.from.id);
       const errBlock = report.errors.length
         ? "\n\nОшибки (до 15):\n" + report.errors.map((e) => `• ${esc(e)}`).join("\n")
         : "";
       const [text, kb] = await staffHome(sb, p.id, staff);
       return edit(chat, msgId,
-        `💸 <b>Массовое списание ${money(amount)}</b>\n` +
+        `💸 <b>Разовое списание ${money(amount)} · ${parkPercent}%</b>\n` +
+        `К обработке: <b>${report.total}</b>\n` +
         `✅ Успех: <b>${report.ok}</b>\n` +
         `❌ Ошибки: <b>${report.fail}</b>` +
         errBlock + `\n\n` + text,
@@ -1660,7 +1953,7 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
     } catch (e) {
       console.error("bulk charge run:", e);
       await clearDialog(cq.from.id);
-      return send(chat, `❌ Сбой массового списания: ${esc(String(e).slice(0, 280))}`);
+      return send(chat, `❌ Сбой разового списания: ${esc(String(e).slice(0, 280))}`);
     }
   }
   if (data === "ST") {
@@ -1700,10 +1993,28 @@ async function onCallback(cq: any) {
   if (data === "S" || data.startsWith("SC") || data.startsWith("SV") || data.startsWith("SH") ||
       data === "SHRF" || data.startsWith("SW") ||
       data === "SP" || data.startsWith("SPE") || data.startsWith("SA") || data.startsWith("SD") ||
-      data === "SSY" || data === "SB" || data === "SBY" || data === "SBN" ||
+      data === "SSY" || data === "SB" || data.startsWith("SB%") || data === "SBY" || data === "SBN" ||
       data === "ST" || data.startsWith("STA") || data.startsWith("STR")) {
     if (!staff) return answer(cq.id, "Нет доступа сотрудника", true);
     return onStaffCallback(cq, staff, !!linked);
+  }
+
+  // город регистрации нового водителя
+  if (data.startsWith("NCY|")) {
+    const dialog = await getDialog(cq.from.id);
+    if (!dialog || dialog.step !== "new_city") {
+      return answer(cq.id, "Начните с /start", true);
+    }
+    const cityRaw = data.slice(4);
+    const city = (cityRaw === "msk" || cityRaw === "other" || cityRaw === "spb") ? cityRaw : "spb";
+    const parkPercent = parkPercentForCity(city);
+    await answer(cq.id, `${CITY_LABEL[city]} · ${parkPercent}%`);
+    await setDialog(cq.from.id, "new_employment", {
+      ...dialog.payload,
+      city,
+      park_percent: parkPercent,
+    });
+    return askEmploymentType(chat);
   }
 
   // тип занятости
@@ -1861,24 +2172,44 @@ async function onCallback(cq: any) {
     if (!unlocked(link, contract)) {
       return answer(cq.id, "Сначала нужен подписанный договор", true);
     }
-    const offer = await resolveShiftOffer(p, d.id);
     await answer(cq.id);
-    if (!offer.carClass) {
-      return edit(chat, msgId, "💳 Класс авто не определён в Яндекс Про — спросите диспетчера.", [[btn("⬅️ Назад", "R")]]);
+    const [text, kb] = await shiftCarPickScreen(p, d);
+    return edit(chat, msgId, text, kb);
+  }
+
+  if (data === "BS") {
+    await answer(cq.id);
+    await setDialog(cq.from.id, "shift_car_search", {});
+    return send(chat,
+      "🔍 Введите <b>госномер</b> авто (фрагмент, как в Яндекс Про), например <code>А123ВС</code>:",
+      driverKb(!!staff));
+  }
+
+  if (data.startsWith("BC|")) {
+    const carId = data.slice(3);
+    await answer(cq.id);
+    let car: FleetCar | null = null;
+    try {
+      car = await getCarById(p, carId);
+    } catch (e) {
+      console.error("get car:", e);
     }
-    if (!offer.price) {
-      return edit(chat, msgId,
-        `💳 Цена для класса «${esc(offer.label)}» не задана — спросите диспетчера.`,
-        [[btn("⬅️ Назад", "R")]]);
+    if (!car) {
+      return edit(chat, msgId, "❌ Авто не найдено. Выберите снова.", [[btn("⬅️ Назад", "B")]]);
     }
-    d = await refresh(p, d);
-    const until = new Date(Date.now() + MIN_DAYS * 86400_000).toISOString();
-    return edit(chat, msgId,
-      `🛒 <b>Включить смену · ${esc(offer.label)} · ${money(offer.price)}?</b>\n\n` +
-      `Списание — в парк «Интерсити 2».\n` +
-      `💰 Баланс: ${money(d.balance)} → ${money(d.balance - offer.price)}\n` +
-      `🔒 Отключить не раньше чем через <b>${MIN_DAYS} дней</b> — с ${fmt(until)}.`,
-      [[btn("✅ Включить", "Y"), btn("❌ Отмена", "R")]]);
+    const screen = await shiftConfirmScreen(p, d, car);
+    if ("error" in screen) {
+      return edit(chat, msgId, `💳 ${esc(screen.error)}`, [[btn("⬅️ Назад", "B")]]);
+    }
+    const offer = await resolveShiftOfferForCar(car);
+    await setDialog(cq.from.id, "shift_confirm", {
+      car_id: car.id,
+      car_class: offer.carClass,
+      price: offer.price,
+      car_label: carLabel(car),
+    });
+    const [text, kb] = screen;
+    return edit(chat, msgId, text, kb);
   }
 
   if (data === "Y") return buyShift(cq, p, d, link);
@@ -1925,11 +2256,22 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
   const msgId = cq.message.message_id as number;
   const contract = await getContract(d.id);
   if (!unlocked(link, contract)) return answer(cq.id, "Нужен подписанный договор", true);
-  const offer = await resolveShiftOffer(p, d.id);
-  if (!offer.carClass) return answer(cq.id, "Класс авто не определён", true);
-  if (!offer.price) return answer(cq.id, `Цена для «${offer.label}» не задана`, true);
-  const price = offer.price;
+
+  const dialog = await getDialog(cq.from.id);
+  if (!dialog || dialog.step !== "shift_confirm") {
+    return answer(cq.id, "Сначала выберите авто", true);
+  }
+  const carId = String(dialog.payload.car_id || "");
+  const carClass = dialog.payload.car_class as CarClass | undefined;
+  const price = Number(dialog.payload.price);
+  if (!carId || !carClass || !CAR_CLASSES.includes(carClass) || !(price > 0)) {
+    await clearDialog(cq.from.id);
+    return answer(cq.id, "Данные устарели — выберите авто снова", true);
+  }
+  const label = CAR_CLASS_LABEL[carClass];
+
   if (await activeShift(d.id)) {
+    await clearDialog(cq.from.id);
     await answer(cq.id, "Смена уже подключена");
     const [text, kb] = await cabinet(p, d, link);
     return edit(chat, msgId, text, kb);
@@ -1948,21 +2290,49 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
   await answer(cq.id, "⏳ Включаю смену…");
 
   try {
+    await bindCarToDriver(p, d.id, carId);
+  } catch (e) {
+    console.error("bind car before shift:", e);
+    // если уже привязано к этому водителю — ок; иначе отменим
+    const bound = await driverBoundCar(p, d.id);
+    if (!bound || bound.id !== carId) {
+      await sb.from("shifts").update({
+        status: "failed", error: `bind: ${String(e).slice(0, 400)}`,
+      }).eq("id", shift.id);
+      await clearDialog(cq.from.id);
+      return edit(chat, msgId,
+        "❌ Не удалось привязать авто к профилю. Выберите другое или обратитесь к диспетчеру.",
+        [[btn("⬅️ Выбрать авто", "B")]]);
+    }
+  }
+
+  try {
     await chargeDriver(
       p, d, price,
-      `Смена Интерсити 2 (${offer.label}), ${fmt(now.toISOString())}`,
+      `Смена Интерсити 2 (${label}), ${fmt(now.toISOString())}`,
       shift.id,
     );
   } catch (e) {
     console.error("списание смены:", e);
     await sb.from("shifts").update({ status: "failed", error: String(e).slice(0, 500) }).eq("id", shift.id);
+    await clearDialog(cq.from.id);
     return edit(chat, msgId, "❌ Не удалось оплатить смену.", [[btn("⬅️ В кабинет", "R")]]);
   }
   await sb.from("shifts").update({ status: "active" }).eq("id", shift.id);
   d = { ...d, balance: d.balance - price };
-  await sb.from("drivers").update({ balance: d.balance }).eq("id", d.id);
+  const carMeta = await getCarById(p, carId).catch(() => null);
+  const driverPatch: Record<string, unknown> = { balance: d.balance };
+  if (carMeta) {
+    driverPatch.car = [carMeta.brand, carMeta.model].filter(Boolean).join(" ") || null;
+    driverPatch.car_number = carMeta.number ?? null;
+  }
+  await sb.from("drivers").update(driverPatch).eq("id", d.id);
+  await clearDialog(cq.from.id);
   const [text, kb] = await cabinet(p, d, link);
-  return edit(chat, msgId, `✅ <b>Смена включена</b> (${esc(offer.label)}).\n\n` + text, kb);
+  const carName = carMeta ? carLabel(carMeta) : String(dialog.payload.car_label || "");
+  return edit(chat, msgId,
+    `✅ <b>Смена включена</b> (${esc(label)}${carName ? ` · ${esc(carName)}` : ""}).\n\n` + text,
+    kb);
 }
 
 async function ensureBotSettings() {
