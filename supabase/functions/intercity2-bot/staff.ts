@@ -15,6 +15,8 @@ export type Btn = { text: string; callback_data: string };
 
 const PAGE = 8;
 const TZ = "Europe/Moscow";
+/** Реально online в Яндекс Про (не весь work_status=working). */
+export const FLEET_ONLINE = ["free", "busy", "in_order"] as const;
 
 export const BTN_ADMIN = "🛠 Админ";
 export const BTN_DRIVER = "👤 Кабинет водителя";
@@ -78,22 +80,119 @@ type Counts = {
   contracts_issued: number;
   contracts_requested: number;
   vpn_disabled: number;
+  vpn_active: number;
   shifts_active: number;
+  apps_pending: number;
+  drivers_total: number;
+  drivers_active: number;
+  drivers_fired: number;
+  drivers_working: number;
+  tg_linked: number;
 };
 
+/** Count park drivers among given ids (no FK embed — i2_* не ссылаются на drivers в схеме). */
+async function countParkDriverIds(
+  sb: SupabaseClient,
+  parkId: string,
+  driverIds: string[],
+): Promise<number> {
+  if (!driverIds.length) return 0;
+  let total = 0;
+  for (let i = 0; i < driverIds.length; i += 200) {
+    const chunk = driverIds.slice(i, i + 200);
+    const { count, error } = await sb.from("drivers")
+      .select("id", { count: "exact", head: true })
+      .eq("park_id", parkId)
+      .in("id", chunk);
+    if (error) {
+      console.error("countParkDriverIds:", error.message);
+      continue;
+    }
+    total += count ?? 0;
+  }
+  return total;
+}
+
 async function counts(sb: SupabaseClient, parkId: string): Promise<Counts> {
-  const [issued, requested, vpnOff, shifts] = await Promise.all([
+  const [
+    issued, requested, vpnOff, shifts, apps,
+    driversTotal, driversActive, driversFired, driversOnline,
+    vpnActiveRows, tgRows,
+  ] = await Promise.all([
     sb.from("i2_contracts").select("id", { count: "exact", head: true }).eq("status", "issued"),
     sb.from("i2_contracts").select("id", { count: "exact", head: true }).eq("status", "requested"),
     sb.from("i2_vpn").select("id", { count: "exact", head: true }).eq("status", "disabled"),
     sb.from("shifts").select("id", { count: "exact", head: true }).eq("park_id", parkId).eq("status", "active"),
+    sb.from("i2_park_applications").select("id", { count: "exact", head: true }).eq("status", "pending"),
+    sb.from("drivers").select("id", { count: "exact", head: true }).eq("park_id", parkId),
+    sb.from("drivers").select("id", { count: "exact", head: true }).eq("park_id", parkId).neq("work_status", "fired"),
+    sb.from("drivers").select("id", { count: "exact", head: true }).eq("park_id", parkId).eq("work_status", "fired"),
+    sb.from("drivers").select("id", { count: "exact", head: true }).eq("park_id", parkId)
+      .in("current_status", [...FLEET_ONLINE]),
+    sb.from("i2_vpn").select("driver_id").eq("status", "active"),
+    sb.from("i2_telegram").select("driver_id"),
   ]);
+
+  const vpnIds = [...new Set((vpnActiveRows.data || []).map((r) => String(r.driver_id)).filter(Boolean))];
+  const tgIds = [...new Set((tgRows.data || []).map((r) => String(r.driver_id)).filter(Boolean))];
+  const [vpn_active, tg_linked] = await Promise.all([
+    countParkDriverIds(sb, parkId, vpnIds),
+    countParkDriverIds(sb, parkId, tgIds),
+  ]);
+
   return {
     contracts_issued: issued.count ?? 0,
     contracts_requested: requested.count ?? 0,
     vpn_disabled: vpnOff.count ?? 0,
+    vpn_active,
     shifts_active: shifts.count ?? 0,
+    apps_pending: apps.count ?? 0,
+    drivers_total: driversTotal.count ?? 0,
+    drivers_active: driversActive.count ?? 0,
+    drivers_fired: driversFired.count ?? 0,
+    drivers_working: driversOnline.count ?? 0, // online free/busy/in_order
+    tg_linked,
   };
+}
+
+export const EMP_LABEL: Record<string, string> = {
+  park_employee: "штатный",
+  selfemployed: "самозанятый",
+  individual_entrepreneur: "ИП",
+};
+
+export const CAR_CLASSES = [
+  "econom", "comfort", "comfort_plus", "business", "premier", "ultima",
+] as const;
+export type CarClass = (typeof CAR_CLASSES)[number];
+export const CAR_CLASS_LABEL: Record<CarClass, string> = {
+  econom: "Эконом",
+  comfort: "Комфорт",
+  comfort_plus: "Комфорт+",
+  business: "Бизнес",
+  premier: "Премьер",
+  ultima: "Ультима",
+};
+
+/** Проценты условий работы для фильтра разового списания. */
+export const PARK_PERCENTS = [3, 4, 6, 8] as const;
+export type ParkPercent = (typeof PARK_PERCENTS)[number];
+
+export const CITY_LABEL: Record<"spb" | "msk" | "other", string> = {
+  spb: "Санкт-Петербург",
+  msk: "Москва",
+  other: "Другой город → СПб",
+};
+
+/** Из названия условия Fleet («6 смена», «3 проц», «4 ») достаём процент. */
+export function parseWorkRulePercent(name: string): number | null {
+  const raw = String(name || "").trim();
+  if (!raw || /штатн/i.test(raw)) return null;
+  const m = raw.match(/(\d+(?:[.,]\d+)?)/);
+  if (!m) return null;
+  const n = Number(String(m[1]).replace(",", "."));
+  if (!Number.isFinite(n) || n <= 0 || n > 100) return null;
+  return Math.round(n);
 }
 
 export async function staffHome(
@@ -106,20 +205,232 @@ export async function staffHome(
     `🛠 <b>Админ · Интерсити 2</b>`,
     `Роль: <b>${staff.role === "owner" ? "владелец" : "менеджер"}</b>`,
     "",
+    `🚕 Водители CRM: <b>${c.drivers_total}</b> всего · <b>${c.drivers_active}</b> активных · <b>${c.drivers_fired}</b> увол.`,
+    `   TG-привязок: <b>${c.tg_linked}</b>`,
+    `🆕 Заявки в парк: <b>${c.apps_pending}</b>`,
     `📄 Договоры к подписи (выдан): <b>${c.contracts_issued}</b>`,
     `📝 Договоры запрошены: <b>${c.contracts_requested}</b>`,
-    `🔐 VPN отключён: <b>${c.vpn_disabled}</b>`,
-    `🕐 Активные смены: <b>${c.shifts_active}</b>`,
+    `🔐 VPN: активных <b>${c.vpn_active}</b> · отключён <b>${c.vpn_disabled}</b>`,
+    `🕐 Смены бота (active): <b>${c.shifts_active}</b>`,
+    `🟢 На линии (free/busy/in_order): <b>${c.drivers_working}</b>`,
     "",
     "Выберите очередь:",
   ].join("\n");
   const kb: Btn[][] = [
+    [btn(`🚕 Водители (${c.drivers_total})`, "SD|0")],
+    [btn(`🟢 На линии (${c.drivers_working})`, "SW|0")],
+    [btn(`🕐 Смены бота (${c.shifts_active})`, "SH|0")],
+    [btn(`🆕 Заявки в парк (${c.apps_pending})`, "SA|0")],
     [btn(`📄 К подписи (${c.contracts_issued})`, "SC|0")],
     [btn(`📝 Запрошены (${c.contracts_requested})`, "SCR|0")],
     [btn(`🔐 VPN проблемы (${c.vpn_disabled})`, "SV|0")],
-    [btn(`🕐 Смены (${c.shifts_active})`, "SH|0")],
+    [btn("💰 Цены смен", "SP")],
+    [btn("🔄 Синк водителей из Fleet", "SSY")],
+    [btn("💸 Разовое списание по %", "SB")],
     [btn("👥 Сотрудники", "ST")],
   ];
+  return [text, kb];
+}
+
+export async function staffDriversPage(
+  sb: SupabaseClient,
+  parkId: string,
+  page: number,
+): Promise<[string, Btn[][]]> {
+  const c = await counts(sb, parkId);
+  const from = page * PAGE;
+  const { data, count } = await sb.from("drivers")
+    .select("id, last_name, first_name, middle_name, phone, work_status, balance", { count: "exact" })
+    .eq("park_id", parkId)
+    .order("last_name", { ascending: true })
+    .range(from, from + PAGE - 1);
+  const total = count ?? 0;
+  const lines = [
+    `🚕 <b>Водители парка</b> · стр. ${page + 1}`,
+    `Всего <b>${c.drivers_total}</b> · активных <b>${c.drivers_active}</b> · увол. <b>${c.drivers_fired}</b>`,
+    `online <b>${c.drivers_working}</b> · TG <b>${c.tg_linked}</b> · VPN on <b>${c.vpn_active}</b> · смены <b>${c.shifts_active}</b>`,
+    "",
+  ];
+  const kb: Btn[][] = [[btn("🔎 Поиск ФИО/телефон", "SDS")]];
+  if (!data?.length) {
+    lines.push("Список пуст — нажмите «Синк водителей».");
+  } else {
+    for (const row of data) {
+      const name = [row.last_name, row.first_name, row.middle_name].filter(Boolean).join(" ") || "без имени";
+      const st = row.work_status || "?";
+      lines.push(`• ${esc(name)} · ${esc(row.phone || "—")} · ${esc(st)} · ${Number(row.balance).toFixed(0)} ₽`);
+      kb.push([btn(`ℹ️ ${String(name).slice(0, 28)}`, `SDI|${row.id}`)]);
+    }
+  }
+  const nav: Btn[] = [];
+  if (page > 0) nav.push(btn("⬅️", `SD|${page - 1}`));
+  if (from + PAGE < total) nav.push(btn("➡️", `SD|${page + 1}`));
+  if (nav.length) kb.push(nav);
+  kb.push([btn("⬅️ Админ", "S")]);
+  return [lines.join("\n"), kb];
+}
+
+export async function staffDriverCard(
+  sb: SupabaseClient,
+  parkId: string,
+  driverId: string,
+): Promise<[string, Btn[][]]> {
+  const { data } = await sb.from("drivers").select("*").eq("id", driverId).eq("park_id", parkId).maybeSingle();
+  if (!data) return ["Водитель не найден в CRM этого парка.", [[btn("⬅️ К списку", "SD|0")]]];
+  const name = [data.last_name, data.first_name, data.middle_name].filter(Boolean).join(" ") || "—";
+  const [{ data: link }, { data: vpn }, { data: shift }, { data: contract }] = await Promise.all([
+    sb.from("i2_telegram").select("telegram_id, phone, path").eq("driver_id", driverId).maybeSingle(),
+    sb.from("i2_vpn").select("status, next_charge_at, price").eq("driver_id", driverId).maybeSingle(),
+    sb.from("shifts").select("id, status, price").eq("driver_id", driverId).eq("status", "active").maybeSingle(),
+    sb.from("i2_contracts").select("status").eq("driver_id", driverId).maybeSingle(),
+  ]);
+  const text = [
+    `🚕 <b>${esc(name)}</b>`,
+    `Телефон: <b>${esc(data.phone || "—")}</b>`,
+    `Статус работы: <b>${esc(data.work_status || "—")}</b>`,
+    `Онлайн (Fleet): <b>${esc(data.current_status || "—")}</b>`,
+    `Баланс: <b>${Number(data.balance).toFixed(2)} ₽</b>`,
+    data.car || data.car_number
+      ? `Авто: ${esc([data.car, data.car_number].filter(Boolean).join(" · "))}`
+      : "",
+    `TG: ${link ? `<code>${link.telegram_id}</code> · path=${esc(link.path || "—")}` : "не привязан"}`,
+    `VPN: ${vpn ? `${esc(vpn.status)} · ${Number(vpn.price)} ₽` : "нет"}`,
+    `Смена бота: ${shift ? `active · ${Number(shift.price)} ₽` : "нет"}`,
+    `Договор: ${contract ? esc(contract.status) : "нет"}`,
+    `<code>${esc(driverId)}</code>`,
+  ].filter(Boolean).join("\n");
+  return [text, [[btn("⬅️ К списку", "SD|0")], [btn("⬅️ Админ", "S")]]];
+}
+
+export async function staffDriverSearch(
+  sb: SupabaseClient,
+  parkId: string,
+  query: string,
+): Promise<[string, Btn[][]]> {
+  const q = query.trim().replace(/[%_,]/g, " ").replace(/\s+/g, " ").trim();
+  if (q.length < 2) {
+    return ["Введите минимум 2 символа (ФИО или телефон).", [[btn("⬅️ К списку", "SD|0")]]];
+  }
+  const digits = q.replace(/\D/g, "");
+  let rows: Array<Record<string, unknown>> = [];
+  if (digits.length >= 4) {
+    const { data } = await sb.from("drivers")
+      .select("id, last_name, first_name, middle_name, phone, work_status, balance")
+      .eq("park_id", parkId)
+      .ilike("phone", `%${digits.slice(-10)}%`)
+      .limit(20);
+    rows = data || [];
+  }
+  if (!rows.length) {
+    const { data } = await sb.from("drivers")
+      .select("id, last_name, first_name, middle_name, phone, work_status, balance")
+      .eq("park_id", parkId)
+      .or(`last_name.ilike.%${q}%,first_name.ilike.%${q}%,middle_name.ilike.%${q}%`)
+      .limit(20);
+    rows = data || [];
+  }
+  if (!rows.length) {
+    return [`Никого не нашли по «${esc(q)}».`, [[btn("🔎 Ещё поиск", "SDS")], [btn("⬅️ К списку", "SD|0")]]];
+  }
+  const lines = [`🔎 Найдено: <b>${rows.length}</b> (макс. 20)`, ""];
+  const kb: Btn[][] = [];
+  for (const row of rows) {
+    const name = [row.last_name, row.first_name, row.middle_name].filter(Boolean).join(" ") || "без имени";
+    lines.push(`• ${esc(name)} · ${esc(row.phone || "—")} · ${esc(row.work_status || "?")}`);
+    kb.push([btn(`ℹ️ ${String(name).slice(0, 28)}`, `SDI|${row.id}`)]);
+  }
+  kb.push([btn("🔎 Ещё поиск", "SDS"), btn("⬅️ К списку", "SD|0")]);
+  return [lines.join("\n"), kb];
+}
+
+export type ParkApplication = {
+  id: string;
+  telegram_id: number;
+  status: string;
+  full_name: string;
+  yandex_phone: string;
+  employment_type: string;
+  selfemployed_phone: string | null;
+  tax_system: string | null;
+  id_doc_address: string | null;
+  value_added_tax: boolean | null;
+  license_number: string;
+  license_country: string;
+  license_issue: string;
+  license_expiry: string;
+  city: string | null;
+  park_percent: number | null;
+  created_at: string;
+};
+
+export async function staffAppsPage(
+  sb: SupabaseClient,
+  page: number,
+): Promise<[string, Btn[][]]> {
+  const from = page * PAGE;
+  const { data, count } = await sb.from("i2_park_applications")
+    .select("*", { count: "exact" })
+    .eq("status", "pending")
+    .order("created_at", { ascending: false })
+    .range(from, from + PAGE - 1);
+  const total = count ?? 0;
+  if (!data?.length) {
+    return ["🆕 <b>Заявки в парк</b>\n\nНовых заявок нет.", [[btn("⬅️ Админ", "S")]]];
+  }
+  const lines = [`🆕 <b>Заявки в парк</b> · стр. ${page + 1}`, ""];
+  const kb: Btn[][] = [];
+  for (const row of data as ParkApplication[]) {
+    const emp = EMP_LABEL[row.employment_type] || row.employment_type;
+    const city = row.city && row.city in CITY_LABEL
+      ? CITY_LABEL[row.city as keyof typeof CITY_LABEL]
+      : null;
+    const pct = row.park_percent != null ? `${Number(row.park_percent)}%` : null;
+    const extra = [city, pct].filter(Boolean).join(" · ");
+    lines.push(`• ${esc(row.full_name)} · ${esc(row.yandex_phone)} · ${emp}` +
+      (extra ? ` · ${esc(extra)}` : ""));
+    kb.push([btn(`ℹ️ ${String(row.full_name).slice(0, 28)}`, `SAI|${row.id}`)]);
+  }
+  const nav: Btn[] = [];
+  if (page > 0) nav.push(btn("⬅️", `SA|${page - 1}`));
+  if (from + PAGE < total) nav.push(btn("➡️", `SA|${page + 1}`));
+  if (nav.length) kb.push(nav);
+  kb.push([btn("⬅️ Админ", "S")]);
+  return [lines.join("\n"), kb];
+}
+
+export async function staffAppCard(
+  sb: SupabaseClient,
+  appId: string,
+): Promise<[string, Btn[][]]> {
+  const { data } = await sb.from("i2_park_applications").select("*").eq("id", appId).maybeSingle();
+  if (!data) return ["Заявка не найдена.", [[btn("⬅️ К заявкам", "SA|0")]]];
+  const row = data as ParkApplication;
+  const emp = EMP_LABEL[row.employment_type] || row.employment_type;
+  const cityLabel = row.city && row.city in CITY_LABEL
+    ? CITY_LABEL[row.city as keyof typeof CITY_LABEL]
+    : row.city;
+  const text = [
+    `🆕 <b>Заявка в парк</b>`,
+    `Статус: <b>${row.status}</b>`,
+    `ФИО: <b>${esc(row.full_name)}</b>`,
+    `Телефон Про: <b>${esc(row.yandex_phone)}</b>`,
+    `Занятость: <b>${emp}</b>`,
+    cityLabel ? `Город: <b>${esc(cityLabel)}</b>` : "",
+    row.park_percent != null ? `Условия парка: <b>${Number(row.park_percent)}%</b>` : "",
+    row.selfemployed_phone ? `Мой налог: ${esc(row.selfemployed_phone)}` : "",
+    row.tax_system ? `Налогообложение: ${esc(row.tax_system)}` : "",
+    row.id_doc_address ? `Адрес ИП: ${esc(row.id_doc_address)}` : "",
+    row.value_added_tax != null ? `НДС: ${row.value_added_tax ? "да" : "нет"}` : "",
+    `ВУ: ${esc(row.license_number)} · ${esc(row.license_country)}`,
+    `ВУ даты: ${esc(row.license_issue)} — ${esc(row.license_expiry)}`,
+    `Telegram id: <code>${row.telegram_id}</code>`,
+    `Создана: ${fmt(row.created_at)}`,
+  ].filter(Boolean).join("\n");
+  const kb: Btn[][] = [];
+  if (row.status === "pending") {
+    kb.push([btn("✅ В парк", `SAA|${row.id}`), btn("❌ Отклонить", `SAR|${row.id}`)]);
+  }
+  kb.push([btn("⬅️ К заявкам", "SA|0")]);
   return [text, kb];
 }
 
@@ -145,20 +456,27 @@ export async function staffContractsPage(
     .order(status === "issued" ? "issued_at" : "requested_at", { ascending: false })
     .range(from, from + PAGE - 1);
   const total = count ?? 0;
-  const title = status === "issued" ? "Договоры к подписи (выдан)" : "Договоры запрошены";
+  const title = status === "issued"
+    ? "Договоры на подписи (ждут файл от админа)"
+    : "Договоры запрошены (анкета)";
   if (!data?.length) {
     return [`📄 <b>${title}</b>\n\nСписок пуст.`, [[btn("⬅️ Админ", "S")]]];
   }
-  const lines = [`📄 <b>${title}</b> · стр. ${page + 1}`, ""];
+  const lines = [
+    `📄 <b>${title}</b> · стр. ${page + 1}`,
+    status === "issued"
+      ? "Подпишите PDF и <b>загрузите</b> файл в бота — только тогда водитель получит договор."
+      : "",
+    "",
+  ].filter((x) => x !== undefined);
   const kb: Btn[][] = [];
   for (const row of data) {
     const label = row.full_name || await driverLabel(sb, row.driver_id);
     const when = row.issued_at || row.requested_at;
     lines.push(`• ${esc(label)}${when ? ` · ${fmt(when)}` : ""}`);
+    kb.push([btn(`ℹ️ ${String(label).slice(0, 28)}`, `SCI|${row.driver_id}`)]);
     if (status === "issued") {
-      kb.push([btn(`✅ Подписан · ${String(label).slice(0, 24)}`, `SCS|${row.driver_id}`)]);
-    } else {
-      kb.push([btn(`ℹ️ ${String(label).slice(0, 28)}`, `SCI|${row.driver_id}`)]);
+      kb.push([btn(`📤 Загрузить подписанный · ${String(label).slice(0, 18)}`, `SCU|${row.driver_id}`)]);
     }
   }
   const nav: Btn[] = [];
@@ -169,21 +487,35 @@ export async function staffContractsPage(
   return [lines.join("\n"), kb];
 }
 
-export async function markContractSigned(
+export async function markContractSignedWithFile(
   sb: SupabaseClient,
   driverId: string,
-): Promise<{ ok: boolean; name?: string; error?: string }> {
+  fileId: string,
+  fileName: string | null,
+  staffTelegramId: number,
+): Promise<{ ok: boolean; name?: string; telegramId?: number; error?: string }> {
   const { data: before } = await sb.from("i2_contracts")
     .select("full_name, status, telegram_id")
     .eq("driver_id", driverId).maybeSingle();
   if (!before) return { ok: false, error: "Договор не найден" };
   if (before.status === "signed") return { ok: false, error: "Уже подписан" };
+  if (before.status !== "issued" && before.status !== "requested") {
+    return { ok: false, error: "Нельзя подписать в этом статусе" };
+  }
+  if (!fileId) return { ok: false, error: "Нет файла" };
   const { error } = await sb.from("i2_contracts").update({
     status: "signed",
     signed_at: new Date().toISOString(),
+    signed_file_id: fileId,
+    signed_file_name: fileName,
+    signed_by_telegram_id: staffTelegramId,
   }).eq("driver_id", driverId).in("status", ["requested", "issued"]);
   if (error) return { ok: false, error: error.message };
-  return { ok: true, name: before.full_name || undefined };
+  return {
+    ok: true,
+    name: before.full_name || undefined,
+    telegramId: before.telegram_id ? Number(before.telegram_id) : undefined,
+  };
 }
 
 export async function contractInfo(
@@ -200,12 +532,16 @@ export async function contractInfo(
     data.inn ? `ИНН: ${esc(data.inn)}` : "",
     data.address ? `Адрес: ${esc(data.address)}` : "",
     "",
-    data.status !== "signed"
-      ? "Можно отметить подписанным, когда бумажный экземпляр готов."
-      : "Уже подписан.",
+    data.status === "issued"
+      ? "Черновик ушёл сотрудникам. Подпишите и <b>загрузите PDF</b> — водитель получит файл только после загрузки."
+      : data.status === "signed"
+      ? `Подписан${data.signed_file_name ? `: ${esc(data.signed_file_name)}` : ""}.`
+      : "Анкета ещё заполняется.",
   ].filter(Boolean).join("\n");
   const kb: Btn[][] = [];
-  if (data.status !== "signed") kb.push([btn("✅ Отметить подписанным", `SCS|${driverId}`)]);
+  if (data.status === "issued" || data.status === "requested") {
+    kb.push([btn("📤 Загрузить подписанный файл", `SCU|${driverId}`)]);
+  }
   kb.push([btn("⬅️ К списку", data.status === "issued" ? "SC|0" : "SCR|0")]);
   return [text, kb];
 }
@@ -252,22 +588,90 @@ export async function staffShiftsPage(
     .order("started_at", { ascending: false })
     .range(from, from + PAGE - 1);
   const total = count ?? 0;
+  const lines = [
+    `🕐 <b>Активные смены бота</b> · стр. ${page + 1}`,
+    `Всего с включённой сменой: <b>${total}</b>`,
+    "Водители, которые оплатили и включили смену в боте.",
+    "Статусы Fleet — после «🔄 Синк» или точечного обновления.",
+    "",
+  ];
+  const kb: Btn[][] = [
+    [btn("🔄 Обновить статусы этих смен", "SHRF")],
+    [btn("🟢 На линии (online)", "SW|0")],
+  ];
   if (!data?.length) {
-    return ["🕐 <b>Активные смены</b>\n\nСписок пуст.", [[btn("⬅️ Админ", "S")]]];
-  }
-  const lines = [`🕐 <b>Активные смены</b> · стр. ${page + 1}`, ""];
-  const kb: Btn[][] = [];
-  for (const row of data) {
-    const label = await driverLabel(sb, row.driver_id);
-    const days = Math.floor((Date.now() - Date.parse(row.started_at)) / 86400_000) + 1;
-    const canEnd = Date.now() >= Date.parse(row.min_end_at);
-    lines.push(`• ${esc(label)}`);
-    lines.push(`  с ${fmt(row.started_at)} · ${days}-й день · ${canEnd ? "можно снять" : `до ${fmt(row.min_end_at)}`}`);
-    if (canEnd) kb.push([btn(`⛔ Снять · ${String(label).slice(0, 20)}`, `SHE|${row.id}`)]);
+    lines.push("Список пуст — никто не включил смену через бота.");
+  } else {
+    const ids = data.map((r) => r.driver_id);
+    const { data: drivers } = await sb.from("drivers")
+      .select("id, last_name, first_name, middle_name, phone, current_status, work_status")
+      .in("id", ids);
+    const byId = new Map((drivers || []).map((d) => [d.id, d]));
+    for (const row of data) {
+      const d = byId.get(row.driver_id);
+      const name = d
+        ? [d.last_name, d.first_name, d.middle_name].filter(Boolean).join(" ") || "без имени"
+        : await driverLabel(sb, row.driver_id);
+      const days = Math.floor((Date.now() - Date.parse(row.started_at)) / 86400_000) + 1;
+      const canEnd = Date.now() >= Date.parse(row.min_end_at);
+      const fleetSt = d?.current_status || "—";
+      const online = FLEET_ONLINE.includes(fleetSt as typeof FLEET_ONLINE[number]) ? "🟢" : "⚫";
+      lines.push(`• ${online} ${esc(name)} · ${esc(d?.phone || "—")}`);
+      lines.push(
+        `  смена ${Math.round(Number(row.price))} ₽ · с ${fmt(row.started_at)} · ${days}-й день · Fleet: <b>${esc(fleetSt)}</b>`,
+      );
+      kb.push([btn(`ℹ️ ${String(name).slice(0, 28)}`, `SDI|${row.driver_id}`)]);
+      if (canEnd) kb.push([btn(`⛔ Снять · ${String(name).slice(0, 20)}`, `SHE|${row.id}`)]);
+    }
   }
   const nav: Btn[] = [];
   if (page > 0) nav.push(btn("⬅️", `SH|${page - 1}`));
   if (from + PAGE < total) nav.push(btn("➡️", `SH|${page + 1}`));
+  if (nav.length) kb.push(nav);
+  kb.push([btn("⬅️ Админ", "S")]);
+  return [lines.join("\n"), kb];
+}
+
+/** Водители реально online в Яндекс: free / busy / in_order. */
+export async function staffWorkingPage(
+  sb: SupabaseClient,
+  parkId: string,
+  page: number,
+): Promise<[string, Btn[][]]> {
+  const from = page * PAGE;
+  const { data, count } = await sb.from("drivers")
+    .select("id, last_name, first_name, middle_name, phone, current_status, balance, car, car_number", { count: "exact" })
+    .eq("park_id", parkId)
+    .in("current_status", [...FLEET_ONLINE])
+    .order("last_name", { ascending: true })
+    .range(from, from + PAGE - 1);
+  const total = count ?? 0;
+  const lines = [
+    `🟢 <b>На линии (Яндекс online)</b> · стр. ${page + 1}`,
+    `Всего: <b>${total}</b>`,
+    "Только current_status: free / busy / in_order (не весь working).",
+    "Актуальность — после «🔄 Синк водителей».",
+    "",
+  ];
+  const kb: Btn[][] = [
+    [btn("🔄 Синк из Fleet", "SSY")],
+    [btn("🕐 Смены бота", "SH|0")],
+  ];
+  if (!data?.length) {
+    lines.push("Сейчас никого online. Сделайте синк или проверьте статусы в Про.");
+  } else {
+    for (const row of data) {
+      const name = [row.last_name, row.first_name, row.middle_name].filter(Boolean).join(" ") || "без имени";
+      const online = row.current_status || "—";
+      const car = [row.car, row.car_number].filter(Boolean).join(" · ");
+      lines.push(`• ${esc(name)} · ${esc(row.phone || "—")} · <b>${esc(online)}</b>`);
+      if (car) lines.push(`  ${esc(car)}`);
+      kb.push([btn(`ℹ️ ${String(name).slice(0, 28)}`, `SDI|${row.id}`)]);
+    }
+  }
+  const nav: Btn[] = [];
+  if (page > 0) nav.push(btn("⬅️", `SW|${page - 1}`));
+  if (from + PAGE < total) nav.push(btn("➡️", `SW|${page + 1}`));
   if (nav.length) kb.push(nav);
   kb.push([btn("⬅️ Админ", "S")]);
   return [lines.join("\n"), kb];
@@ -280,11 +684,116 @@ export async function staffEndShift(
   const { data, error } = await sb.from("shifts").update({
     status: "ended",
     ended_at: new Date().toISOString(),
+    ended_reason: "сотрудник снял",
     error: "завершена сотрудником (бот Интерсити 2)",
   }).eq("id", shiftId).eq("status", "active").select("id").maybeSingle();
   if (error) return { ok: false, error: error.message };
   if (!data) return { ok: false, error: "Смена не найдена или уже снята" };
   return { ok: true };
+}
+
+export async function staffPricesPage(
+  sb: SupabaseClient,
+): Promise<[string, Btn[][]]> {
+  const { data } = await sb.from("i2_shift_class_prices").select("car_class, price, updated_at");
+  const byClass = new Map((data || []).map((r) => [r.car_class as CarClass, r]));
+  const lines = [
+    "💰 <b>Цены смен по классу авто</b>",
+    "Водитель выбирает авто → цена берётся по классу (эконом…ультима).",
+    "",
+  ];
+  const kb: Btn[][] = [];
+  for (const cls of CAR_CLASSES) {
+    const row = byClass.get(cls);
+    const label = CAR_CLASS_LABEL[cls];
+    if (row) {
+      const price = Math.round(Number(row.price)).toLocaleString("ru-RU").replace(/,/g, " ");
+      lines.push(`• <b>${label}</b> — ${price} ₽`);
+      kb.push([btn(`✏️ ${label} · ${price} ₽`, `SPE|${cls}`)]);
+    } else {
+      lines.push(`• <b>${label}</b> — не задана`);
+      kb.push([btn(`➕ ${label} · задать`, `SPE|${cls}`)]);
+    }
+  }
+  kb.push([btn("⬅️ Админ", "S")]);
+  return [lines.join("\n"), kb];
+}
+
+export async function setClassPrice(
+  sb: SupabaseClient,
+  carClass: CarClass,
+  price: number,
+  telegramId: number,
+): Promise<{ ok: boolean; error?: string }> {
+  if (!CAR_CLASSES.includes(carClass)) return { ok: false, error: "Неизвестный класс" };
+  if (!(price > 0) || !Number.isFinite(price)) return { ok: false, error: "Цена должна быть > 0" };
+  const { error } = await sb.from("i2_shift_class_prices").upsert({
+    car_class: carClass,
+    price,
+    updated_at: new Date().toISOString(),
+    updated_by_telegram_id: telegramId,
+  });
+  if (error) return { ok: false, error: error.message };
+  return { ok: true };
+}
+
+export async function buildShiftReport(
+  sb: SupabaseClient,
+  parkId: string,
+  windowHours = 12,
+): Promise<string> {
+  const since = new Date(Date.now() - windowHours * 3600_000).toISOString();
+  const [{ count: active }, { data: ended }] = await Promise.all([
+    sb.from("shifts").select("id", { count: "exact", head: true }).eq("park_id", parkId).eq("status", "active"),
+    sb.from("shifts")
+      .select("driver_id, ended_at, ended_reason, error, price")
+      .eq("park_id", parkId)
+      .eq("status", "ended")
+      .gte("ended_at", since)
+      .order("ended_at", { ascending: false })
+      .limit(40),
+  ]);
+  const when = new Intl.DateTimeFormat("ru-RU", {
+    timeZone: TZ, day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit",
+  }).format(new Date()).replace(",", "");
+  const lines = [
+    `📊 <b>Смены · Интерсити 2</b>`,
+    `⏰ ${when} (МСК) · окно ${windowHours} ч`,
+    "",
+    `🟢 Сейчас на смене: <b>${active ?? 0}</b>`,
+    `⛔ Отключилось: <b>${ended?.length ?? 0}</b>`,
+  ];
+  if (ended?.length) {
+    lines.push("");
+    const byReason = new Map<string, number>();
+    for (const row of ended) {
+      const reason = row.ended_reason || row.error || "не указано";
+      byReason.set(reason, (byReason.get(reason) || 0) + 1);
+    }
+    lines.push("<b>Почему отключились:</b>");
+    for (const [reason, n] of byReason) {
+      lines.push(`• ${esc(reason)} — ${n}`);
+    }
+    lines.push("", "<b>Кто:</b>");
+    for (const row of ended.slice(0, 15)) {
+      const label = await driverLabel(sb, row.driver_id);
+      const reason = row.ended_reason || row.error || "—";
+      const at = row.ended_at ? fmt(row.ended_at) : "—";
+      lines.push(`• ${esc(label)} · ${at} · ${esc(reason)}`);
+    }
+    if (ended.length > 15) lines.push(`… ещё ${ended.length - 15}`);
+  }
+  return lines.join("\n");
+}
+
+export async function listStaffTelegramIds(sb: SupabaseClient): Promise<number[]> {
+  const { data } = await sb.from("i2_staff")
+    .select("telegram_id")
+    .eq("active", true)
+    .not("telegram_id", "is", null);
+  return (data || [])
+    .map((r) => Number(r.telegram_id))
+    .filter((id) => Number.isFinite(id) && id > 0);
 }
 
 export async function staffTeamPage(
@@ -402,7 +911,7 @@ export async function notifyDriverSigned(
   const { data } = await sb.from("i2_contracts").select("telegram_id, full_name").eq("driver_id", driverId).maybeSingle();
   if (data?.telegram_id) {
     await sendFn(Number(data.telegram_id),
-      `✅ Договор <b>${esc(data.full_name || "")}</b> отмечен как <b>подписан</b>.\n` +
-      "Смена и VPN теперь доступны в кабинете.");
+      `✅ Договор <b>${esc(data.full_name || "")}</b> подписан администратором.\n` +
+      "Ниже — файл, загруженный в бота. Смена и VPN доступны в кабинете.");
   }
 }
