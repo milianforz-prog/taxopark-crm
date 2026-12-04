@@ -4,6 +4,14 @@ const DEFAULT_PROFILE_TITLE = "Интерсити VPN";
 const DEFAULT_PACKAGE_DAYS = 30;
 /** Hiddify treats usage_limit_GB=0 as «нет трафика» — VPN не работает. Высокий лимит ≈ без квоты. */
 const DEFAULT_USAGE_LIMIT_GB = 1000;
+/**
+ * Целевой лимит одновременных IP/устройств на ключ (=1 устройство).
+ * Поле в БД панели: `max_ips`. В Hiddify Manager v14 Admin API v2 поле
+ * **не в схеме** (PATCH/POST молча игнорируют) и проверка в `is_active`
+ * закомментирована — жёсткой блокировки второго устройства нет.
+ * Шлём на create/repair на случай будущих/кастомных панелей + для verify.
+ */
+const DEFAULT_MAX_IPS = 1;
 
 /**
  * Клиент Admin API Hiddify Manager (API v2 / панель ~v14.x).
@@ -21,6 +29,7 @@ const DEFAULT_USAGE_LIMIT_GB = 1000;
  * - VPN_REMARK_PREFIX     только в comment для админки (по умолчанию Intercity)
  * - VPN_PACKAGE_DAYS      срок пакета с выдачи/продления (по умолчанию 30)
  * - VPN_USAGE_LIMIT_GB    лимит GB (по умолчанию 1000; 0 недопустимо — Hiddify режет трафик)
+ * - VPN_MAX_IPS           одновременные IP на ключ (по умолчанию 1). См. комментарий выше.
  *
  * Запрос create: POST {base}/{adminPath}/api/v2/admin/user/
  * Ответ create обычно содержит uuid, но не subscription_url — URI собираем сами.
@@ -49,6 +58,22 @@ export class HiddifyVpnIssuer implements VpnIssuer {
     return this.env.usageLimitGb != null && this.env.usageLimitGb > 0
       ? this.env.usageLimitGb
       : DEFAULT_USAGE_LIMIT_GB;
+  }
+
+  private maxIps(): number {
+    return this.env.maxIps != null && this.env.maxIps > 0
+      ? Math.floor(this.env.maxIps)
+      : DEFAULT_MAX_IPS;
+  }
+
+  /**
+   * Поля лимита устройств для create/repair.
+   * `max_ips` — колонка User в Hiddify; `ip_limit` — алиас на случай других схем.
+   * Unknown fields Admin API v2 отбрасывает (не ошибка).
+   */
+  private deviceLimitFields(): Record<string, number> {
+    const n = this.maxIps();
+    return { max_ips: n, ip_limit: n };
   }
 
   /** YYYY-MM-DD в UTC — Hiddify start_date. */
@@ -196,6 +221,7 @@ export class HiddifyVpnIssuer implements VpnIssuer {
       usage_limit_GB: usageLimitGb,
       start_date: startDate,
       mode: "no_reset",
+      ...this.deviceLimitFields(),
     };
     if (this.env.inboundId) body.inbound_id = this.env.inboundId;
 
@@ -259,7 +285,8 @@ export class HiddifyVpnIssuer implements VpnIssuer {
 
   /**
    * Force-repair presentation for an existing panel user (idempotent).
-   * Always sets brand name, 30-day package from today, usage_limit=1000 GB.
+   * Always sets brand name, 30-day package from today, usage_limit=1000 GB,
+   * max_ips/ip_limit=1 (если панель примет поле).
    * Does not rely on GET (some panel versions omit package_days in GET).
    */
   async syncPresentation(providerUserId: string): Promise<void> {
@@ -269,6 +296,7 @@ export class HiddifyVpnIssuer implements VpnIssuer {
       package_days: this.packageDays(),
       start_date: this.todayDate(),
       enable: true,
+      ...this.deviceLimitFields(),
     }, "syncPresentation");
   }
 
@@ -292,6 +320,7 @@ export class HiddifyVpnIssuer implements VpnIssuer {
       start_date: src.start_date ?? null,
       enable: src.enable ?? null,
       is_active: src.is_active ?? null,
+      max_ips: src.max_ips ?? src.ip_limit ?? null,
     };
   }
 }

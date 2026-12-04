@@ -105,10 +105,11 @@ Header: x-i2-secret: <INTERCITY2_BILLING_SECRET>
 | `VPN_PROFILE_TITLE` | бренд = поле `name` пользователя + сообщение бота + `#fragment` (по умолчанию `Интерсити VPN`) |
 | `VPN_PACKAGE_DAYS` | срок пакета с выдачи/продления (по умолчанию `30`). После успешного `vpn_billing` бот PATCH `package_days`+`start_date` ещё на 30 дней |
 | `VPN_USAGE_LIMIT_GB` | лимит GB (по умолчанию `1000`; **не 0** — Hiddify режет трафик). Строку usage в INCY: панель **Show Usage in Sublink = OFF** |
+| `VPN_MAX_IPS` | одновременные IP/устройства на ключ (по умолчанию `1`). Create/repair шлёт `max_ips` + `ip_limit`. В Hiddify v14 API поле обычно **игнорируется**, runtime-проверка выключена — жёсткой блокировки 2-го устройства нет |
 | `VPN_SKIP_CHARGE` | временно `1`/`true`/`yes`/`on` — не списывать 500 ₽ при «Получить VPN» (только тест). По умолчанию выкл. |
 | `INTERCITY2_BILLING_SECRET` | секрет для `?task=vpn_billing` |
 
-**Имена / срок в INCY:** create шлёт `name=Интерсити VPN`, `package_days=30`, `usage_limit_GB=1000`, `start_date=сегодня`. Tech-id только в `comment`. При «Показать ключ» бот ещё раз PATCH name/usage/days (sync). Usage-строку в клиенте гасит панель (**Show Usage in Sublink = OFF**). См. `docs/intercity2-vpn-plan.md`.
+**Имена / срок в INCY:** create шлёт `name=Интерсити VPN`, `package_days=30`, `usage_limit_GB=1000`, `start_date=сегодня`, `max_ips=1`/`ip_limit=1`. Tech-id только в `comment`. При «Показать ключ» бот ещё раз PATCH name/usage/days/max_ips (sync). Usage-строку в клиенте гасит панель (**Show Usage in Sublink = OFF**). См. `docs/intercity2-vpn-plan.md` (секция «1 ключ = 1 устройство»).
 
 Hiddify Admin API v2: `POST https://<domain>/<ADMIN_PATH>/api/v2/admin/user/` с заголовком `Hiddify-API-Key: <ADMIN_UUID>`. Без admin path корень домена отдаёт decoy-сайт (не панель) → 404/HTML и ошибка «Не удалось создать VPN-ключ».
 

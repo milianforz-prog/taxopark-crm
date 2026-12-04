@@ -26,7 +26,8 @@ export interface VpnIssuer {
    */
   extendPackage(providerUserId: string, days?: number): Promise<void>;
   /**
-   * Force-repair presentation в INCY: brand name, 30 дней с сегодня, usage=0.
+   * Force-repair presentation в INCY: brand name, 30 дней с сегодня,
+   * usage_limit_GB=1000, max_ips/ip_limit=1.
    */
   syncPresentation(providerUserId: string): Promise<void>;
   /** Проверка полей пользователя в панели после repair. */
@@ -71,4 +72,10 @@ export type VpnEnv = {
    * Строку usage в INCY гасит панель: Settings → Show Usage in Sublink = OFF.
    */
   usageLimitGb?: number;
+  /**
+   * Одновременные IP / устройства на ключ (Hiddify `max_ips`, алиас `ip_limit`).
+   * По умолчанию 1. В Hiddify Manager v14 Admin API поле обычно игнорируется,
+   * а runtime-проверка закомментирована — см. docs/intercity2-vpn-plan.md.
+   */
+  maxIps?: number;
 };
