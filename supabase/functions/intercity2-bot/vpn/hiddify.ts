@@ -1,5 +1,9 @@
 import type { VpnCreateInput, VpnCredentials, VpnEnv, VpnIssuer } from "./types.ts";
 
+const DEFAULT_PROFILE_TITLE = "Интерсити VPN";
+const DEFAULT_PACKAGE_DAYS = 30;
+const DEFAULT_USAGE_LIMIT_GB = 0;
+
 /**
  * Клиент Admin API Hiddify Manager (API v2 / панель ~v14.x).
  *
@@ -12,11 +16,10 @@ import type { VpnCreateInput, VpnCredentials, VpnEnv, VpnIssuer } from "./types.
  *                         из Settings. Заголовок: Hiddify-API-Key
  * - VPN_PANEL_CLIENT_PATH Proxy Path for Clients — для subscription URI
  *                         https://domain/<CLIENT_PATH>/<user_uuid>/
- * - VPN_REMARK_PREFIX     префикс name в панели (по умолчанию Intercity)
- * - VPN_PROFILE_TITLE     бренд в #fragment URI (по умолчанию «Интерсити VPN»)
- * - VPN_PACKAGE_DAYS      (опц., по умолчанию 3650) — срок в панели; биллинг бота сам
- *                         гасит ключ через enable=false
- * - VPN_USAGE_LIMIT_GB    (опц., по умолчанию 1000)
+ * - VPN_PROFILE_TITLE     бренд = поле name в панели + #fragment (по умолчанию «Интерсити VPN»)
+ * - VPN_REMARK_PREFIX     только в comment для админки (по умолчанию Intercity)
+ * - VPN_PACKAGE_DAYS      срок пакета с выдачи/продления (по умолчанию 30)
+ * - VPN_USAGE_LIMIT_GB    лимит GB (по умолчанию 0 = unlimited)
  *
  * Запрос create: POST {base}/{adminPath}/api/v2/admin/user/
  * Ответ create обычно содержит uuid, но не subscription_url — URI собираем сами.
@@ -28,6 +31,27 @@ export class HiddifyVpnIssuer implements VpnIssuer {
     if (!env.panelUrl || !env.apiKey) {
       throw new Error("HiddifyVpnIssuer: нужны VPN_PANEL_URL и VPN_PANEL_API_KEY");
     }
+  }
+
+  private brandName(): string {
+    return (this.env.profileTitle || DEFAULT_PROFILE_TITLE).trim() || DEFAULT_PROFILE_TITLE;
+  }
+
+  private packageDays(): number {
+    return this.env.packageDays && this.env.packageDays > 0
+      ? this.env.packageDays
+      : DEFAULT_PACKAGE_DAYS;
+  }
+
+  private usageLimitGb(): number {
+    return this.env.usageLimitGb != null && this.env.usageLimitGb >= 0
+      ? this.env.usageLimitGb
+      : DEFAULT_USAGE_LIMIT_GB;
+  }
+
+  /** YYYY-MM-DD в UTC — Hiddify start_date. */
+  private todayDate(): string {
+    return new Date().toISOString().slice(0, 10);
   }
 
   /** Origin панели без trailing slash (схема+хост[+порт]). */
@@ -79,6 +103,26 @@ export class HiddifyVpnIssuer implements VpnIssuer {
     };
   }
 
+  private userUrl(providerUserId: string): string {
+    return `${this.adminBase()}/api/v2/admin/user/${encodeURIComponent(providerUserId)}/`;
+  }
+
+  private async patchUser(
+    providerUserId: string,
+    body: Record<string, unknown>,
+    op: string,
+  ): Promise<void> {
+    const res = await fetch(this.userUrl(providerUserId), {
+      method: "PATCH",
+      headers: this.headers(),
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) {
+      const text = await res.text();
+      throw new Error(`Hiddify ${op} HTTP ${res.status}: ${text.slice(0, 300)}`);
+    }
+  }
+
   /** Страница пользователя / subscription: /<client_path>/<uuid>/[#profile] */
   private buildAccessUri(userUuid: string): string {
     const fromEnv = (this.env.clientPath || "").replace(/^\/+|\/+$/g, "");
@@ -92,7 +136,7 @@ export class HiddifyVpnIssuer implements VpnIssuer {
 
   /** Имя профиля при импорте в INCY/Hiddify (#fragment; на сервер не уходит). */
   private withProfileFragment(uri: string): string {
-    const title = (this.env.profileTitle || "Интерсити VPN").trim() || "Интерсити VPN";
+    const title = this.brandName();
     try {
       const u = new URL(uri);
       if (u.hash && u.hash.length > 1) return uri;
@@ -126,24 +170,23 @@ export class HiddifyVpnIssuer implements VpnIssuer {
   }
 
   async createUser(input: VpnCreateInput): Promise<VpnCredentials> {
-    // Короткий уникальный name для админки; брендинг подписки — VPN_PROFILE_TITLE + панель.
+    // name = только бренд (INCY profile-title / fake usage label).
+    // Tech-id — в comment для админки, не в UI водителя.
     const prefix = (this.env.remarkPrefix || "Intercity").trim() || "Intercity";
-    const remark = `${prefix}-${input.driverId.slice(0, 8)}`;
-    const packageDays = this.env.packageDays && this.env.packageDays > 0
-      ? this.env.packageDays
-      : 3650;
-    const usageLimitGb = this.env.usageLimitGb != null && this.env.usageLimitGb >= 0
-      ? this.env.usageLimitGb
-      : 1000;
+    const brand = this.brandName();
+    const packageDays = this.packageDays();
+    const usageLimitGb = this.usageLimitGb();
+    const startDate = this.todayDate();
 
     const body: Record<string, unknown> = {
-      name: remark,
-      comment: `tg:${input.telegramId};driver:${input.driverId}`,
+      name: brand,
+      comment: `${prefix};tg:${input.telegramId};driver:${input.driverId}`,
       telegram_id: input.telegramId,
       enable: true,
       is_active: true,
       package_days: packageDays,
       usage_limit_GB: usageLimitGb,
+      start_date: startDate,
       mode: "no_reset",
     };
     if (this.env.inboundId) body.inbound_id = this.env.inboundId;
@@ -156,7 +199,6 @@ export class HiddifyVpnIssuer implements VpnIssuer {
     });
     const text = await res.text();
     if (!res.ok) {
-      // Не логируем тело целиком в throw для вызывающего — коротко, без ключей.
       const hint = res.status === 404
         ? " (проверьте VPN_PANEL_ADMIN_PATH / path в VPN_PANEL_URL)"
         : res.status === 401 || res.status === 403
@@ -172,7 +214,6 @@ export class HiddifyVpnIssuer implements VpnIssuer {
       throw new Error("Hiddify createUser: ответ не JSON");
     }
 
-    // Некоторые версии кладут пользователя в data / user.
     const nested = (data.data || data.user) as Record<string, unknown> | undefined;
     const src = nested && typeof nested === "object" ? { ...data, ...nested } : data;
 
@@ -192,28 +233,51 @@ export class HiddifyVpnIssuer implements VpnIssuer {
   }
 
   async disableUser(providerUserId: string): Promise<void> {
-    const url = `${this.adminBase()}/api/v2/admin/user/${encodeURIComponent(providerUserId)}/`;
-    const res = await fetch(url, {
-      method: "PATCH",
-      headers: this.headers(),
-      body: JSON.stringify({ enable: false }),
-    });
-    if (!res.ok) {
-      const text = await res.text();
-      throw new Error(`Hiddify disableUser HTTP ${res.status}: ${text.slice(0, 300)}`);
-    }
+    await this.patchUser(providerUserId, { enable: false }, "disableUser");
   }
 
   async enableUser(providerUserId: string): Promise<void> {
-    const url = `${this.adminBase()}/api/v2/admin/user/${encodeURIComponent(providerUserId)}/`;
-    const res = await fetch(url, {
-      method: "PATCH",
-      headers: this.headers(),
-      body: JSON.stringify({ enable: true }),
-    });
-    if (!res.ok) {
-      const text = await res.text();
-      throw new Error(`Hiddify enableUser HTTP ${res.status}: ${text.slice(0, 300)}`);
+    await this.patchUser(providerUserId, { enable: true }, "enableUser");
+  }
+
+  async extendPackage(providerUserId: string, days?: number): Promise<void> {
+    const packageDays = days && days > 0 ? days : this.packageDays();
+    await this.patchUser(providerUserId, {
+      package_days: packageDays,
+      start_date: this.todayDate(),
+      enable: true,
+      is_active: true,
+    }, "extendPackage");
+  }
+
+  async syncPresentation(providerUserId: string): Promise<void> {
+    const body: Record<string, unknown> = {
+      name: this.brandName(),
+      usage_limit_GB: this.usageLimitGb(),
+    };
+
+    // Миграция старых ключей с package_days≈3650 («Осталось 3649 дней» в INCY).
+    // Новых с ~30 не трогаем; срок после автосписания двигает extendPackage.
+    try {
+      const res = await fetch(this.userUrl(providerUserId), {
+        method: "GET",
+        headers: this.headers(),
+      });
+      if (res.ok) {
+        const text = await res.text();
+        const data = text ? JSON.parse(text) as Record<string, unknown> : {};
+        const nested = (data.data || data.user) as Record<string, unknown> | undefined;
+        const src = nested && typeof nested === "object" ? { ...data, ...nested } : data;
+        const days = Number(src.package_days);
+        if (Number.isFinite(days) && days > 60) {
+          body.package_days = this.packageDays();
+          body.start_date = this.todayDate();
+        }
+      }
+    } catch {
+      // GET опционален — name/usage всё равно PATCH ниже.
     }
+
+    await this.patchUser(providerUserId, body, "syncPresentation");
   }
 }

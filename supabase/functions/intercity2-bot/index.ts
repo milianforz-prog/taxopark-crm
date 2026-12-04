@@ -442,6 +442,13 @@ async function issueVpn(chat: number, tgId: number, p: Park, d: Driver, link: Li
   }
   let vpn = await getVpn(d.id);
   if (vpn?.status === "active" && vpn.access_uri) {
+    if (vpn.provider_user_id) {
+      try {
+        await vpnIssuer.syncPresentation(vpn.provider_user_id);
+      } catch (e) {
+        console.error("vpn syncPresentation:", e);
+      }
+    }
     return sendVpnKey(chat, vpn.access_uri);
   }
 
@@ -583,6 +590,14 @@ async function processVpnBilling(p: Park) {
         status: "disabled", disabled_reason: "ошибка списания",
       }).eq("id", row.id);
       continue;
+    }
+    if (row.provider_user_id) {
+      try {
+        // Сбрасываем срок в панели: +30 дней с сегодня (как next_charge_at у бота).
+        await vpnIssuer.extendPackage(row.provider_user_id, 30);
+      } catch (e) {
+        console.error("vpn extendPackage:", e);
+      }
     }
     const next = new Date(Date.now() + 30 * 86400_000).toISOString();
     await sb.from("i2_vpn").update({
@@ -907,7 +922,16 @@ async function onCallback(cq: any) {
     await answer(cq.id);
     if (data === "VSHOW") {
       const vpn = await getVpn(d.id);
-      if (vpn?.access_uri) return sendVpnKey(chat, vpn.access_uri);
+      if (vpn?.access_uri) {
+        if (vpn.provider_user_id) {
+          try {
+            await vpnIssuer.syncPresentation(vpn.provider_user_id);
+          } catch (e) {
+            console.error("vpn syncPresentation:", e);
+          }
+        }
+        return sendVpnKey(chat, vpn.access_uri);
+      }
       return send(chat, "Ключ не найден. Нажмите «Получить VPN».", driverKb(!!staff));
     }
     return issueVpn(chat, cq.from.id, p, d, link);

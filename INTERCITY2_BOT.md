@@ -101,14 +101,14 @@ Header: x-i2-secret: <INTERCITY2_BILLING_SECRET>
 | `VPN_PANEL_API_KEY` | **UUID админа** из admin-ссылки (`…/<admin_path>/<UUID>/admin/`). Это **не** «общий секретный ключ» из Settings |
 | `VPN_PANEL_CLIENT_PATH` | Hiddify **Proxy Path for Clients** — для subscription URI `https://domain/<client>/<user_uuid>/` |
 | `VPN_INBOUND_ID` | опционально id inbound/profile |
-| `VPN_REMARK_PREFIX` | префикс `name` пользователя в Hiddify (по умолчанию `Intercity`) — для админки; не заменяет Brand title |
-| `VPN_PROFILE_TITLE` | бренд в сообщении бота и `#fragment` ссылки импорта (по умолчанию `Интерсити VPN`) |
-| `VPN_PACKAGE_DAYS` | опционально срок пакета в панели (по умолчанию `3650`; биллинг бота гасит через `enable=false`) |
-| `VPN_USAGE_LIMIT_GB` | опционально лимит GB (по умолчанию `1000`) |
+| `VPN_REMARK_PREFIX` | префикс в `comment` Hiddify для админки (по умолчанию `Intercity`); **не** попадает в title INCY |
+| `VPN_PROFILE_TITLE` | бренд = поле `name` пользователя + сообщение бота + `#fragment` (по умолчанию `Интерсити VPN`) |
+| `VPN_PACKAGE_DAYS` | срок пакета с выдачи/продления (по умолчанию `30`). После успешного `vpn_billing` бот PATCH `package_days`+`start_date` ещё на 30 дней |
+| `VPN_USAGE_LIMIT_GB` | лимит GB (по умолчанию `0` = unlimited). Строку «0.0/1TB» в INCY гасит панель: **Show Usage in Sublink = OFF** |
 | `VPN_SKIP_CHARGE` | временно `1`/`true`/`yes`/`on` — не списывать 500 ₽ при «Получить VPN» (только тест). По умолчанию выкл. |
 | `INTERCITY2_BILLING_SECRET` | секрет для `?task=vpn_billing` |
 
-**Имена в INCY:** код задаёт префикс клиента и `#Интерсити VPN` при импорте. Человекочитаемые серверы и постоянный brand после refresh — в панели Hiddify (Domains Display name, Proxy Editor Name, User Page Title). См. `docs/intercity2-vpn-plan.md`.
+**Имена / срок в INCY:** create шлёт `name=Интерсити VPN`, `package_days=30`, `usage_limit_GB=0`, `start_date=сегодня`. Tech-id только в `comment`. При «Показать ключ» бот ещё раз PATCH name/usage (sync). Список серверов и отключение fake usage-строки — в панели Hiddify. См. `docs/intercity2-vpn-plan.md`.
 
 Hiddify Admin API v2: `POST https://<domain>/<ADMIN_PATH>/api/v2/admin/user/` с заголовком `Hiddify-API-Key: <ADMIN_UUID>`. Без admin path корень домена отдаёт decoy-сайт (не панель) → 404/HTML и ошибка «Не удалось создать VPN-ключ».
 
