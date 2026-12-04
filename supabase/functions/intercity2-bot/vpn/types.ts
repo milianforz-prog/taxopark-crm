@@ -38,8 +38,19 @@ export type VpnEnv = {
   clientPath?: string;
   /** id inbound / profile в панели (редко нужен в Hiddify v2) */
   inboundId?: string;
-  /** префикс remark для клиентов */
+  /**
+   * Префикс имени пользователя в Hiddify (поле name).
+   * Виден в админке и иногда в карточке подписки, если в панели нет Brand title.
+   * По умолчанию: Intercity
+   */
   remarkPrefix?: string;
+  /**
+   * Бренд подписки для клиентов (INCY / Hiddify): фрагмент #… в URI импорта
+   * и текст в сообщении бота. По умолчанию: Интерсити VPN.
+   * Итоговый profile-title в INCY после обновления задаёт панель Hiddify
+   * (User Page Title / Brand) — см. docs.
+   */
+  profileTitle?: string;
   /** срок пакета в панели (дни); биллинг бота управляет enable */
   packageDays?: number;
   /** лимит трафика GB в панели */

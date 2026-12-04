@@ -12,6 +12,8 @@ import type { VpnCreateInput, VpnCredentials, VpnEnv, VpnIssuer } from "./types.
  *                         из Settings. Заголовок: Hiddify-API-Key
  * - VPN_PANEL_CLIENT_PATH Proxy Path for Clients — для subscription URI
  *                         https://domain/<CLIENT_PATH>/<user_uuid>/
+ * - VPN_REMARK_PREFIX     префикс name в панели (по умолчанию Intercity)
+ * - VPN_PROFILE_TITLE     бренд в #fragment URI (по умолчанию «Интерсити VPN»)
  * - VPN_PACKAGE_DAYS      (опц., по умолчанию 3650) — срок в панели; биллинг бота сам
  *                         гасит ключ через enable=false
  * - VPN_USAGE_LIMIT_GB    (опц., по умолчанию 1000)
@@ -77,7 +79,7 @@ export class HiddifyVpnIssuer implements VpnIssuer {
     };
   }
 
-  /** Страница пользователя / subscription: /<client_path>/<uuid>/ */
+  /** Страница пользователя / subscription: /<client_path>/<uuid>/[#profile] */
   private buildAccessUri(userUuid: string): string {
     const fromEnv = (this.env.clientPath || "").replace(/^\/+|\/+$/g, "");
     if (!fromEnv) {
@@ -85,7 +87,21 @@ export class HiddifyVpnIssuer implements VpnIssuer {
         "Hiddify: нет subscription URI в ответе и не задан VPN_PANEL_CLIENT_PATH",
       );
     }
-    return `${this.origin()}/${fromEnv}/${userUuid}/`;
+    return this.withProfileFragment(`${this.origin()}/${fromEnv}/${userUuid}/`);
+  }
+
+  /** Имя профиля при импорте в INCY/Hiddify (#fragment; на сервер не уходит). */
+  private withProfileFragment(uri: string): string {
+    const title = (this.env.profileTitle || "Интерсити VPN").trim() || "Интерсити VPN";
+    try {
+      const u = new URL(uri);
+      if (u.hash && u.hash.length > 1) return uri;
+      u.hash = title;
+      return u.toString();
+    } catch {
+      if (uri.includes("#")) return uri;
+      return `${uri}#${encodeURIComponent(title)}`;
+    }
   }
 
   private extractUuid(data: Record<string, unknown>): string {
@@ -110,7 +126,9 @@ export class HiddifyVpnIssuer implements VpnIssuer {
   }
 
   async createUser(input: VpnCreateInput): Promise<VpnCredentials> {
-    const remark = `${this.env.remarkPrefix || "i2"}-${input.driverId.slice(0, 8)}`;
+    // Короткий уникальный name для админки; брендинг подписки — VPN_PROFILE_TITLE + панель.
+    const prefix = (this.env.remarkPrefix || "Intercity").trim() || "Intercity";
+    const remark = `${prefix}-${input.driverId.slice(0, 8)}`;
     const packageDays = this.env.packageDays && this.env.packageDays > 0
       ? this.env.packageDays
       : 3650;
@@ -166,6 +184,8 @@ export class HiddifyVpnIssuer implements VpnIssuer {
     let accessUri = this.extractAccessUri(src);
     if (!accessUri) {
       accessUri = this.buildAccessUri(providerUserId);
+    } else {
+      accessUri = this.withProfileFragment(accessUri);
     }
 
     return { providerUserId, accessUri, provider: this.name };

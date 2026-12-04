@@ -24,7 +24,7 @@ import {
   staffVpnPage,
   type Staff,
 } from "./staff.ts";
-import { createVpnIssuer } from "./vpn/index.ts";
+import { createVpnIssuer, withVpnProfileFragment } from "./vpn/index.ts";
 
 const FLEET = "https://fleet-api.taxi.yandex.net";
 const MIN_DAYS = 6;
@@ -35,6 +35,11 @@ const TZ = "Europe/Moscow";
 function vpnSkipCharge(): boolean {
   const raw = (Deno.env.get("VPN_SKIP_CHARGE") || "").trim().toLowerCase();
   return raw === "1" || raw === "true" || raw === "yes" || raw === "on";
+}
+
+function vpnProfileTitle(): string {
+  const t = (Deno.env.get("VPN_PROFILE_TITLE") || "").trim();
+  return t || "Интерсити VPN";
 }
 
 const sb = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!, {
@@ -525,10 +530,16 @@ async function issueVpn(chat: number, tgId: number, p: Park, d: Driver, link: Li
 }
 
 async function sendVpnKey(chat: number, uri: string) {
+  const brand = vpnProfileTitle();
+  const link = withVpnProfileFragment(uri, brand);
   await send(chat,
-    "🔐 <b>Ваш ключ (Hiddify / VLESS)</b>\n\n" +
-    "Импортируйте в Happ, v2rayNG, Hiddify или похожий клиент:\n\n" +
-    `<code>${esc(uri)}</code>`);
+    `🔐 <b>${esc(brand)}</b>\n\n` +
+    "Как подключить в <b>INCY</b>:\n" +
+    "1. Откройте INCY → добавить подписку / по ссылке\n" +
+    "2. Вставьте ссылку ниже (нажмите, чтобы скопировать)\n" +
+    "3. Обновите подписку в INCY — появятся серверы\n\n" +
+    `<code>${esc(link)}</code>\n\n` +
+    "Подойдут также Happ, Hiddify, v2rayNG.");
 }
 
 async function processVpnBilling(p: Park) {
