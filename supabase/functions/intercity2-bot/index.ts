@@ -31,6 +31,12 @@ const MIN_DAYS = 6;
 const VPN_PRICE = 500;
 const TZ = "Europe/Moscow";
 
+/** Временный флаг: VPN_SKIP_CHARGE=1|true|yes|on — не списывать 500 ₽ с Fleet при выдаче VPN. */
+function vpnSkipCharge(): boolean {
+  const raw = (Deno.env.get("VPN_SKIP_CHARGE") || "").trim().toLowerCase();
+  return raw === "1" || raw === "true" || raw === "yes" || raw === "on";
+}
+
 const sb = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!, {
   auth: { persistSession: false },
 });
@@ -434,14 +440,20 @@ async function issueVpn(chat: number, tgId: number, p: Park, d: Driver, link: Li
     return sendVpnKey(chat, vpn.access_uri);
   }
 
+  const skipCharge = vpnSkipCharge();
   d = await refresh(p, d);
-  if (d.balance < VPN_PRICE) {
+  if (!skipCharge && d.balance < VPN_PRICE) {
     return send(chat,
       `❌ Недостаточно средств для VPN: нужно ${money(VPN_PRICE)}, на балансе ${money(d.balance)}.`,
       driverKb(false));
   }
 
-  await send(chat, "⏳ Выдаю VPN-ключ и списываю первый месяц…");
+  await send(
+    chat,
+    skipCharge
+      ? "⏳ Выдаю VPN-ключ (оплата временно отключена для теста)…"
+      : "⏳ Выдаю VPN-ключ и списываю первый месяц…",
+  );
   let creds;
   try {
     creds = await vpnIssuer.createUser({
@@ -469,39 +481,46 @@ async function issueVpn(chat: number, tgId: number, p: Park, d: Driver, link: Li
   }
 
   const now = new Date();
-  try {
-    await chargeDriver(
-      p, d, VPN_PRICE,
-      `VPN Интерсити 2 (бот), ${fmt(now.toISOString())}`,
-      row.id,
-    );
-  } catch (e) {
-    console.error("vpn charge:", e);
-    try { await vpnIssuer.disableUser(creds.providerUserId); } catch { /* ignore */ }
-    await sb.from("i2_vpn").update({
-      status: "disabled", disabled_reason: "списание не прошло",
-    }).eq("id", row.id);
-    return send(chat, "❌ Не удалось списать оплату VPN. Ключ не активирован.", driverKb(false));
+  if (!skipCharge) {
+    try {
+      await chargeDriver(
+        p, d, VPN_PRICE,
+        `VPN Интерсити 2 (бот), ${fmt(now.toISOString())}`,
+        row.id,
+      );
+    } catch (e) {
+      console.error("vpn charge:", e);
+      try { await vpnIssuer.disableUser(creds.providerUserId); } catch { /* ignore */ }
+      await sb.from("i2_vpn").update({
+        status: "disabled", disabled_reason: "списание не прошло",
+      }).eq("id", row.id);
+      return send(chat, "❌ Не удалось списать оплату VPN. Ключ не активирован.", driverKb(false));
+    }
+  } else {
+    console.warn("vpn create: VPN_SKIP_CHARGE on — Fleet charge skipped");
   }
 
   const next = new Date(now.getTime() + 30 * 86400_000);
   await sb.from("i2_vpn").update({
     status: "active",
     started_at: now.toISOString(),
-    last_charged_at: now.toISOString(),
+    last_charged_at: skipCharge ? null : now.toISOString(),
     next_charge_at: next.toISOString(),
     disabled_reason: null,
   }).eq("id", row.id);
-  await sb.from("drivers").update({ balance: d.balance - VPN_PRICE }).eq("id", d.id);
+  if (!skipCharge) {
+    await sb.from("drivers").update({ balance: d.balance - VPN_PRICE }).eq("id", d.id);
+  }
 
   const stubNote = creds.provider === "stub"
     ? "\n\n⚠️ Сейчас включена заглушка VPN (нет панели в env). Ключ тестовый, в клиент не подключайте."
     : "";
-  await send(chat,
-    `✅ VPN подключён · списано ${money(VPN_PRICE)}.\n` +
-    `Следующее списание через ~30 дней. При нехватке баланса доступ отключится.` +
-    stubNote,
-    driverKb(false));
+  const payNote = skipCharge
+    ? "✅ VPN подключён · списание 500 ₽ временно отключено (тест).\n" +
+      `Продление по-прежнему через ~30 дней (если флаг списания выключат).`
+    : `✅ VPN подключён · списано ${money(VPN_PRICE)}.\n` +
+      `Следующее списание через ~30 дней. При нехватке баланса доступ отключится.`;
+  await send(chat, payNote + stubNote, driverKb(false));
   await sendVpnKey(chat, creds.accessUri);
 }
 
