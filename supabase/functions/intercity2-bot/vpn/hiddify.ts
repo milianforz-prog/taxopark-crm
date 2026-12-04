@@ -169,17 +169,24 @@ export class HiddifyVpnIssuer implements VpnIssuer {
     return "";
   }
 
+  /**
+   * Hiddify profile-title ≈ «User Page Title» + « » + user.name.
+   * User Page Title в панели = «Интерсити VPN»; поле name оставляем пустым,
+   * иначе INCY показывает «Интерсити VPN Интерсити VPN».
+   * Tech-id — только в comment.
+   */
+  private panelUserName(): string {
+    return "";
+  }
+
   async createUser(input: VpnCreateInput): Promise<VpnCredentials> {
-    // name = только бренд (INCY profile-title / fake usage label).
-    // Tech-id — в comment для админки, не в UI водителя.
     const prefix = (this.env.remarkPrefix || "Intercity").trim() || "Intercity";
-    const brand = this.brandName();
     const packageDays = this.packageDays();
     const usageLimitGb = this.usageLimitGb();
     const startDate = this.todayDate();
 
     const body: Record<string, unknown> = {
-      name: brand,
+      name: this.panelUserName(),
       comment: `${prefix};tg:${input.telegramId};driver:${input.driverId}`,
       telegram_id: input.telegramId,
       enable: true,
@@ -257,7 +264,8 @@ export class HiddifyVpnIssuer implements VpnIssuer {
    */
   async syncPresentation(providerUserId: string): Promise<void> {
     await this.patchUser(providerUserId, {
-      name: this.brandName(),
+      // пустое name → title только из User Page Title («Интерсити VPN»)
+      name: this.panelUserName(),
       usage_limit_GB: this.usageLimitGb(),
       package_days: this.packageDays(),
       start_date: this.todayDate(),
