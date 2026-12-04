@@ -40,14 +40,20 @@
 3. Сразу списывается **500 ₽** с баланса в Интерсити 2; далее ~раз в 30 дней.
 4. Существующим водителям парка — сразу; новым — после «подписан».
 5. Если на очередное списание баланса не хватает — доступ отключается, в боте видна причина.
-6. **Временный тест без списания:** секрет `VPN_SKIP_CHARGE=1` (также `true`/`yes`/`on`) — create Hiddify идёт как обычно, Fleet charge и проверка баланса пропускаются. Выключить: `VPN_SKIP_CHARGE=0` / unset + redeploy. Не оставлять включённым навсегда.
+6. **1 ключ = 1 устройство (hard ban):** водитель получает **gateway**-ссылку (`?task=vpn_sub`). При refresh подписки с **2-го IP** за окно бот **отключает** пользователя в Hiddify, **ротирует UUID** и пишет водителю + сотрудникам. Hiddify `max_ips` в v14 не работает — это наш enforcement.
+7. **Временный тест без списания:** секрет `VPN_SKIP_CHARGE=1` (также `true`/`yes`/`on`) — create Hiddify идёт как обычно, Fleet charge и проверка баланса пропускаются. Выключить: `VPN_SKIP_CHARGE=0` / unset + redeploy. Не оставлять включённым навсегда.
 
-Биллинг (cron или вручную), когда бот уже задеплоен:
+Биллинг / IP-guard (cron или вручную), когда бот уже задеплоен:
 
 ```http
 POST /functions/v1/intercity2-bot?task=vpn_billing
 Header: x-i2-secret: <INTERCITY2_BILLING_SECRET>
+
+POST /functions/v1/intercity2-bot?task=vpn_ip_guard
+Header: x-i2-secret: <INTERCITY2_BILLING_SECRET>
 ```
+
+Миграция `010_i2_vpn_ip_guard.sql` ставит pg_cron `i2-vpn-ip-guard` каждые 5 мин (нужны `private.settings.intercity2_bot_fn_url` + `intercity2_billing_secret`).
 
 ## Для сотрудника (админ-кабинет в том же боте)
 
@@ -90,6 +96,9 @@ Header: x-i2-secret: <INTERCITY2_BILLING_SECRET>
 | `intercity2_park_id` | опционально UUID парка в CRM, если имя не «Интерсити 2» |
 | `intercity2_staff_telegram_ids` | bootstrap whitelist Telegram id через запятую |
 | `intercity2_staff_phones` | bootstrap whitelist телефонов через запятую |
+| `intercity2_bot_fn_url` | публичный URL Edge Function, напр. `https://<ref>.supabase.co/functions/v1/intercity2-bot` (cron IP-guard) |
+| `intercity2_billing_secret` | копия `INTERCITY2_BILLING_SECRET` для `pg_cron` → `vpn_ip_guard` |
+| `intercity2_vpn_ip_guard_cron` | `1`/`0` — вкл/выкл cron (по умолчанию вкл, если URL задан) |
 
 ### Env функции `intercity2-bot`
 | переменная | назначение |
@@ -105,11 +114,17 @@ Header: x-i2-secret: <INTERCITY2_BILLING_SECRET>
 | `VPN_PROFILE_TITLE` | бренд = поле `name` пользователя + сообщение бота + `#fragment` (по умолчанию `Интерсити VPN`) |
 | `VPN_PACKAGE_DAYS` | срок пакета с выдачи/продления (по умолчанию `30`). После успешного `vpn_billing` бот PATCH `package_days`+`start_date` ещё на 30 дней |
 | `VPN_USAGE_LIMIT_GB` | лимит GB (по умолчанию `1000`; **не 0** — Hiddify режет трафик). Строку usage в INCY: панель **Show Usage in Sublink = OFF** |
-| `VPN_MAX_IPS` | одновременные IP/устройства на ключ (по умолчанию `1`). Create/repair шлёт `max_ips` + `ip_limit`. В Hiddify v14 API поле обычно **игнорируется**, runtime-проверка выключена — жёсткой блокировки 2-го устройства нет |
+| `VPN_MAX_IPS` | поле в create/repair (`max_ips`/`ip_limit`, default 1). В Hiddify v14 **игнорируется** — см. IP-guard ниже |
+| `VPN_IP_GUARD` | `1`/`0` — gateway + бан по IP (по умолчанию **вкл**, если есть секрет) |
+| `VPN_IP_GUARD_SECRET` | HMAC для `?t=` на `vpn_sub` (если пусто — берётся `INTERCITY2_BILLING_SECRET`) |
+| `VPN_IP_WINDOW_MINUTES` | окно уникальных IP (по умолчанию `1440` = 24 ч) |
+| `VPN_IP_MAX` | порог бана (по умолчанию `1` → 2-й IP банит) |
+| `VPN_IP_ROTATE_ON_BAN` | `1`/`0` — ротировать UUID в панели при бане (по умолчанию `1`) |
+| `INTERCITY2_BOT_FN_URL` | опционально явный URL функции для сборки gateway-ссылок |
 | `VPN_SKIP_CHARGE` | временно `1`/`true`/`yes`/`on` — не списывать 500 ₽ при «Получить VPN» (только тест). По умолчанию выкл. |
-| `INTERCITY2_BILLING_SECRET` | секрет для `?task=vpn_billing` |
+| `INTERCITY2_BILLING_SECRET` | секрет для `vpn_billing` / `vpn_ip_guard` / HMAC fallback |
 
-**Имена / срок в INCY:** create шлёт `name=Интерсити VPN`, `package_days=30`, `usage_limit_GB=1000`, `start_date=сегодня`, `max_ips=1`/`ip_limit=1`. Tech-id только в `comment`. При «Показать ключ» бот ещё раз PATCH name/usage/days/max_ips (sync). Usage-строку в клиенте гасит панель (**Show Usage in Sublink = OFF**). См. `docs/intercity2-vpn-plan.md` (секция «1 ключ = 1 устройство»).
+**Имена / срок в INCY:** create шлёт `name=Интерсити VPN`, `package_days=30`, `usage_limit_GB=1000`, `start_date=сегодня`, `max_ips=1`/`ip_limit=1`. Tech-id только в `comment`. При «Показать ключ» бот ещё раз PATCH name/usage/days/max_ips (sync) и переписывает URI на gateway. Usage-строку в клиенте гасит панель (**Show Usage in Sublink = OFF**). См. `docs/intercity2-vpn-plan.md` §4b.
 
 Hiddify Admin API v2: `POST https://<domain>/<ADMIN_PATH>/api/v2/admin/user/` с заголовком `Hiddify-API-Key: <ADMIN_UUID>`. Без admin path корень домена отдаёт decoy-сайт (не панель) → 404/HTML и ошибка «Не удалось создать VPN-ключ».
 

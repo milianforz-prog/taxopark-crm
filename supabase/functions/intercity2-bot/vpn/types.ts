@@ -32,6 +32,13 @@ export interface VpnIssuer {
   syncPresentation(providerUserId: string): Promise<void>;
   /** Проверка полей пользователя в панели после repair. */
   getUserPresentation?(providerUserId: string): Promise<Record<string, unknown>>;
+  /**
+   * Сменить UUID пользователя в панели (инвалидирует старые конфиги/ссылки).
+   * Возвращает новый uuid и новый panel subscription URI.
+   */
+  rotateUserUuid?(providerUserId: string): Promise<VpnCredentials>;
+  /** Скачать тело подписки с панели (для vpn_sub proxy). */
+  fetchSubscription?(panelAccessUri: string, userAgent?: string): Promise<Response>;
 }
 
 export type VpnEnv = {
