@@ -34,6 +34,22 @@ export class StubVpnIssuer implements VpnIssuer {
   }
 
   async getUserPresentation(_providerUserId: string): Promise<Record<string, unknown>> {
-    return { name: null, package_days: null, usage_limit_GB: null, max_ips: 1 };
+    return { name: null, package_days: null, usage_limit_GB: null, max_ips: 1, devices: [] };
+  }
+
+  async rotateUserUuid(providerUserId: string): Promise<VpnCredentials> {
+    const id = `stub-rotated-${providerUserId.slice(0, 12)}`;
+    return {
+      providerUserId: id,
+      accessUri: `vless://00000000-0000-4000-8000-000000000001@127.0.0.1:443#stub-rotated`,
+      provider: this.name,
+    };
+  }
+
+  async fetchSubscription(panelAccessUri: string, _userAgent?: string): Promise<Response> {
+    return new Response(`# stub subscription\n${panelAccessUri}\n`, {
+      status: 200,
+      headers: { "Content-Type": "text/plain; charset=utf-8" },
+    });
   }
 }

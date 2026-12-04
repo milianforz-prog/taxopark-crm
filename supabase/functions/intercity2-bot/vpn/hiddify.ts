@@ -321,6 +321,46 @@ export class HiddifyVpnIssuer implements VpnIssuer {
       enable: src.enable ?? null,
       is_active: src.is_active ?? null,
       max_ips: src.max_ips ?? src.ip_limit ?? null,
+      // v14 обычно [] / отсутствует — всё равно пробрасываем для ip-guard.
+      devices: src.devices ?? src.ips ?? src.connected_devices ?? [],
+      last_online: src.last_online ?? null,
+      current_usage_GB: src.current_usage_GB ?? null,
     };
+  }
+
+  /**
+   * Сменить UUID + отключить. Старые share-links / конфиги с прежним UUID перестают работать.
+   * Новый UUID пишем в БД бота; ключ остаётся disabled до перевыдачи.
+   */
+  async rotateUserUuid(providerUserId: string): Promise<VpnCredentials> {
+    const newUuid = crypto.randomUUID();
+    await this.patchUser(providerUserId, {
+      uuid: newUuid,
+      enable: false,
+    }, "rotateUserUuid");
+    return {
+      providerUserId: newUuid,
+      accessUri: this.buildAccessUri(newUuid),
+      provider: this.name,
+    };
+  }
+
+  /**
+   * Проксирует GET подписки с панели (client path).
+   * User-Agent пробрасываем — Hiddify/INCY выбирают формат по UA.
+   */
+  async fetchSubscription(panelAccessUri: string, userAgent?: string): Promise<Response> {
+    let url = panelAccessUri;
+    try {
+      const u = new URL(panelAccessUri);
+      u.hash = "";
+      url = u.toString();
+    } catch { /* keep raw */ }
+    const headers: Record<string, string> = {
+      Accept: "*/*",
+    };
+    if (userAgent) headers["User-Agent"] = userAgent;
+    // Без admin key: client subscription URL публичный по uuid path.
+    return await fetch(url, { method: "GET", headers, redirect: "follow" });
   }
 }

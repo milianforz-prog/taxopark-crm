@@ -25,6 +25,16 @@ import {
   type Staff,
 } from "./staff.ts";
 import { createVpnIssuer, withVpnProfileFragment } from "./vpn/index.ts";
+import {
+  buildGuardedSubUrl,
+  clientIp,
+  extractPanelIps,
+  functionPublicBase,
+  hmacToken,
+  loadIpGuardConfig,
+  verifySubToken,
+  windowStartIso,
+} from "./vpn/ip-guard.ts";
 
 const FLEET = "https://fleet-api.taxi.yandex.net";
 const MIN_DAYS = 6;
@@ -60,8 +70,11 @@ type Contract = {
 };
 type VpnRow = {
   id: string; driver_id: string; status: string; access_uri: string | null;
+  panel_access_uri?: string | null;
   provider_user_id: string | null; provider: string; price: number;
   next_charge_at: string | null; disabled_reason: string | null;
+  telegram_id?: number | null;
+  ip_ban_at?: string | null;
 };
 type Btn = { text: string; callback_data: string };
 
@@ -425,6 +438,162 @@ async function finishContract(chat: number, tgId: number, d: Driver, payload: Re
 
 // ---------- VPN ----------
 
+async function ensureSettings() {
+  if (settings) return settings;
+  const { data, error } = await sb.rpc("i2_bot_settings").single();
+  if (error || !data) throw new Error("bot settings missing");
+  settings = data as { token: string; webhook_secret: string };
+  return settings;
+}
+
+/** Прямой URL панели → gateway URL для водителя (если IP-guard включён). */
+async function toDriverAccessUri(
+  panelUri: string,
+  providerUserId: string,
+  reqUrl?: string,
+): Promise<{ accessUri: string; panelAccessUri: string }> {
+  const guard = loadIpGuardConfig();
+  const panelAccessUri = panelUri;
+  if (!guard.enabled || !guard.secret || !providerUserId) {
+    return { accessUri: panelUri, panelAccessUri };
+  }
+  const base = functionPublicBase(reqUrl);
+  if (!base) return { accessUri: panelUri, panelAccessUri };
+  const token = await hmacToken(guard.secret, providerUserId);
+  const accessUri = buildGuardedSubUrl(base, providerUserId, token, vpnProfileTitle());
+  return { accessUri, panelAccessUri };
+}
+
+async function notifyStaffVpnBan(driverId: string, reason: string, ips: string[]) {
+  try {
+    await ensureSettings();
+  } catch {
+    return;
+  }
+  const { data: staffRows } = await sb.from("i2_staff")
+    .select("telegram_id")
+    .eq("active", true)
+    .not("telegram_id", "is", null)
+    .limit(30);
+  const { data: d } = await sb.from("drivers")
+    .select("last_name, first_name, phone")
+    .eq("id", driverId)
+    .maybeSingle();
+  const name = d
+    ? [d.last_name, d.first_name].filter(Boolean).join(" ") || d.phone || driverId.slice(0, 8)
+    : driverId.slice(0, 8);
+  const text =
+    `⛔️ <b>VPN · бан 2-го устройства</b>\n` +
+    `${esc(name)}\n` +
+    `${esc(reason)}\n` +
+    `IP: <code>${esc(ips.join(", ") || "—")}</code>`;
+  for (const s of staffRows || []) {
+    if (s.telegram_id) await send(Number(s.telegram_id), text);
+  }
+}
+
+/**
+ * Hard ban: disable (+ optional UUID rotate), mark i2_vpn, notify driver/staff.
+ * Idempotent if already disabled for IP ban.
+ */
+async function enforceVpnIpBan(
+  vpn: VpnRow,
+  ips: string[],
+  source: string,
+): Promise<{ banned: boolean; reason: string }> {
+  const reason = `ключ на ${ips.length || 2}+ устройствах (IP), источник: ${source}`;
+  if (vpn.status === "disabled" && vpn.disabled_reason?.includes("устройствах")) {
+    return { banned: false, reason: vpn.disabled_reason };
+  }
+
+  const guard = loadIpGuardConfig();
+  let newProviderId = vpn.provider_user_id;
+  let newPanelUri = vpn.panel_access_uri || vpn.access_uri;
+
+  if (vpn.provider_user_id) {
+    try {
+      if (guard.rotateOnBan && vpnIssuer.rotateUserUuid) {
+        const rotated = await vpnIssuer.rotateUserUuid(vpn.provider_user_id);
+        newProviderId = rotated.providerUserId;
+        newPanelUri = rotated.accessUri;
+      } else {
+        await vpnIssuer.disableUser(vpn.provider_user_id);
+      }
+    } catch (e) {
+      console.error("vpn ip ban panel:", e);
+      try {
+        await vpnIssuer.disableUser(vpn.provider_user_id);
+      } catch (e2) {
+        console.error("vpn ip ban disable fallback:", e2);
+      }
+    }
+  }
+
+  const now = new Date().toISOString();
+  let accessUri = vpn.access_uri;
+  if (newProviderId && newPanelUri) {
+    const wrapped = await toDriverAccessUri(newPanelUri, newProviderId);
+    accessUri = wrapped.accessUri;
+    newPanelUri = wrapped.panelAccessUri;
+  }
+
+  await sb.from("i2_vpn").update({
+    status: "disabled",
+    disabled_reason: reason,
+    ip_ban_at: now,
+    ip_ban_ips: ips.slice(0, 8).join(", "),
+    provider_user_id: newProviderId,
+    panel_access_uri: newPanelUri,
+    access_uri: accessUri,
+  }).eq("id", vpn.id);
+
+  try {
+    await ensureSettings();
+    if (vpn.telegram_id) {
+      await send(
+        Number(vpn.telegram_id),
+        "⛔️ <b>VPN отключён</b>: ключ использовали на <b>втором устройстве</b> (другой IP).\n\n" +
+          "Ключ больше не действует. Напишите диспетчеру, если это ошибка, " +
+          "или нажмите «Получить VPN» после разрешения — будет новый ключ.",
+      );
+    }
+  } catch (e) {
+    console.error("vpn ip ban notify driver:", e);
+  }
+  await notifyStaffVpnBan(vpn.driver_id, reason, ips);
+  return { banned: true, reason };
+}
+
+/** Upsert sighting + return distinct IPs in window (including this one). */
+async function recordVpnIp(vpnId: string, ip: string, windowMinutes: number): Promise<string[]> {
+  const now = new Date().toISOString();
+  const { data: existing } = await sb.from("i2_vpn_ip_sightings")
+    .select("id, hit_count")
+    .eq("vpn_id", vpnId)
+    .eq("ip", ip)
+    .maybeSingle();
+  if (existing?.id) {
+    await sb.from("i2_vpn_ip_sightings").update({
+      last_seen_at: now,
+      hit_count: Number(existing.hit_count || 0) + 1,
+    }).eq("id", existing.id);
+  } else {
+    await sb.from("i2_vpn_ip_sightings").insert({
+      vpn_id: vpnId,
+      ip,
+      first_seen_at: now,
+      last_seen_at: now,
+      hit_count: 1,
+    });
+  }
+  const since = windowStartIso(windowMinutes);
+  const { data: rows } = await sb.from("i2_vpn_ip_sightings")
+    .select("ip")
+    .eq("vpn_id", vpnId)
+    .gte("last_seen_at", since);
+  return [...new Set((rows || []).map((r) => String(r.ip)))];
+}
+
 async function chargeDriver(p: Park, d: Driver, amount: number, description: string, idempotency: string) {
   await fleet(p, "/v2/parks/driver-profiles/transactions", {
     park_id: p.fleet_park_id,
@@ -452,8 +621,20 @@ async function issueVpn(chat: number, tgId: number, p: Park, d: Driver, link: Li
           "⚠️ Не удалось обновить срок/имя VPN в панели. Напишите диспетчеру или попробуйте ещё раз.",
         );
       }
+      // Переписать access_uri на gateway, если IP-guard включён.
+      const panelUri = vpn.panel_access_uri || vpn.access_uri;
+      if (panelUri) {
+        const wrapped = await toDriverAccessUri(panelUri, vpn.provider_user_id);
+        if (wrapped.accessUri !== vpn.access_uri || !vpn.panel_access_uri) {
+          await sb.from("i2_vpn").update({
+            access_uri: wrapped.accessUri,
+            panel_access_uri: wrapped.panelAccessUri,
+          }).eq("id", vpn.id);
+          vpn = { ...vpn, access_uri: wrapped.accessUri, panel_access_uri: wrapped.panelAccessUri };
+        }
+      }
     }
-    return sendVpnKey(chat, vpn.access_uri, { repaired: true });
+    return sendVpnKey(chat, vpn.access_uri!, { repaired: true });
   }
 
   const skipCharge = vpnSkipCharge();
@@ -482,19 +663,25 @@ async function issueVpn(chat: number, tgId: number, p: Park, d: Driver, link: Li
     return send(chat, "❌ Не удалось создать VPN-ключ. Попробуйте позже или обратитесь к диспетчеру.", driverKb(false));
   }
 
+  const wrapped = await toDriverAccessUri(creds.accessUri, creds.providerUserId);
   const { data: row, error } = await sb.from("i2_vpn").upsert({
     driver_id: d.id,
     telegram_id: tgId,
     status: "pending",
     provider: creds.provider,
     provider_user_id: creds.providerUserId,
-    access_uri: creds.accessUri,
+    access_uri: wrapped.accessUri,
+    panel_access_uri: wrapped.panelAccessUri,
     price: VPN_PRICE,
     disabled_reason: null,
+    ip_ban_at: null,
+    ip_ban_ips: null,
   }, { onConflict: "driver_id" }).select().single();
   if (error || !row) {
     return send(chat, "❌ Ошибка записи VPN. Попробуйте позже.", driverKb(false));
   }
+  // Сброс старых IP после перевыдачи (иначе бан сразу по окну).
+  await sb.from("i2_vpn_ip_sightings").delete().eq("vpn_id", row.id);
 
   const now = new Date();
   if (!skipCharge) {
@@ -537,7 +724,7 @@ async function issueVpn(chat: number, tgId: number, p: Park, d: Driver, link: Li
     : `✅ VPN подключён · списано ${money(VPN_PRICE)}.\n` +
       `Следующее списание через ~30 дней. При нехватке баланса доступ отключится.`;
   await send(chat, payNote + stubNote, driverKb(false));
-  await sendVpnKey(chat, creds.accessUri, { repaired: false });
+  await sendVpnKey(chat, wrapped.accessUri, { repaired: false });
 }
 
 async function sendVpnKey(
@@ -559,8 +746,143 @@ async function sendVpnKey(
     "3. Обновите подписку в INCY — появятся серверы\n\n" +
     `<code>${esc(link)}</code>\n\n` +
     "⚠️ Ключ <b>только на одно устройство</b> — не передавайте второму телефону.\n" +
+    "При обновлении подписки со 2-го IP ключ <b>отключится автоматически</b>.\n" +
     "Подойдут также Happ, Hiddify, v2rayNG." +
     refreshHint);
+}
+
+/**
+ * Subscription gateway: клиент INCY/Hiddify бьёт сюда вместо прямой ссылки панели.
+ * Считаем IP; при >max в окне — disable/rotate + 403.
+ */
+async function handleVpnSub(req: Request, url: URL): Promise<Response> {
+  const guard = loadIpGuardConfig();
+  if (!guard.enabled || !guard.secret) {
+    return new Response("ip guard off", { status: 503 });
+  }
+  const uid = (url.searchParams.get("u") || "").trim();
+  const token = (url.searchParams.get("t") || "").trim();
+  if (!uid || !(await verifySubToken(guard.secret, uid, token))) {
+    return new Response("forbidden", { status: 403 });
+  }
+
+  const { data: vpn0 } = await sb.from("i2_vpn")
+    .select("*")
+    .eq("provider_user_id", uid)
+    .maybeSingle();
+  if (!vpn0) return new Response("not found", { status: 404 });
+  const vpn = vpn0 as VpnRow;
+
+  if (vpn.status !== "active") {
+    return new Response("disabled", { status: 403 });
+  }
+
+  const ip = clientIp(req);
+  const ips = await recordVpnIp(vpn.id, ip, guard.windowMinutes);
+  if (ips.length > guard.maxIps) {
+    await enforceVpnIpBan(vpn, ips, "vpn_sub");
+    return new Response("device limit", { status: 403 });
+  }
+
+  const panelUri = (vpn.panel_access_uri || "").trim();
+  if (!panelUri) return new Response("no panel uri", { status: 500 });
+
+  if (!vpnIssuer.fetchSubscription) {
+    return new Response("proxy unsupported", { status: 500 });
+  }
+  try {
+    const upstream = await vpnIssuer.fetchSubscription(
+      panelUri,
+      req.headers.get("user-agent") || undefined,
+    );
+    const body = await upstream.arrayBuffer();
+    const headers = new Headers();
+    const ct = upstream.headers.get("content-type");
+    if (ct) headers.set("Content-Type", ct);
+    // Пробрасываем subscription-userinfo и profile-* если панель отдала.
+    for (const h of [
+      "subscription-userinfo",
+      "profile-title",
+      "profile-update-interval",
+      "profile-web-page-url",
+      "content-disposition",
+    ]) {
+      const v = upstream.headers.get(h);
+      if (v) headers.set(h, v);
+    }
+    headers.set("cache-control", "no-store");
+    return new Response(body, { status: upstream.status, headers });
+  } catch (e) {
+    console.error("vpn_sub proxy:", e);
+    return new Response("upstream error", { status: 502 });
+  }
+}
+
+/** Cron / ручной: сверить sightings + best-effort panel devices, забанить нарушителей. */
+async function processVpnIpGuard(): Promise<Record<string, unknown>> {
+  const guard = loadIpGuardConfig();
+  if (!guard.enabled) return { ok: true, skipped: "disabled" };
+
+  try {
+    await ensureSettings();
+  } catch { /* notify optional */ }
+
+  const since = windowStartIso(guard.windowMinutes);
+  const { data: active } = await sb.from("i2_vpn")
+    .select("*")
+    .eq("status", "active")
+    .not("provider_user_id", "is", null)
+    .limit(100);
+
+  const results: Array<Record<string, unknown>> = [];
+  for (const row of active || []) {
+    const vpn = row as VpnRow;
+    const ips = new Set<string>();
+
+    const { data: sight } = await sb.from("i2_vpn_ip_sightings")
+      .select("ip")
+      .eq("vpn_id", vpn.id)
+      .gte("last_seen_at", since);
+    for (const s of sight || []) ips.add(String(s.ip));
+
+    if (vpn.provider_user_id && vpnIssuer.getUserPresentation) {
+      try {
+        const panel = await vpnIssuer.getUserPresentation(vpn.provider_user_id);
+        for (const p of extractPanelIps(panel)) {
+          ips.add(p);
+          await recordVpnIp(vpn.id, p, guard.windowMinutes);
+        }
+      } catch (e) {
+        console.error("vpn_ip_guard panel:", e);
+      }
+    }
+
+    const list = [...ips];
+    if (list.length > guard.maxIps) {
+      const ban = await enforceVpnIpBan(vpn, list, "vpn_ip_guard");
+      results.push({
+        vpn_id: vpn.id,
+        provider_user_id: vpn.provider_user_id,
+        ips: list,
+        banned: ban.banned,
+      });
+    } else {
+      results.push({
+        vpn_id: vpn.id,
+        provider_user_id: vpn.provider_user_id,
+        ips: list,
+        banned: false,
+      });
+    }
+  }
+  return {
+    ok: true,
+    window_minutes: guard.windowMinutes,
+    max_ips: guard.maxIps,
+    checked: results.length,
+    banned: results.filter((r) => r.banned).length,
+    results,
+  };
 }
 
 async function processVpnBilling(p: Park) {
@@ -1055,8 +1377,21 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
 
 // ---------- HTTP ----------
 
+function i2TaskAuthorized(req: Request): boolean {
+  const secret = req.headers.get("x-i2-secret") || "";
+  const billing = Deno.env.get("INTERCITY2_BILLING_SECRET") || "";
+  if (billing && secret === billing) return true;
+  if (settings?.webhook_secret && secret === settings.webhook_secret) return true;
+  return false;
+}
+
 Deno.serve(async (req) => {
   const url = new URL(req.url);
+
+  // Gateway подписки для INCY (без Telegram secret — авторизация HMAC ?t=).
+  if (url.searchParams.get("task") === "vpn_sub") {
+    return handleVpnSub(req, url);
+  }
 
   // Ежемесячные списания VPN (cron / ручной вызов с секретом), без setWebhook.
   if (url.searchParams.get("task") === "vpn_billing") {
@@ -1064,10 +1399,7 @@ Deno.serve(async (req) => {
     const expected = Deno.env.get("INTERCITY2_BILLING_SECRET") || "";
     if (!expected || secret !== expected) return new Response("forbidden", { status: 403 });
     try {
-      if (!settings) {
-        const { data, error } = await sb.rpc("i2_bot_settings").single();
-        if (!error && data) settings = data as { token: string; webhook_secret: string };
-      }
+      await ensureSettings().catch(() => null);
       const p = await park();
       if (!p) return new Response("no park", { status: 500 });
       await processVpnBilling(p);
@@ -1078,22 +1410,38 @@ Deno.serve(async (req) => {
     }
   }
 
+  // IP-guard cron: уникальные IP за окно → disable/rotate + notify.
+  if (url.searchParams.get("task") === "vpn_ip_guard") {
+    try {
+      await ensureSettings().catch(() => null);
+    } catch { /* optional */ }
+    if (!i2TaskAuthorized(req)) return new Response("forbidden", { status: 403 });
+    try {
+      const out = await processVpnIpGuard();
+      return new Response(JSON.stringify(out), {
+        headers: { "Content-Type": "application/json" },
+      });
+    } catch (e) {
+      console.error("vpn_ip_guard:", e);
+      return new Response(JSON.stringify({ ok: false, error: String(e).slice(0, 200) }), {
+        status: 500,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+  }
+
   // Force-repair Hiddify presentation for active keys (name/30d/usage).
   // Auth: x-i2-secret == INTERCITY2_BILLING_SECRET, или webhook secret бота.
   if (url.searchParams.get("task") === "vpn_repair") {
-    if (!settings) {
-      const { data, error } = await sb.rpc("i2_bot_settings").single();
-      if (error || !data) return new Response("not configured", { status: 500 });
-      settings = data as { token: string; webhook_secret: string };
+    try {
+      await ensureSettings();
+    } catch {
+      return new Response("not configured", { status: 500 });
     }
-    const secret = req.headers.get("x-i2-secret") || "";
-    const billing = Deno.env.get("INTERCITY2_BILLING_SECRET") || "";
-    const ok = (billing && secret === billing) ||
-      (settings.webhook_secret && secret === settings.webhook_secret);
-    if (!ok) return new Response("forbidden", { status: 403 });
+    if (!i2TaskAuthorized(req)) return new Response("forbidden", { status: 403 });
     try {
       const only = (url.searchParams.get("provider_user_id") || "").trim();
-      let q = sb.from("i2_vpn").select("id, driver_id, provider, provider_user_id, status")
+      let q = sb.from("i2_vpn").select("id, driver_id, provider, provider_user_id, status, access_uri, panel_access_uri")
         .eq("status", "active")
         .eq("provider", "hiddify")
         .not("provider_user_id", "is", null);
@@ -1106,6 +1454,14 @@ Deno.serve(async (req) => {
         if (!pid) continue;
         try {
           await vpnIssuer.syncPresentation(pid);
+          const panelUri = String(row.panel_access_uri || row.access_uri || "");
+          if (panelUri) {
+            const wrapped = await toDriverAccessUri(panelUri, pid);
+            await sb.from("i2_vpn").update({
+              access_uri: wrapped.accessUri,
+              panel_access_uri: wrapped.panelAccessUri,
+            }).eq("id", row.id);
+          }
           let panel: Record<string, unknown> | null = null;
           try {
             panel = vpnIssuer.getUserPresentation
@@ -1114,7 +1470,7 @@ Deno.serve(async (req) => {
           } catch (e) {
             panel = { verify_error: String(e).slice(0, 160) };
           }
-          results.push({ provider_user_id: pid, status: "ok", panel });
+          results.push({ provider_user_id: pid, status: "ok", panel, gateway: true });
         } catch (e) {
           console.error("vpn_repair:", e);
           results.push({ provider_user_id: pid, status: "error", error: String(e).slice(0, 200) });
@@ -1130,11 +1486,13 @@ Deno.serve(async (req) => {
   }
 
   if (!settings) {
-    const { data, error } = await sb.rpc("i2_bot_settings").single();
-    if (error || !data) return new Response("not configured", { status: 500 });
-    settings = data as { token: string; webhook_secret: string };
+    try {
+      await ensureSettings();
+    } catch {
+      return new Response("not configured", { status: 500 });
+    }
   }
-  if (req.headers.get("x-telegram-bot-api-secret-token") !== settings.webhook_secret) {
+  if (req.headers.get("x-telegram-bot-api-secret-token") !== settings!.webhook_secret) {
     return new Response("forbidden", { status: 403 });
   }
   try {
