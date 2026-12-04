@@ -250,34 +250,19 @@ export class HiddifyVpnIssuer implements VpnIssuer {
     }, "extendPackage");
   }
 
+  /**
+   * Force-repair presentation for an existing panel user (idempotent).
+   * Always sets brand name, 30-day package from today, usage_limit=0.
+   * Does not rely on GET (some panel versions omit package_days in GET).
+   */
   async syncPresentation(providerUserId: string): Promise<void> {
-    const body: Record<string, unknown> = {
+    await this.patchUser(providerUserId, {
       name: this.brandName(),
       usage_limit_GB: this.usageLimitGb(),
-    };
-
-    // Миграция старых ключей с package_days≈3650 («Осталось 3649 дней» в INCY).
-    // Новых с ~30 не трогаем; срок после автосписания двигает extendPackage.
-    try {
-      const res = await fetch(this.userUrl(providerUserId), {
-        method: "GET",
-        headers: this.headers(),
-      });
-      if (res.ok) {
-        const text = await res.text();
-        const data = text ? JSON.parse(text) as Record<string, unknown> : {};
-        const nested = (data.data || data.user) as Record<string, unknown> | undefined;
-        const src = nested && typeof nested === "object" ? { ...data, ...nested } : data;
-        const days = Number(src.package_days);
-        if (Number.isFinite(days) && days > 60) {
-          body.package_days = this.packageDays();
-          body.start_date = this.todayDate();
-        }
-      }
-    } catch {
-      // GET опционален — name/usage всё равно PATCH ниже.
-    }
-
-    await this.patchUser(providerUserId, body, "syncPresentation");
+      package_days: this.packageDays(),
+      start_date: this.todayDate(),
+      enable: true,
+      is_active: true,
+    }, "syncPresentation");
   }
 }

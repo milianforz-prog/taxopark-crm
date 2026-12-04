@@ -447,9 +447,13 @@ async function issueVpn(chat: number, tgId: number, p: Park, d: Driver, link: Li
         await vpnIssuer.syncPresentation(vpn.provider_user_id);
       } catch (e) {
         console.error("vpn syncPresentation:", e);
+        await send(
+          chat,
+          "⚠️ Не удалось обновить срок/имя VPN в панели. Напишите диспетчеру или попробуйте ещё раз.",
+        );
       }
     }
-    return sendVpnKey(chat, vpn.access_uri);
+    return sendVpnKey(chat, vpn.access_uri, { repaired: true });
   }
 
   const skipCharge = vpnSkipCharge();
@@ -533,12 +537,20 @@ async function issueVpn(chat: number, tgId: number, p: Park, d: Driver, link: Li
     : `✅ VPN подключён · списано ${money(VPN_PRICE)}.\n` +
       `Следующее списание через ~30 дней. При нехватке баланса доступ отключится.`;
   await send(chat, payNote + stubNote, driverKb(false));
-  await sendVpnKey(chat, creds.accessUri);
+  await sendVpnKey(chat, creds.accessUri, { repaired: false });
 }
 
-async function sendVpnKey(chat: number, uri: string) {
+async function sendVpnKey(
+  chat: number,
+  uri: string,
+  opts: { repaired?: boolean } = {},
+) {
   const brand = vpnProfileTitle();
   const link = withVpnProfileFragment(uri, brand);
+  const refreshHint = opts.repaired
+    ? "\n\n✅ В панели обновлено: бренд, <b>30 дней</b> с сегодня, без лимита трафика.\n" +
+      "В INCY нажмите <b>обновить подписку</b> (или удалите профиль и импортируйте ссылку заново)."
+    : "\n\nПосле импорта в INCY нажмите <b>обновить подписку</b>.";
   await send(chat,
     `🔐 <b>${esc(brand)}</b>\n\n` +
     "Как подключить в <b>INCY</b>:\n" +
@@ -546,7 +558,8 @@ async function sendVpnKey(chat: number, uri: string) {
     "2. Вставьте ссылку ниже (нажмите, чтобы скопировать)\n" +
     "3. Обновите подписку в INCY — появятся серверы\n\n" +
     `<code>${esc(link)}</code>\n\n` +
-    "Подойдут также Happ, Hiddify, v2rayNG.");
+    "Подойдут также Happ, Hiddify, v2rayNG." +
+    refreshHint);
 }
 
 async function processVpnBilling(p: Park) {
@@ -923,14 +936,20 @@ async function onCallback(cq: any) {
     if (data === "VSHOW") {
       const vpn = await getVpn(d.id);
       if (vpn?.access_uri) {
+        let repaired = false;
         if (vpn.provider_user_id) {
           try {
             await vpnIssuer.syncPresentation(vpn.provider_user_id);
+            repaired = true;
           } catch (e) {
             console.error("vpn syncPresentation:", e);
+            await send(
+              chat,
+              "⚠️ Не удалось обновить срок/имя VPN в панели. Напишите диспетчеру или попробуйте ещё раз.",
+            );
           }
         }
-        return sendVpnKey(chat, vpn.access_uri);
+        return sendVpnKey(chat, vpn.access_uri, { repaired });
       }
       return send(chat, "Ключ не найден. Нажмите «Получить VPN».", driverKb(!!staff));
     }
@@ -1054,6 +1073,49 @@ Deno.serve(async (req) => {
       return new Response("ok");
     } catch (e) {
       console.error("vpn_billing:", e);
+      return new Response("error", { status: 500 });
+    }
+  }
+
+  // Force-repair Hiddify presentation for active keys (name/30d/usage).
+  // Auth: x-i2-secret == INTERCITY2_BILLING_SECRET, или webhook secret бота.
+  if (url.searchParams.get("task") === "vpn_repair") {
+    if (!settings) {
+      const { data, error } = await sb.rpc("i2_bot_settings").single();
+      if (error || !data) return new Response("not configured", { status: 500 });
+      settings = data as { token: string; webhook_secret: string };
+    }
+    const secret = req.headers.get("x-i2-secret") || "";
+    const billing = Deno.env.get("INTERCITY2_BILLING_SECRET") || "";
+    const ok = (billing && secret === billing) ||
+      (settings.webhook_secret && secret === settings.webhook_secret);
+    if (!ok) return new Response("forbidden", { status: 403 });
+    try {
+      const only = (url.searchParams.get("provider_user_id") || "").trim();
+      let q = sb.from("i2_vpn").select("id, driver_id, provider, provider_user_id, status")
+        .eq("status", "active")
+        .eq("provider", "hiddify")
+        .not("provider_user_id", "is", null);
+      if (only) q = q.eq("provider_user_id", only);
+      const { data: rows, error } = await q.limit(50);
+      if (error) return new Response(JSON.stringify({ error: error.message }), { status: 500 });
+      const results: Array<Record<string, string>> = [];
+      for (const row of rows || []) {
+        const pid = String(row.provider_user_id || "");
+        if (!pid) continue;
+        try {
+          await vpnIssuer.syncPresentation(pid);
+          results.push({ provider_user_id: pid, status: "ok" });
+        } catch (e) {
+          console.error("vpn_repair:", e);
+          results.push({ provider_user_id: pid, status: "error", error: String(e).slice(0, 200) });
+        }
+      }
+      return new Response(JSON.stringify({ repaired: results.length, results }), {
+        headers: { "Content-Type": "application/json" },
+      });
+    } catch (e) {
+      console.error("vpn_repair:", e);
       return new Response("error", { status: 500 });
     }
   }
