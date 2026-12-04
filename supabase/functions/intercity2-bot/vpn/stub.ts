@@ -34,6 +34,6 @@ export class StubVpnIssuer implements VpnIssuer {
   }
 
   async getUserPresentation(_providerUserId: string): Promise<Record<string, unknown>> {
-    return { name: null, package_days: null, usage_limit_GB: null };
+    return { name: null, package_days: null, usage_limit_GB: null, max_ips: 1 };
   }
 }

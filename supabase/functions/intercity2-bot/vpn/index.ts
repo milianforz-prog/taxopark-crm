@@ -29,6 +29,7 @@ export function loadVpnEnv(): VpnEnv {
     profileTitle: profile || DEFAULT_PROFILE_TITLE,
     packageDays: optInt("VPN_PACKAGE_DAYS"),
     usageLimitGb: optInt("VPN_USAGE_LIMIT_GB"),
+    maxIps: optInt("VPN_MAX_IPS"),
   };
 }
 

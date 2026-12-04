@@ -548,7 +548,7 @@ async function sendVpnKey(
   const brand = vpnProfileTitle();
   const link = withVpnProfileFragment(uri, brand);
   const refreshHint = opts.repaired
-    ? "\n\n✅ В панели обновлено: бренд, <b>30 дней</b> с сегодня, лимит 1000 ГБ.\n" +
+    ? "\n\n✅ В панели обновлено: бренд, <b>30 дней</b> с сегодня, лимит 1000 ГБ, лимит устройств = 1.\n" +
       "В INCY нажмите <b>обновить подписку</b> (или удалите профиль и импортируйте ссылку заново)."
     : "\n\nПосле импорта в INCY нажмите <b>обновить подписку</b>.";
   await send(chat,
@@ -558,6 +558,7 @@ async function sendVpnKey(
     "2. Вставьте ссылку ниже (нажмите, чтобы скопировать)\n" +
     "3. Обновите подписку в INCY — появятся серверы\n\n" +
     `<code>${esc(link)}</code>\n\n` +
+    "⚠️ Ключ <b>только на одно устройство</b> — не передавайте второму телефону.\n" +
     "Подойдут также Happ, Hiddify, v2rayNG." +
     refreshHint);
 }
