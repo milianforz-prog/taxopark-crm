@@ -507,9 +507,16 @@ async function issueVpn(chat: number, tgId: number, p: Park, d: Driver, link: Li
 
 async function sendVpnKey(chat: number, uri: string) {
   await send(chat,
-    "🔐 <b>Ваш ключ (Hiddify / VLESS)</b>\n\n" +
-    "Импортируйте в Happ, v2rayNG, Hiddify или похожий клиент:\n\n" +
-    `<code>${esc(uri)}</code>`);
+    "🔐 <b>Ваш ключ VPN</b>\n\n" +
+    "Импортируйте в <b>INCY</b> (или Hiddify / Happ):\n\n" +
+    `<code>${esc(uri)}</code>\n\n` +
+    "После импорта обновите подписку.\n" +
+    "В списке серверов:\n" +
+    "• обычные (🇬🇧 Лондон / EU) — зарубежный интернет;\n" +
+    "• <b>🇷🇺 Whitelist · Россия</b> — сайты и приложения РФ " +
+    "(банки, Госуслуги, Яндекс) с домашним IP, как у Hydra.\n" +
+    "Если пункта Whitelist ещё нет — напишите диспетчеру " +
+    "(его добавляют в панели Hiddify).");
 }
 
 async function processVpnBilling(p: Park) {
