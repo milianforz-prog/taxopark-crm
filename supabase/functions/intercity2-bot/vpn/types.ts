@@ -66,9 +66,9 @@ export type VpnEnv = {
    */
   packageDays?: number;
   /**
-   * Лимит трафика GB в панели. По умолчанию 0 = без лимита
-   * (чтобы INCY не рисовал «0.0/1TB» в fake usage-строке).
-   * Саму строку гасит панель: Settings → Show Usage in Sublink = OFF.
+   * Лимит трафика GB в панели. По умолчанию 1000.
+   * Не ставить 0 — Hiddify трактует 0 как «нет трафика», VPN не работает.
+   * Строку usage в INCY гасит панель: Settings → Show Usage in Sublink = OFF.
    */
   usageLimitGb?: number;
 };

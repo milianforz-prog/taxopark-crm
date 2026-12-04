@@ -548,7 +548,7 @@ async function sendVpnKey(
   const brand = vpnProfileTitle();
   const link = withVpnProfileFragment(uri, brand);
   const refreshHint = opts.repaired
-    ? "\n\n✅ В панели обновлено: бренд, <b>30 дней</b> с сегодня, без лимита трафика.\n" +
+    ? "\n\n✅ В панели обновлено: бренд, <b>30 дней</b> с сегодня, лимит 1000 ГБ.\n" +
       "В INCY нажмите <b>обновить подписку</b> (или удалите профиль и импортируйте ссылку заново)."
     : "\n\nПосле импорта в INCY нажмите <b>обновить подписку</b>.";
   await send(chat,

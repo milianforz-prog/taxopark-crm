@@ -2,7 +2,8 @@ import type { VpnCreateInput, VpnCredentials, VpnEnv, VpnIssuer } from "./types.
 
 const DEFAULT_PROFILE_TITLE = "Интерсити VPN";
 const DEFAULT_PACKAGE_DAYS = 30;
-const DEFAULT_USAGE_LIMIT_GB = 0;
+/** Hiddify treats usage_limit_GB=0 as «нет трафика» — VPN не работает. Высокий лимит ≈ без квоты. */
+const DEFAULT_USAGE_LIMIT_GB = 1000;
 
 /**
  * Клиент Admin API Hiddify Manager (API v2 / панель ~v14.x).
@@ -19,7 +20,7 @@ const DEFAULT_USAGE_LIMIT_GB = 0;
  * - VPN_PROFILE_TITLE     бренд = поле name в панели + #fragment (по умолчанию «Интерсити VPN»)
  * - VPN_REMARK_PREFIX     только в comment для админки (по умолчанию Intercity)
  * - VPN_PACKAGE_DAYS      срок пакета с выдачи/продления (по умолчанию 30)
- * - VPN_USAGE_LIMIT_GB    лимит GB (по умолчанию 0 = unlimited)
+ * - VPN_USAGE_LIMIT_GB    лимит GB (по умолчанию 1000; 0 недопустимо — Hiddify режет трафик)
  *
  * Запрос create: POST {base}/{adminPath}/api/v2/admin/user/
  * Ответ create обычно содержит uuid, но не subscription_url — URI собираем сами.
@@ -44,7 +45,8 @@ export class HiddifyVpnIssuer implements VpnIssuer {
   }
 
   private usageLimitGb(): number {
-    return this.env.usageLimitGb != null && this.env.usageLimitGb >= 0
+    // 0 = «no traffic» в Hiddify, не «unlimited». Только положительные значения.
+    return this.env.usageLimitGb != null && this.env.usageLimitGb > 0
       ? this.env.usageLimitGb
       : DEFAULT_USAGE_LIMIT_GB;
   }
@@ -257,7 +259,7 @@ export class HiddifyVpnIssuer implements VpnIssuer {
 
   /**
    * Force-repair presentation for an existing panel user (idempotent).
-   * Always sets brand name, 30-day package from today, usage_limit=0.
+   * Always sets brand name, 30-day package from today, usage_limit=1000 GB.
    * Does not rely on GET (some panel versions omit package_days in GET).
    */
   async syncPresentation(providerUserId: string): Promise<void> {
