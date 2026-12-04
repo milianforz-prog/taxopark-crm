@@ -26,10 +26,11 @@ export interface VpnIssuer {
    */
   extendPackage(providerUserId: string, days?: number): Promise<void>;
   /**
-   * Выровнять presentation в INCY: brand name, без tech-id, без fake usage limit.
-   * Не трогает срок пакета.
+   * Force-repair presentation в INCY: brand name, 30 дней с сегодня, usage=0.
    */
   syncPresentation(providerUserId: string): Promise<void>;
+  /** Проверка полей пользователя в панели после repair. */
+  getUserPresentation?(providerUserId: string): Promise<Record<string, unknown>>;
 }
 
 export type VpnEnv = {

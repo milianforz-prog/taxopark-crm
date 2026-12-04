@@ -170,13 +170,13 @@ export class HiddifyVpnIssuer implements VpnIssuer {
   }
 
   /**
-   * Hiddify profile-title ≈ «User Page Title» + « » + user.name.
-   * User Page Title в панели = «Интерсити VPN»; поле name оставляем пустым,
-   * иначе INCY показывает «Интерсити VPN Интерсити VPN».
+   * Hiddify profile-title ≈ branding (User Page Title / domain) + « » + user.name.
+   * Ставим name = бренд. Если в INCY title двоится — в панели очистить
+   * Customizing User Page → User Page Title (оставить пустым).
    * Tech-id — только в comment.
    */
   private panelUserName(): string {
-    return "";
+    return this.brandName();
   }
 
   async createUser(input: VpnCreateInput): Promise<VpnCredentials> {
@@ -264,7 +264,6 @@ export class HiddifyVpnIssuer implements VpnIssuer {
    */
   async syncPresentation(providerUserId: string): Promise<void> {
     await this.patchUser(providerUserId, {
-      // пустое name → title только из User Page Title («Интерсити VPN»)
       name: this.panelUserName(),
       usage_limit_GB: this.usageLimitGb(),
       package_days: this.packageDays(),
@@ -272,5 +271,28 @@ export class HiddifyVpnIssuer implements VpnIssuer {
       enable: true,
       is_active: true,
     }, "syncPresentation");
+  }
+
+  /** Admin GET user — для verify после repair (без секретов в ответе наружу кроме name/days). */
+  async getUserPresentation(providerUserId: string): Promise<Record<string, unknown>> {
+    const res = await fetch(this.userUrl(providerUserId), {
+      method: "GET",
+      headers: this.headers(),
+    });
+    const text = await res.text();
+    if (!res.ok) {
+      throw new Error(`Hiddify getUser HTTP ${res.status}: ${text.slice(0, 200)}`);
+    }
+    const data = text ? JSON.parse(text) as Record<string, unknown> : {};
+    const nested = (data.data || data.user) as Record<string, unknown> | undefined;
+    const src = nested && typeof nested === "object" ? { ...data, ...nested } : data;
+    return {
+      name: src.name ?? null,
+      package_days: src.package_days ?? null,
+      usage_limit_GB: src.usage_limit_GB ?? src.usage_limit_gb ?? null,
+      start_date: src.start_date ?? null,
+      enable: src.enable ?? null,
+      is_active: src.is_active ?? null,
+    };
   }
 }

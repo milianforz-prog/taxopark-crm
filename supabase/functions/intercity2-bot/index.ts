@@ -1099,13 +1099,21 @@ Deno.serve(async (req) => {
       if (only) q = q.eq("provider_user_id", only);
       const { data: rows, error } = await q.limit(50);
       if (error) return new Response(JSON.stringify({ error: error.message }), { status: 500 });
-      const results: Array<Record<string, string>> = [];
+      const results: Array<Record<string, unknown>> = [];
       for (const row of rows || []) {
         const pid = String(row.provider_user_id || "");
         if (!pid) continue;
         try {
           await vpnIssuer.syncPresentation(pid);
-          results.push({ provider_user_id: pid, status: "ok" });
+          let panel: Record<string, unknown> | null = null;
+          try {
+            panel = vpnIssuer.getUserPresentation
+              ? await vpnIssuer.getUserPresentation(pid)
+              : null;
+          } catch (e) {
+            panel = { verify_error: String(e).slice(0, 160) };
+          }
+          results.push({ provider_user_id: pid, status: "ok", panel });
         } catch (e) {
           console.error("vpn_repair:", e);
           results.push({ provider_user_id: pid, status: "error", error: String(e).slice(0, 200) });
