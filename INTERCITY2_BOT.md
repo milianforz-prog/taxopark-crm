@@ -2,7 +2,7 @@
 
 Отдельный Telegram-бот (не путать с `@…` driver-bot и balance-ботом).  
 Код: `supabase/functions/intercity2-bot/`.  
-Миграции: `005_intercity2_bot.sql`, `006_intercity2_staff.sql`, `007_intercity2_shifts.sql`.
+Миграции: `005`…`012` (в т.ч. `012_intercity2_shift_daily_billing.sql`).
 
 ## Для водителя
 
@@ -24,8 +24,17 @@
   цена берётся автоматически по **классу** авто
   (эконом / комфорт / комфорт+ / бизнес / премьер / ультима) — задаёт админ в боте.
 - Перед оплатой авто привязывается к профилю в Fleet.
-- Списание с баланса Яндекс Про идёт в **Интерсити 2** (`partner_service_manual`).
+- **Биллинг:** цена смены списывается **каждый день 6 дней** с начала:
+  день 1 — при включении; дни 2–6 — автоматически в **00:00 Europe/Moscow**.
+- Нехватка баланса / ошибка списания → смена завершается (`ended_reason`), водитель получает уведомление.
 - Отключить нельзя, пока с включения не прошло **6 дней**.
+
+```http
+POST /functions/v1/intercity2-bot?task=shift_billing
+Header: x-i2-secret: <секрет billing или webhook>
+```
+
+Cron `i2-shift-billing`: `0 21 * * *` UTC (= 00:00 МСК).
 
 ### Трудовой договор
 1. Кнопка «📄 Трудовой договор» (или выбор «Новый водитель»).
@@ -94,7 +103,8 @@ Header: x-i2-secret: <секрет billing или webhook>
 |-----|------------|
 | `intercity2_bot_token` | токен бота |
 | `intercity2_bot_webhook_secret` | `secret_token` webhook (+ запасной секрет для cron-задач) |
-| `intercity2_billing_secret` | опционально: отдельный секрет для `vpn_billing` / `shift_report` |
+| `intercity2_billing_secret` | опционально: отдельный секрет для `vpn_billing` / `shift_billing` / `shift_report` |
+| `intercity2_bot_fn_url` | URL Edge Function для pg_cron (отчёты и ежедневный биллинг смен) |
 | `intercity2_park_id` | опционально UUID парка |
 | `intercity2_staff_telegram_ids` / `intercity2_staff_phones` | bootstrap whitelist |
 
