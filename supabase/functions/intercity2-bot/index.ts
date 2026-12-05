@@ -74,6 +74,8 @@ import {
   classForYear,
   formatCatalogClass,
   listModelsForBrand,
+  resolveCatalogQuery,
+  resolveClassFromCar,
   searchCatalogBrands,
   searchModelsForBrand,
   seedCarCatalog,
@@ -437,35 +439,24 @@ async function resolveShiftOffer(p: Park, driverId: string): Promise<{
 }> {
   const car = await driverBoundCar(p, driverId);
   if (!car) return { carClass: null, price: null, label: "авто не привязано", car: null };
-  let carClass = pickCarClass(car.category);
-  if (!carClass && car.brand && car.model) {
-    const models = listModelsForBrand(car.brand);
-    const want = normalizeLoose(car.model);
-    const hit = models.find((m) => normalizeLoose(m.model) === want);
-    if (hit) carClass = hit.default_class;
-  }
-  if (!carClass) return { carClass: null, price: null, label: "класс авто не определён", car };
-  const price = await classShiftPrice(carClass);
-  return { carClass, price, label: CAR_CLASS_LABEL[carClass], car };
+  return resolveShiftOfferForCar(car);
 }
 
-function normalizeLoose(s: string): string {
-  return String(s || "").toLowerCase().replace(/ё/g, "е").replace(/[^a-z0-9а-я]+/gi, " ").trim();
-}
-
+/** Класс смены: каталог марка/модель (Kia Rio → econom), не max(Fleet category). */
 async function resolveShiftOfferForCar(car: FleetCar): Promise<{
   carClass: CarClass | null; price: number | null; label: string; car: FleetCar;
 }> {
-  let carClass = pickCarClass(car.category);
-  if (!carClass && car.brand && car.model) {
-    const models = listModelsForBrand(car.brand);
-    const want = normalizeLoose(car.model);
-    const hit = models.find((m) => normalizeLoose(m.model) === want);
-    if (hit) carClass = hit.default_class;
+  const resolved = resolveClassFromCar(car.brand, car.model, car.category, pickCarClass);
+  if (!resolved.carClass) {
+    return { carClass: null, price: null, label: "класс авто не определён", car };
   }
-  if (!carClass) return { carClass: null, price: null, label: "класс авто не определён", car };
-  const price = await classShiftPrice(carClass);
-  return { carClass, price, label: CAR_CLASS_LABEL[carClass], car };
+  const price = await classShiftPrice(resolved.carClass);
+  return {
+    carClass: resolved.carClass,
+    price,
+    label: CAR_CLASS_LABEL[resolved.carClass],
+    car,
+  };
 }
 
 async function shiftCarPickScreen(p: Park, d: Driver): Promise<[string, Btn[][]]> {
@@ -833,7 +824,9 @@ async function refreshOnlineFromFleet(p: Park): Promise<OnlineLiveMeta> {
       const status = (st.status ?? null) as string | null;
       const carBrand = car.brand ? String(car.brand) : null;
       const carModel = car.model ? String(car.model) : null;
-      const fleetClass = pickCarClass(car.category ?? car.categories);
+      const resolved = resolveClassFromCar(
+        carBrand, carModel, car.category ?? car.categories, pickCarClass,
+      );
       const row: OnlineDriverRow = {
         id: String(dp.id),
         last_name: dp.last_name ?? null,
@@ -860,8 +853,8 @@ async function refreshOnlineFromFleet(p: Park): Promise<OnlineLiveMeta> {
         car_number: row.car_number,
         car_brand: carBrand,
         car_model: carModel,
-        car_class: fleetClass,
-        car_class_source: fleetClass ? "fleet" : null,
+        car_class: resolved.carClass,
+        car_class_source: resolved.source,
         updated_at: new Date().toISOString(),
       });
       if (isFleetOnline(status)) online.push(row);
@@ -926,7 +919,9 @@ async function syncParkDriversFromFleet(p: Park): Promise<{
       const status = (st.status ?? null) as string | null;
       const carBrand = car.brand ? String(car.brand) : null;
       const carModel = car.model ? String(car.model) : null;
-      const fleetClass = pickCarClass(car.category ?? car.categories);
+      const resolved = resolveClassFromCar(
+        carBrand, carModel, car.category ?? car.categories, pickCarClass,
+      );
       rows.push({
         id: dp.id,
         park_id: p.id,
@@ -944,8 +939,8 @@ async function syncParkDriversFromFleet(p: Park): Promise<{
         car_number: car.number ?? null,
         car_brand: carBrand,
         car_model: carModel,
-        car_class: fleetClass,
-        car_class_source: fleetClass ? "fleet" : null,
+        car_class: resolved.carClass,
+        car_class_source: resolved.source,
         work_rule_id: workRuleId,
         park_percent: parkPercent,
         updated_at: new Date().toISOString(),
@@ -1476,7 +1471,7 @@ async function askCarBrand(chat: number) {
     "🚗 Укажите <b>марку автомобиля</b> (как в ПТС / классификаторе Яндекс Про).\n" +
     `Каталог: СПб · ${meta.brands} марок · ${meta.models} моделей` +
     (meta.pageUpdated ? ` · обновлён ${esc(meta.pageUpdated)}` : "") +
-    ".\n\nВведите марку текстом, например <code>Kia</code> или <code>Toyota</code>:",
+    ".\n\nВведите марку (<code>Киа</code>/<code>Kia</code>) или сразу марку и модель: <code>Киа Рио</code>:",
     { remove_keyboard: true });
 }
 
@@ -1717,10 +1712,20 @@ async function onMessage(msg: any) {
       return handleOtpCodeInput(chat, tgId, String(msg.text), false, staff, p);
     }
     if (dialog.step === "new_car_brand") {
-      const matches = searchCatalogBrands(String(msg.text), 10);
+      const raw = String(msg.text).trim();
+      // «Киа Рио» / «Kia Rio» сразу → класс
+      const combined = resolveCatalogQuery(raw);
+      if (combined) {
+        payload.car_brand = combined.brand;
+        payload.car_model = combined.model;
+        payload.car_class = classForYear(combined);
+        return beginVuAfterCar(chat, tgId, payload);
+      }
+      const matches = searchCatalogBrands(raw, 10);
       if (!matches.length) {
         return send(chat,
-          "Марку не нашли в классификаторе СПб. Проверьте написание (например <code>Hyundai</code>, <code>LADA (ВАЗ)</code>) и введите ещё раз:");
+          "Марку не нашли в классификаторе СПб. Можно кириллицей: <code>Киа</code>, <code>Тойота</code> " +
+          "или латиницей: <code>Kia</code>, <code>Toyota</code>. Либо сразу <code>Киа Рио</code>:");
       }
       if (matches.length === 1) {
         payload.car_brand = matches[0];
@@ -1949,7 +1954,7 @@ async function onMessage(msg: any) {
       }
       await clearDialog(tgId);
       const kb: Btn[][] = cars.map((c) => {
-        const offerClass = pickCarClass(c.category);
+        const offerClass = resolveClassFromCar(c.brand, c.model, c.category, pickCarClass).carClass;
         const label = offerClass ? CAR_CLASS_LABEL[offerClass] : "?";
         return [btn(`${carLabel(c).slice(0, 48)} · ${label}`, `BC|${c.id}`)];
       });
