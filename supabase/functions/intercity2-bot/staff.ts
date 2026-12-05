@@ -805,17 +805,17 @@ export async function staffWorkingPage(
 export async function staffEndShift(
   sb: SupabaseClient,
   shiftId: string,
-): Promise<{ ok: boolean; error?: string }> {
+): Promise<{ ok: boolean; error?: string; driver_id?: string }> {
   const { data, error } = await sb.from("shifts").update({
     status: "ended",
     ended_at: new Date().toISOString(),
     ended_reason: "сотрудник снял",
     next_charge_at: null,
     error: "завершена сотрудником (бот Интерсити 2)",
-  }).eq("id", shiftId).eq("status", "active").select("id").maybeSingle();
+  }).eq("id", shiftId).eq("status", "active").select("id, driver_id").maybeSingle();
   if (error) return { ok: false, error: error.message };
   if (!data) return { ok: false, error: "Смена не найдена или уже снята" };
-  return { ok: true };
+  return { ok: true, driver_id: data.driver_id ? String(data.driver_id) : undefined };
 }
 
 export async function staffPricesPage(
