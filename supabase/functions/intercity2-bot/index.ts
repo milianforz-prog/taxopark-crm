@@ -419,6 +419,90 @@ async function bindCarToDriver(p: Park, driverId: string, carId: string) {
   });
 }
 
+/** Записать привязанное Fleet-авто + класс из каталога СПб в CRM `drivers`. */
+async function persistDriverCarFromFleet(
+  driverId: string,
+  car: FleetCar,
+  carClass: CarClass | null,
+): Promise<void> {
+  const brand = car.brand || null;
+  const model = car.model || null;
+  const patch: Record<string, unknown> = {
+    car_brand: brand,
+    car_model: model,
+    car: [brand, model].filter(Boolean).join(" ") || null,
+    car_number: car.number || null,
+    updated_at: new Date().toISOString(),
+  };
+  if (carClass && CAR_CLASSES.includes(carClass)) {
+    patch.car_class = carClass;
+    patch.car_class_source = "catalog";
+  }
+  const { error } = await sb.from("drivers").update(patch).eq("id", driverId);
+  if (error) throw new Error(`drivers car update: ${error.message}`);
+}
+
+const PLATE_NOT_IN_PARK =
+  "Авто с таким госномером <b>нет в парке</b> Яндекс Про.\n\n" +
+  "Бот ищет только машины, уже заведённые в Диспетчерской парка " +
+  "(Fleet <code>/v1/parks/cars/list</code>). " +
+  "По номеру из ГИБДД / внешнего реестра марку и модель получить нельзя — " +
+  "создать авто «с нуля» через API тоже нельзя без VIN, СТС, цвета и года.\n\n" +
+  "Попросите диспетчера добавить авто в парк, затем введите номер снова.";
+
+function plateSearchPrompt(): string {
+  return (
+    "🚗 Введите <b>госномер</b> авто (как в Яндекс Про), например <code>А123ВС777</code> " +
+    "или фрагмент <code>А123ВС</code>.\n\n" +
+    "Бот найдёт машину в парке, определит марку/модель и класс по каталогу Яндекс Про (СПб)."
+  );
+}
+
+async function plateSearchResultsKb(
+  plate: string,
+  cars: FleetCar[],
+  selectPrefix: "BC" | "AC",
+  againData: string,
+  backData: string,
+): Promise<[string, Btn[][]]> {
+  const kb: Btn[][] = cars.map((c) => {
+    const offerClass = resolveClassFromCar(
+      c.brand, c.model, undefined, undefined, carLabel(c),
+    ).carClass;
+    const label = offerClass ? CAR_CLASS_LABEL[offerClass] : "?";
+    return [btn(`${carLabel(c).slice(0, 48)} · ${label}`, `${selectPrefix}|${c.id}`)];
+  });
+  kb.push([btn("🔍 Другой номер", againData)], [btn("⬅️ Назад", backData)]);
+  return [
+    `🔍 Найдено по «${esc(plate)}» — выберите авто:`,
+    kb,
+  ];
+}
+
+async function addCarConfirmScreen(car: FleetCar): Promise<[string, Btn[][]] | { error: string }> {
+  const resolved = resolveClassFromCar(
+    car.brand,
+    car.model,
+    undefined,
+    undefined,
+    carLabel(car),
+  );
+  if (!resolved.carClass) {
+    return {
+      error:
+        "Марка/модель найдены в парке, но класс по каталогу СПб не определён. " +
+        "Спросите диспетчера или выберите другую машину.",
+    };
+  }
+  const text =
+    `🚗 <b>Добавить это авто?</b>\n\n` +
+    `Номер: <b>${esc(car.number || "—")}</b>\n` +
+    `Марка/модель: <b>${esc([car.brand, car.model].filter(Boolean).join(" ") || "—")}</b>\n` +
+    `Класс (каталог Яндекс Про): <b>${esc(CAR_CLASS_LABEL[resolved.carClass])}</b>\n\n` +
+    `Авто будет привязано к вашему профилю в Яндекс Про и сохранено в кабинете.`;
+  return [text, [[btn("✅ Добавить", "ACY"), btn("❌ Отмена", "R")]]];
+}
+
 async function getContract(driverId: string): Promise<Contract | null> {
   const { data } = await sb.from("i2_contracts").select("id, driver_id, status, full_name").eq("driver_id", driverId).maybeSingle();
   return data as Contract | null;
@@ -803,6 +887,7 @@ async function cabinet(p: Park, d: Driver, link: Link): Promise<[string, Btn[][]
     }
     kb.push([btn("🛒 Включить смену", "B")]);
   }
+  kb.push([btn(display.car ? "🚗 Сменить авто по номеру" : "🚗 Добавить авто по номеру", "CA")]);
   lines.push("");
   if (vpn?.status === "active") {
     lines.push(`🔐 VPN активен · ${money(vpn.price)}/мес`);
@@ -2121,32 +2206,35 @@ async function onMessage(msg: any) {
         ],
       });
   }
-  if (linked && dialog?.step === "shift_car_search" && msg.text && !msg.text.startsWith("/")) {
+  if (
+    linked &&
+    (dialog?.step === "shift_car_search" || dialog?.step === "add_car_plate") &&
+    msg.text && !msg.text.startsWith("/")
+  ) {
     const pOk = await park();
     if (!pOk) {
       await clearDialog(tgId);
       return send(chat, "Парк недоступен.", driverKb(!!staff));
     }
     const plate = String(msg.text).trim();
+    const forAdd = dialog!.step === "add_car_plate";
     try {
       const cars = await findCarsByPlate(pOk, plate);
       if (!cars.length) {
         return send(chat,
-          `Ничего не найдено по «${esc(plate)}». Введите госномер ещё раз или /start.`,
+          `По «${esc(plate)}» ничего не найдено.\n\n` + PLATE_NOT_IN_PARK +
+          "\n\nВведите госномер ещё раз или /start.",
           driverKb(!!staff));
       }
       await clearDialog(tgId);
-      const kb: Btn[][] = cars.map((c) => {
-        const offerClass = resolveClassFromCar(
-          c.brand, c.model, undefined, undefined, carLabel(c),
-        ).carClass;
-        const label = offerClass ? CAR_CLASS_LABEL[offerClass] : "?";
-        return [btn(`${carLabel(c).slice(0, 48)} · ${label}`, `BC|${c.id}`)];
-      });
-      kb.push([btn("🔍 Другой номер", "BS")], [btn("⬅️ Назад", "R")]);
-      return send(chat,
-        `🔍 Найдено по «${esc(plate)}» — выберите авто:`,
-        { inline_keyboard: kb });
+      const [text, kb] = await plateSearchResultsKb(
+        plate,
+        cars,
+        forAdd ? "AC" : "BC",
+        forAdd ? "CA" : "BS",
+        forAdd ? "R" : "B",
+      );
+      return send(chat, text, { inline_keyboard: kb });
     } catch (e) {
       console.error("car search:", e);
       return send(chat, `❌ Поиск не удался: ${esc(String(e).slice(0, 200))}`, driverKb(!!staff));
@@ -2972,9 +3060,13 @@ async function onCallback(cq: any) {
   if (data === "BS") {
     await answer(cq.id);
     await setDialog(cq.from.id, "shift_car_search", {});
-    return send(chat,
-      "🔍 Введите <b>госномер</b> авто (фрагмент, как в Яндекс Про), например <code>А123ВС</code>:",
-      driverKb(!!staff));
+    return send(chat, plateSearchPrompt(), driverKb(!!staff));
+  }
+
+  if (data === "CA") {
+    await answer(cq.id);
+    await setDialog(cq.from.id, "add_car_plate", {});
+    return send(chat, plateSearchPrompt(), driverKb(!!staff));
   }
 
   if (data.startsWith("BC|")) {
@@ -3011,6 +3103,91 @@ async function onCallback(cq: any) {
     });
     const [text, kb] = screen;
     return edit(chat, msgId, text, kb);
+  }
+
+  if (data.startsWith("AC|")) {
+    const carId = data.slice(3);
+    await answer(cq.id);
+    let car: FleetCar | null = null;
+    try {
+      car = await getCarById(p, carId);
+    } catch (e) {
+      console.error("get car for add:", e);
+    }
+    if (!car) {
+      return edit(chat, msgId, "❌ Авто не найдено. Выберите снова.", [[btn("⬅️ Назад", "CA")]]);
+    }
+    const screen = await addCarConfirmScreen(car);
+    if ("error" in screen) {
+      return edit(chat, msgId, `❌ ${esc(screen.error)}`, [
+        [btn("🔍 Другой номер", "CA")],
+        [btn("⬅️ В кабинет", "R")],
+      ]);
+    }
+    const resolved = resolveClassFromCar(
+      car.brand, car.model, undefined, undefined, carLabel(car),
+    );
+    await setDialog(cq.from.id, "add_car_confirm", {
+      car_id: car.id,
+      car_class: resolved.carClass,
+      car_label: carLabel(car),
+    });
+    const [text, kb] = screen;
+    return edit(chat, msgId, text, kb);
+  }
+
+  if (data === "ACY") {
+    const dialog = await getDialog(cq.from.id);
+    if (!dialog || dialog.step !== "add_car_confirm") {
+      return answer(cq.id, "Сначала найдите авто по номеру", true);
+    }
+    const carId = String(dialog.payload.car_id || "");
+    const carClass = dialog.payload.car_class as CarClass | undefined;
+    if (!carId || !carClass || !CAR_CLASSES.includes(carClass)) {
+      await clearDialog(cq.from.id);
+      return answer(cq.id, "Данные устарели — найдите авто снова", true);
+    }
+    await answer(cq.id, "⏳ Привязываю авто…");
+    let car: FleetCar | null = null;
+    try {
+      car = await getCarById(p, carId);
+    } catch (e) {
+      console.error("get car before add:", e);
+    }
+    if (!car) {
+      await clearDialog(cq.from.id);
+      return edit(chat, msgId, "❌ Авто не найдено в парке.", [[btn("⬅️ В кабинет", "R")]]);
+    }
+    try {
+      await bindCarToDriver(p, d.id, carId);
+    } catch (e) {
+      console.error("bind car add:", e);
+      const bound = await driverBoundCar(p, d.id);
+      if (!bound || bound.id !== carId) {
+        await clearDialog(cq.from.id);
+        return edit(
+          chat,
+          msgId,
+          `❌ Не удалось привязать авто: ${esc(String(e).slice(0, 180))}`,
+          [[btn("🔍 Другой номер", "CA")], [btn("⬅️ В кабинет", "R")]],
+        );
+      }
+    }
+    try {
+      await persistDriverCarFromFleet(d.id, car, carClass);
+    } catch (e) {
+      console.error("persist car add:", e);
+    }
+    await clearDialog(cq.from.id);
+    d = await refresh(p, d);
+    const [text, kb] = await cabinet(p, d, link);
+    return edit(
+      chat,
+      msgId,
+      `✅ Авто добавлено: <b>${esc(carLabel(car))}</b> · класс <b>${esc(CAR_CLASS_LABEL[carClass])}</b>\n\n` +
+        text,
+      kb,
+    );
   }
 
   if (data === "Y") return buyShift(cq, p, d, link);
@@ -3159,6 +3336,12 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
         "❌ Не удалось привязать авто к профилю. Выберите другое или обратитесь к диспетчеру.",
         [[btn("⬅️ Выбрать авто", "B")]]);
     }
+  }
+  try {
+    const boundCar = await getCarById(p, carId);
+    if (boundCar) await persistDriverCarFromFleet(d.id, boundCar, carClass);
+  } catch (e) {
+    console.error("persist car on shift buy:", e);
   }
 
   try {
