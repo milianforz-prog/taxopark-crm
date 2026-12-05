@@ -250,11 +250,64 @@ export function formatDriverCatalogClass(data: {
 export const PARK_PERCENTS = [3, 4, 6, 8] as const;
 export type ParkPercent = (typeof PARK_PERCENTS)[number];
 
+/** Supabase/PostgREST отдаёт максимум 1000 строк за запрос — листаем range. */
+export const SB_ROW_PAGE = 1000;
+
 export const CITY_LABEL: Record<"spb" | "msk" | "other", string> = {
   spb: "Санкт-Петербург",
   msk: "Москва",
   other: "Другой город → СПб",
 };
+
+/**
+ * Страница списка водителей выбранного % для разового списания.
+ * Полный список — через ⬅️/➡️ (Telegram ≤4096 символов / PAGE кнопок).
+ */
+export async function staffBulkDriversPage(
+  sb: SupabaseClient,
+  parkId: string,
+  parkPercent: number,
+  page: number,
+): Promise<[string, Btn[][]]> {
+  const safePage = Math.max(0, Math.floor(page) || 0);
+  const from = safePage * PAGE;
+  const { data, count, error } = await sb.from("drivers")
+    .select("id, last_name, first_name, middle_name, phone, balance, work_status", { count: "exact" })
+    .eq("park_id", parkId)
+    .eq("park_percent", parkPercent)
+    .neq("work_status", "fired")
+    .order("last_name", { ascending: true })
+    .order("first_name", { ascending: true })
+    .range(from, from + PAGE - 1);
+  if (error) throw new Error(error.message);
+  const total = count ?? 0;
+  const totalPages = Math.max(1, Math.ceil(total / PAGE) || 1);
+  const lines = [
+    `💸 <b>Разовое списание · ${parkPercent}%</b>`,
+    `Водители (не уволены): <b>${total}</b> · стр. <b>${safePage + 1}/${totalPages}</b>`,
+    "",
+  ];
+  const kb: Btn[][] = [];
+  if (!data?.length) {
+    lines.push("Никого с таким % в CRM. Сначала «🔄 Синк водителей».");
+  } else {
+    for (const row of data) {
+      const name = [row.last_name, row.first_name, row.middle_name].filter(Boolean).join(" ") || "без имени";
+      lines.push(
+        `• ${esc(name)} · ${esc(row.phone || "—")} · ${Number(row.balance).toFixed(0)} ₽`,
+      );
+    }
+  }
+  const nav: Btn[] = [];
+  if (safePage > 0) nav.push(btn("⬅️", `SBL|${parkPercent}|${safePage - 1}`));
+  if (from + PAGE < total) nav.push(btn("➡️", `SBL|${parkPercent}|${safePage + 1}`));
+  if (nav.length) kb.push(nav);
+  if (total > 0) {
+    kb.push([btn(`💸 Ввести сумму · ${total} чел.`, `SBA|${parkPercent}`)]);
+  }
+  kb.push([btn("⬅️ К %", "SB"), btn("⬅️ Админ", "S")]);
+  return [lines.join("\n"), kb];
+}
 
 /** Из названия условия Fleet («6 смена», «3 проц», «4 ») достаём процент. */
 export function parseWorkRulePercent(name: string): number | null {

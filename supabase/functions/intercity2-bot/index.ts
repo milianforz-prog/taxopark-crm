@@ -23,9 +23,11 @@ import {
   PARK_PERCENTS,
   parseWorkRulePercent,
   removeStaffMember,
+  SB_ROW_PAGE,
   setClassPrice,
   staffAppCard,
   staffAppsPage,
+  staffBulkDriversPage,
   staffContractsPage,
   staffDriverCard,
   staffDriverSearch,
@@ -1276,30 +1278,49 @@ async function syncParkDriversFromFleet(p: Park): Promise<{
   return { count: rows.length, online: onlineRows.length, byStatus };
 }
 
+/** Все водители % без усечения (Supabase max 1000 строк/запрос → range-пагинация). */
 async function listChargeableDrivers(parkId: string, parkPercent: number): Promise<Driver[]> {
-  const { data, error } = await sb.from("drivers")
-    .select("id, park_id, first_name, last_name, middle_name, phone, balance, work_status, current_status, park_percent, work_rule_id")
+  const rows: Driver[] = [];
+  for (let from = 0; ; from += SB_ROW_PAGE) {
+    const { data, error } = await sb.from("drivers")
+      .select("id, park_id, first_name, last_name, middle_name, phone, balance, work_status, current_status, park_percent, work_rule_id")
+      .eq("park_id", parkId)
+      .eq("park_percent", parkPercent)
+      .neq("work_status", "fired")
+      .order("last_name", { ascending: true })
+      .order("first_name", { ascending: true })
+      .range(from, from + SB_ROW_PAGE - 1);
+    if (error) throw new Error(error.message);
+    const page = (data || []).map((d) => ({ ...d, balance: Number(d.balance) })) as Driver[];
+    rows.push(...page);
+    if (page.length < SB_ROW_PAGE) break;
+  }
+  return rows;
+}
+
+/** Точный count по каждому % (head:exact — не тянем все строки и не упираемся в max_rows). */
+async function countDriversByPercent(parkId: string): Promise<Map<number, number>> {
+  const map = new Map<number, number>();
+  await Promise.all(PARK_PERCENTS.map(async (pct) => {
+    const { count, error } = await sb.from("drivers")
+      .select("id", { count: "exact", head: true })
+      .eq("park_id", parkId)
+      .eq("park_percent", pct)
+      .neq("work_status", "fired");
+    if (error) throw new Error(error.message);
+    map.set(pct, count ?? 0);
+  }));
+  return map;
+}
+
+async function countChargeableDrivers(parkId: string, parkPercent: number): Promise<number> {
+  const { count, error } = await sb.from("drivers")
+    .select("id", { count: "exact", head: true })
     .eq("park_id", parkId)
     .eq("park_percent", parkPercent)
     .neq("work_status", "fired");
   if (error) throw new Error(error.message);
-  return (data || []).map((d) => ({ ...d, balance: Number(d.balance) })) as Driver[];
-}
-
-async function countDriversByPercent(parkId: string): Promise<Map<number, number>> {
-  const { data, error } = await sb.from("drivers")
-    .select("park_percent")
-    .eq("park_id", parkId)
-    .neq("work_status", "fired")
-    .not("park_percent", "is", null);
-  if (error) throw new Error(error.message);
-  const map = new Map<number, number>();
-  for (const row of data || []) {
-    const pct = Number(row.park_percent);
-    if (!Number.isFinite(pct)) continue;
-    map.set(pct, (map.get(pct) || 0) + 1);
-  }
-  return map;
+  return count ?? 0;
 }
 
 /** Разовое списание partner_service_manual только с водителей выбранного %. */
@@ -2223,23 +2244,23 @@ async function onMessage(msg: any) {
     if (!Number.isFinite(amount) || amount <= 0 || amount > 1_000_000) {
       return send(chat, "Введите сумму числом, например <b>500</b> (от 0.01 до 1 000 000 ₽):");
     }
-    const drivers = await listChargeableDrivers(pOk.id, parkPercent);
+    const total = await countChargeableDrivers(pOk.id, parkPercent);
     await setDialog(tgId, "staff_bulk_confirm", { amount, park_percent: parkPercent });
     return send(chat,
       `💸 <b>Подтверждение разового списания</b>\n\n` +
       `Фильтр условий: <b>${parkPercent}%</b>\n` +
       `Сумма с каждого: <b>${money(amount)}</b>\n` +
-      `К списанию: <b>${drivers.length}</b> (не уволены, park_percent=${parkPercent})\n` +
-      `Итого ориентир: <b>${money(amount * drivers.length)}</b>\n` +
+      `К списанию: <b>${total}</b> (не уволены, park_percent=${parkPercent})\n` +
+      `Итого ориентир: <b>${money(amount * total)}</b>\n` +
       `Категория Fleet: <code>partner_service_manual</code>\n\n` +
-      (drivers.length === 0
+      (total === 0
         ? "⚠️ Никого с таким % в CRM. Сначала «🔄 Синк водителей».\n\n"
         : "") +
       `Списать сейчас?`,
       {
         inline_keyboard: [
-          drivers.length
-            ? [btn(`✅ Списать ${money(amount)} × ${drivers.length}`, "SBY"), btn("❌ Отмена", "SBN")]
+          total
+            ? [btn(`✅ Списать ${money(amount)} × ${total}`, "SBY"), btn("❌ Отмена", "SBN")]
             : [btn("❌ Отмена", "SBN")],
         ],
       });
@@ -2717,7 +2738,23 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
     ];
     return edit(chat, msgId, lines.join("\n"), kb);
   }
-  if (data.startsWith("SB%|")) {
+  if (data.startsWith("SB%|") || data.startsWith("SBL|")) {
+    const parts = data.split("|");
+    const parkPercent = Number(parts[1]);
+    const page = data.startsWith("SBL|") ? Number(parts[2] || 0) : 0;
+    if (!PARK_PERCENTS.includes(parkPercent as typeof PARK_PERCENTS[number])) {
+      return answer(cq.id, "Неизвестный процент", true);
+    }
+    await answer(cq.id);
+    try {
+      const [text, kb] = await staffBulkDriversPage(sb, p.id, parkPercent, page);
+      return edit(chat, msgId, text, kb);
+    } catch (e) {
+      console.error("bulk drivers page:", e);
+      return send(chat, `❌ Не удалось загрузить список: ${esc(String(e).slice(0, 280))}`);
+    }
+  }
+  if (data.startsWith("SBA|")) {
     const parkPercent = Number(data.split("|")[1]);
     if (!PARK_PERCENTS.includes(parkPercent as typeof PARK_PERCENTS[number])) {
       return answer(cq.id, "Неизвестный процент", true);
@@ -2812,7 +2849,8 @@ async function onCallback(cq: any) {
   if (data === "S" || data.startsWith("SC") || data.startsWith("SV") || data.startsWith("SH") ||
       data === "SHRF" || data.startsWith("SW") ||
       data === "SP" || data.startsWith("SPE") || data.startsWith("SA") || data.startsWith("SD") ||
-      data === "SSY" || data === "SB" || data.startsWith("SB%") || data === "SBY" || data === "SBN" ||
+      data === "SSY" || data === "SB" || data.startsWith("SB%") || data.startsWith("SBL|") ||
+      data.startsWith("SBA|") || data === "SBY" || data === "SBN" ||
       data === "ST" || data.startsWith("STA") || data.startsWith("STR")) {
     if (!staff) return answer(cq.id, "Нет доступа сотрудника", true);
     return onStaffCallback(cq, staff, !!linked);
