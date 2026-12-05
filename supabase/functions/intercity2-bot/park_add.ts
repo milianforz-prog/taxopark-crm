@@ -145,6 +145,10 @@ export type CreateDriverInput = {
   city?: "spb" | "msk" | "other";
   /** % условий работы (6 для СПб, 8 для Москвы) */
   parkPercent?: number;
+  carBrand?: string;
+  carModel?: string;
+  carClass?: string;
+  carClassSource?: "fleet" | "catalog" | "manual";
 };
 
 export async function createDriverInPark(
@@ -259,6 +263,9 @@ export async function createDriverInPark(
     console.error("approval optional:", e);
   }
 
+  const carBrand = input.carBrand?.trim() || null;
+  const carModel = input.carModel?.trim() || null;
+  const carClass = input.carClass?.trim() || null;
   const { error } = await sb.from("drivers").upsert({
     id: driverId,
     park_id: p.id,
@@ -273,6 +280,11 @@ export async function createDriverInPark(
     work_rule_id: workRuleId,
     park_percent: parkPercent,
     city,
+    car: [carBrand, carModel].filter(Boolean).join(" ") || null,
+    car_brand: carBrand,
+    car_model: carModel,
+    car_class: carClass,
+    car_class_source: carClass ? (input.carClassSource || "catalog") : null,
     updated_at: new Date().toISOString(),
   });
   if (error) throw new Error(`CRM: ${error.message}`);
