@@ -2881,6 +2881,15 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
 
   const now = new Date();
   const nextCharge = nextMoscowMidnight(now);
+  // Снять зависшие pending (падение Edge / таймаут до failed), иначе unique shifts_one_open.
+  await sb.from("shifts").update({
+    status: "failed",
+    ended_at: now.toISOString(),
+    ended_reason: "зависшая покупка",
+    error: "auto-fail stale pending before retry",
+    next_charge_at: null,
+  }).eq("driver_id", d.id).eq("status", "pending");
+
   const { data: shift, error } = await sb.from("shifts").insert({
     driver_id: d.id, park_id: p.id, price, status: "pending", telegram_id: cq.from.id,
     started_at: now.toISOString(),
@@ -2889,7 +2898,18 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
     last_charged_at: null,
     next_charge_at: nextCharge.toISOString(),
   }).select().single();
-  if (error) return answer(cq.id, "Покупка уже обрабатывается…");
+  if (error || !shift) {
+    console.error("shift insert:", error);
+    const msg = String(error?.message || error?.code || "unknown");
+    const isBusy = /shifts_one_open|duplicate key|unique/i.test(msg);
+    return answer(
+      cq.id,
+      isBusy
+        ? "Покупка уже обрабатывается или смена уже активна. Обновите кабинет."
+        : `Не удалось создать смену: ${msg.slice(0, 160)}`,
+      true,
+    );
+  }
   await answer(cq.id, "⏳ Включаю смену…");
 
   try {
