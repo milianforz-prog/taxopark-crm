@@ -57,6 +57,7 @@ import {
 } from "./park_add.ts";
 import {
   issueOtp,
+  smsAuthDisabled,
   smsConfigured,
   verifyOtp,
   type OtpPurpose,
@@ -488,14 +489,19 @@ function unlocked(_link: Link, _contract: Contract | null): boolean {
 }
 
 function pathChoiceText(name: string): [string, Btn[][]] {
+  const skipSms = smsAuthDisabled();
   const text = [
     `🚕 <b>Интерсити 2</b>`,
     `👤 ${esc(name)}`,
     "",
     "Выберите, как продолжить:",
     "",
-    "• <b>Новый водитель</b> — анкета → SMS-код на телефон Яндекс Про → заявка → в парк после подтверждения.",
-    "• <b>Уже работаю</b> — телефон Яндекс Про текстом → SMS-код → кабинет смены и VPN",
+    skipSms
+      ? "• <b>Новый водитель</b> — анкета → телефон Яндекс Про → заявка → в парк после подтверждения."
+      : "• <b>Новый водитель</b> — анкета → SMS-код на телефон Яндекс Про → заявка → в парк после подтверждения.",
+    skipSms
+      ? "• <b>Уже работаю</b> — телефон Яндекс Про текстом → кабинет смены и VPN"
+      : "• <b>Уже работаю</b> — телефон Яндекс Про текстом → SMS-код → кабинет смены и VPN",
   ].join("\n");
   const kb: Btn[][] = [
     [btn("🆕 Новый водитель", "P|new")],
@@ -1211,11 +1217,14 @@ async function notifyStaffNewApplication(
 
 async function beginExistingDriver(chat: number, tgId: number) {
   await setDialog(tgId, "exist_yandex_phone", {});
+  const smsHint = smsAuthDisabled()
+    ? "SMS-подтверждение временно отключено — после номера откроется кабинет."
+    : "На этот номер придёт SMS с кодом подтверждения.";
   await send(chat,
     "✅ <b>Уже работаю</b>\n\n" +
     "Введите <b>номер телефона из Яндекс Про</b> текстом (+7… / 8…).\n" +
     "Telegram может быть на другом номере — это нормально.\n" +
-    "На этот номер придёт SMS с кодом подтверждения.",
+    smsHint,
     { remove_keyboard: true });
 }
 
@@ -1251,10 +1260,13 @@ async function finishParkAddAndOpenCabinet(
 }
 
 async function askYandexPhone(chat: number) {
+  const smsHint = smsAuthDisabled()
+    ? "SMS-подтверждение временно отключено."
+    : "На этот номер придёт SMS с кодом подтверждения.";
   await send(chat,
     "Введите <b>номер телефона из Яндекс Про</b> текстом (+7… / 8…).\n" +
     "Если Telegram на другом номере — это нормально.\n" +
-    "На этот номер придёт SMS с кодом подтверждения.",
+    smsHint,
     { remove_keyboard: true });
 }
 
@@ -1281,13 +1293,14 @@ async function askEmploymentType(chat: number) {
     });
 }
 
-/** После ручного ввода телефона Яндекс Про — шлём SMS-код, не шарим контакт TG. */
+/** После ручного ввода телефона Яндекс Про — шлём SMS-код, не шарим контакт TG.
+ *  Временно: SMS_AUTH_DISABLED=1 → сразу в кабинет/анкету без OTP. */
 async function handleYandexPhoneInput(
   chat: number,
   tgId: number,
   rawPhone: string,
   existingPath: boolean,
-  _staffByPhone: Staff | null,
+  staffByPhone: Staff | null,
   p: Park | null,
 ) {
   if (!p) return send(chat, "Парк «Интерсити 2» не настроен.");
@@ -1295,6 +1308,12 @@ async function handleYandexPhoneInput(
   if (!phone) {
     return send(chat, "Не понял номер. Введите ещё раз, например <code>+79991234567</code>.");
   }
+
+  if (smsAuthDisabled()) {
+    console.warn("yandex phone: SMS_AUTH_DISABLED on — OTP skipped");
+    return completeYandexPhoneAfterOtp(chat, tgId, phone, existingPath, staffByPhone, p);
+  }
+
   if (!smsConfigured()) {
     return send(chat,
       "⚠️ SMS-подтверждение не настроено (нет <code>SMS_RU_API_ID</code>).\n" +
@@ -1391,6 +1410,21 @@ async function handleOtpCodeInput(
   staffByPhone: Staff | null,
   p: Park | null,
 ) {
+  // Stuck mid-OTP while kill-switch is on: finish with stored phone (or treat input as phone).
+  if (smsAuthDisabled()) {
+    const dialog = await getDialog(tgId);
+    const stored = String(dialog?.payload?.yandex_phone || "");
+    const asPhone = toFleetPhone(rawCode);
+    const phone = stored || asPhone;
+    if (!phone) {
+      return send(chat,
+        "SMS временно отключено. Введите <b>номер телефона Яндекс Про</b> текстом (+7…).",
+        { remove_keyboard: true });
+    }
+    console.warn("otp step: SMS_AUTH_DISABLED on — completing without verify");
+    return completeYandexPhoneAfterOtp(chat, tgId, phone, existingPath, staffByPhone, p);
+  }
+
   const purpose: OtpPurpose = existingPath ? "exist_yandex" : "new_yandex";
   const result = await verifyOtp(sb, tgId, purpose, rawCode);
   if (!result.ok) {
@@ -2240,6 +2274,17 @@ async function onCallback(cq: any) {
       await setDialog(cq.from.id, phoneStep, dialog.payload);
       await answer(cq.id, "Сначала номер");
       return askYandexPhone(chat);
+    }
+    if (smsAuthDisabled()) {
+      await answer(cq.id, "SMS отключено");
+      return completeYandexPhoneAfterOtp(
+        chat,
+        cq.from.id,
+        phone,
+        purpose === "exist_yandex",
+        staff,
+        await park(),
+      );
     }
     const issued = await issueOtp(sb, cq.from.id, phone, purpose);
     if (!issued.ok) {
