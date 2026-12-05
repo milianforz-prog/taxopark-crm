@@ -293,16 +293,32 @@ export function searchModelsForBrand(brand: string, query: string, limit = 12): 
 
 export function findCatalogModel(brand: string, model: string): CatalogModel | null {
   const models = listModelsForBrand(brand);
+  if (!models.length) return null;
   const want = canonicalizeCarToken(model, "model");
   const wantPlain = normalizeCarToken(model);
-  return models.find((m) => {
+  const wantFirst = want.split(" ")[0] || want;
+
+  const scored: Array<{ row: CatalogModel; score: number }> = [];
+  for (const m of models) {
     const n = canonicalizeCarToken(m.model, "model");
     const p = normalizeCarToken(m.model);
-    return n === want || p === wantPlain || n === wantPlain || p === want;
-  }) || null;
+    const nFirst = n.split(" ")[0] || n;
+    if (n === want || p === wantPlain || n === wantPlain || p === want) {
+      scored.push({ row: m, score: 0 });
+    } else if (nFirst === wantFirst && wantFirst.length >= 2) {
+      // Fleet часто отдаёт «Rio», «RIO», «Rio X» — берём базовую модель каталога
+      scored.push({ row: m, score: 1 });
+    } else if (n.startsWith(want + " ") || want.startsWith(n + " ")) {
+      scored.push({ row: m, score: 2 });
+    } else if (n.includes(want) || want.includes(n)) {
+      scored.push({ row: m, score: 3 });
+    }
+  }
+  scored.sort((a, b) => a.score - b.score || a.row.model.length - b.row.model.length);
+  return scored[0]?.row || null;
 }
 
-/** Разбор «Киа Рио» / «Kia Rio» → модель каталога. */
+/** Разбор «Киа Рио» / «Kia Rio» / «KIA RIO» → модель каталога. */
 export function resolveCatalogQuery(raw: string): CatalogModel | null {
   const text = normalizeCarToken(raw);
   if (!text) return null;
@@ -310,7 +326,7 @@ export function resolveCatalogQuery(raw: string): CatalogModel | null {
   if (parts.length >= 2) {
     const brandPart = parts[0];
     const modelPart = parts.slice(1).join(" ");
-    const brands = searchCatalogBrands(brandPart, 3);
+    const brands = searchCatalogBrands(brandPart, 5);
     for (const b of brands) {
       const hit = findCatalogModel(b, modelPart) ||
         searchModelsForBrand(b, modelPart, 1)[0] ||
@@ -323,30 +339,38 @@ export function resolveCatalogQuery(raw: string): CatalogModel | null {
 }
 
 /**
- * Класс для смены/анкеты: каталог марка+модель — источник истины
- * (Kia Rio → econom). Fleet category — только fallback.
+ * Класс кабинета/смены: ТОЛЬКО каталог марка+модель (Kia Rio → econom).
+ * Fleet category / max(business) НЕ используется — иначе перетирает эконом.
  */
 export function resolveClassFromCar(
   brand: string | null | undefined,
   model: string | null | undefined,
-  fleetCategories?: unknown,
-  pickFleetClass?: (categories: unknown) => CarClass | null,
+  _fleetCategories?: unknown,
+  _pickFleetClass?: (categories: unknown) => CarClass | null,
+  combined?: string | null,
 ): { carClass: CarClass | null; source: "catalog" | "fleet" | null; row: CatalogModel | null } {
-  if (brand && model) {
-    const row = findCatalogModel(brand, model) ||
-      resolveCatalogQuery(`${brand} ${model}`);
-    if (row) {
-      return { carClass: row.default_class, source: "catalog", row };
+  const tries: Array<[string | null | undefined, string | null | undefined]> = [];
+  if (brand && model) tries.push([brand, model]);
+  // Fleet иногда кладёт всё в brand или в одну строку car
+  if (brand && !model) tries.push([null, null]); // handled via combined below
+  if (model && !brand) tries.push([null, null]);
+
+  for (const [b, m] of tries) {
+    if (b && m) {
+      const row = findCatalogModel(b, m) || resolveCatalogQuery(`${b} ${m}`);
+      if (row) return { carClass: row.default_class, source: "catalog", row };
     }
   }
-  if (brand && !model) {
-    const row = resolveCatalogQuery(brand);
+
+  const blobs = [combined, brand && model ? `${brand} ${model}` : null, brand, model]
+    .filter(Boolean)
+    .map(String);
+  for (const blob of blobs) {
+    const row = resolveCatalogQuery(blob);
     if (row) return { carClass: row.default_class, source: "catalog", row };
   }
-  if (pickFleetClass) {
-    const fleet = pickFleetClass(fleetCategories);
-    if (fleet) return { carClass: fleet, source: "fleet", row: null };
-  }
+
+  // Явно не используем Fleet category — даже если передан pickFleetClass.
   return { carClass: null, source: null, row: null };
 }
 
