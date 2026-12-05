@@ -27,11 +27,111 @@ const RANK: Record<CarClass, number> = {
   ultima: 6,
 };
 
+/** Частые кириллические написания → латиница каталога. */
+const BRAND_ALIASES: Record<string, string> = {
+  киа: "kia",
+  kia: "kia",
+  хендай: "hyundai",
+  хундай: "hyundai",
+  hyundai: "hyundai",
+  тойота: "toyota",
+  toyota: "toyota",
+  фольксваген: "volkswagen",
+  volkswagen: "volkswagen",
+  vw: "volkswagen",
+  шкода: "skoda",
+  skoda: "skoda",
+  рено: "renault",
+  renault: "renault",
+  ниссан: "nissan",
+  nissan: "nissan",
+  бмв: "bmw",
+  bmw: "bmw",
+  мерседес: "mercedes benz",
+  "мерседес бенц": "mercedes benz",
+  "mercedes benz": "mercedes benz",
+  "mercedes-benz": "mercedes benz",
+  ауди: "audi",
+  audi: "audi",
+  форд: "ford",
+  ford: "ford",
+  шевроле: "chevrolet",
+  chevrolet: "chevrolet",
+  лада: "lada vaz",
+  ваз: "lada vaz",
+  "лада ваз": "lada vaz",
+  "lada vaz": "lada vaz",
+  "lada (ваз)": "lada vaz",
+  мазда: "mazda",
+  mazda: "mazda",
+  хонда: "honda",
+  honda: "honda",
+  митсубиси: "mitsubishi",
+  mitsubishi: "mitsubishi",
+  сузуки: "suzuki",
+  suzuki: "suzuki",
+  чери: "chery",
+  chery: "chery",
+  джили: "geely",
+  geely: "geely",
+  эксид: "exeed",
+  exeed: "exeed",
+  чанган: "changan",
+  changan: "changan",
+  хавал: "haval",
+  haval: "haval",
+  москвич: "москвич",
+  lexус: "lexus",
+  lexus: "lexus",
+  вольво: "volvo",
+  volvo: "volvo",
+  порше: "porsche",
+  porsche: "porsche",
+  тесла: "tesla",
+  tesla: "tesla",
+};
+
+const MODEL_ALIASES: Record<string, string> = {
+  рио: "rio",
+  rio: "rio",
+  солярис: "solaris",
+  solaris: "solaris",
+  поло: "polo",
+  polo: "polo",
+  логан: "logan",
+  logan: "logan",
+  веста: "vesta",
+  vesta: "vesta",
+  гранта: "granta",
+  granta: "granta",
+  камри: "camry",
+  camry: "camry",
+  рапид: "rapid",
+  rapid: "rapid",
+  крета: "creta",
+  creta: "creta",
+  оптима: "optima",
+  optima: "optima",
+  церато: "cerato",
+  cerato: "cerato",
+  спортэйдж: "sportage",
+  sportage: "sportage",
+};
+
 const catalog = catalogJson as CatalogFile;
 
 let cachedBrands: string[] | null = null;
 let cachedByBrand: Map<string, CatalogModel[]> | null = null;
+/** brand_norm → canonical catalog brand string */
+let brandByNorm: Map<string, string> | null = null;
 let seeded = false;
+
+const CYR_TO_LAT: Record<string, string> = {
+  а: "a", б: "b", в: "v", г: "g", д: "d", е: "e", ё: "e", ж: "zh", з: "z",
+  и: "i", й: "y", к: "k", л: "l", м: "m", н: "n", о: "o", п: "p", р: "r",
+  с: "s", т: "t", у: "u", ф: "f", х: "h", ц: "ts", ч: "ch", ш: "sh", щ: "sch",
+  ъ: "", ы: "y", ь: "", э: "e", ю: "yu", я: "ya",
+};
 
 export function normalizeCarToken(raw: string): string {
   return String(raw || "")
@@ -42,20 +142,57 @@ export function normalizeCarToken(raw: string): string {
     .trim();
 }
 
+/** Нормализация + транслит кириллицы + алиасы для сопоставления с каталогом. */
+export function canonicalizeCarToken(raw: string, kind: "brand" | "model" | "any" = "any"): string {
+  let n = normalizeCarToken(raw);
+  if (!n) return "";
+  const aliasTable = kind === "brand" ? BRAND_ALIASES : kind === "model" ? MODEL_ALIASES : {
+    ...BRAND_ALIASES,
+    ...MODEL_ALIASES,
+  };
+  if (aliasTable[n]) return aliasTable[n];
+  // транслит посимвольно, если есть кириллица
+  if (/[а-я]/i.test(n)) {
+    const tr = n.split("").map((ch) => CYR_TO_LAT[ch] ?? ch).join("");
+    const compact = tr.replace(/\s+/g, " ").trim();
+    if (aliasTable[compact]) return aliasTable[compact];
+    // brand aliases without spaces
+    const nospace = compact.replace(/\s+/g, "");
+    for (const [k, v] of Object.entries(aliasTable)) {
+      if (k.replace(/\s+/g, "") === nospace) return v;
+    }
+    return compact;
+  }
+  return n;
+}
+
+function brandKey(brand: string): string {
+  // LADA (ВАЗ) → lada vaz
+  const n = canonicalizeCarToken(brand, "brand");
+  if (n.includes("lada") || n.includes("vaz")) return "lada vaz";
+  if (n.includes("mercedes")) return "mercedes benz";
+  return n;
+}
+
 function ensureIndex() {
   if (cachedByBrand) return;
   const byBrand = new Map<string, CatalogModel[]>();
+  const byNorm = new Map<string, string>();
   for (const row of catalog.models || []) {
     if (!CAR_CLASSES.includes(row.default_class as CarClass)) continue;
     const list = byBrand.get(row.brand) || [];
     list.push(row);
     byBrand.set(row.brand, list);
+    byNorm.set(brandKey(row.brand), row.brand);
+    // also index bare latin token
+    byNorm.set(canonicalizeCarToken(row.brand, "brand"), row.brand);
   }
   for (const [, list] of byBrand) {
     list.sort((a, b) => a.model.localeCompare(b.model, "ru"));
   }
   cachedByBrand = byBrand;
   cachedBrands = [...byBrand.keys()].sort((a, b) => a.localeCompare(b, "ru"));
+  brandByNorm = byNorm;
 }
 
 export function catalogMeta(): {
@@ -80,36 +217,75 @@ export function listCatalogBrands(): string[] {
   return cachedBrands || [];
 }
 
+function resolveCanonicalBrand(query: string): string | null {
+  ensureIndex();
+  const key = brandKey(query);
+  if (brandByNorm?.has(key)) return brandByNorm.get(key)!;
+  // fuzzy: catalog brand whose key equals / starts with
+  for (const brand of cachedBrands || []) {
+    if (brandKey(brand) === key) return brand;
+  }
+  return null;
+}
+
 export function searchCatalogBrands(query: string, limit = 12): string[] {
   ensureIndex();
-  const q = normalizeCarToken(query);
-  if (!q) return (cachedBrands || []).slice(0, limit);
+  const qRaw = normalizeCarToken(query);
+  if (!qRaw) return (cachedBrands || []).slice(0, limit);
+
+  // «Киа Рио» / «Kia Rio» — берём только марку (первый токен / до модели)
+  const parts = qRaw.split(" ");
+  const brandQuery = parts.length >= 2 ? parts[0] : qRaw;
+  const q = canonicalizeCarToken(brandQuery, "brand");
+  const qFull = canonicalizeCarToken(qRaw, "brand");
+
+  const exact = resolveCanonicalBrand(brandQuery) || resolveCanonicalBrand(qRaw);
+  if (exact && parts.length >= 2) {
+    // если полный запрос марка+модель — всё равно вернём марку для следующего шага
+    return [exact];
+  }
+
   const scored: Array<{ brand: string; score: number }> = [];
   for (const brand of cachedBrands || []) {
-    const n = normalizeCarToken(brand);
-    if (n === q) scored.push({ brand, score: 0 });
-    else if (n.startsWith(q)) scored.push({ brand, score: 1 });
-    else if (n.includes(q)) scored.push({ brand, score: 2 });
+    const n = brandKey(brand);
+    const plain = canonicalizeCarToken(brand, "brand");
+    if (exact && brand === exact) scored.push({ brand, score: -1 });
+    else if (n === q || plain === q || n === qFull || plain === qFull) scored.push({ brand, score: 0 });
+    else if (n.startsWith(q) || plain.startsWith(q)) scored.push({ brand, score: 1 });
+    else if (n.includes(q) || plain.includes(q)) scored.push({ brand, score: 2 });
   }
   scored.sort((a, b) => a.score - b.score || a.brand.localeCompare(b.brand, "ru"));
-  return scored.slice(0, limit).map((x) => x.brand);
+  const out = scored.slice(0, limit).map((x) => x.brand);
+  if (exact && !out.includes(exact)) out.unshift(exact);
+  return [...new Set(out)].slice(0, limit);
 }
 
 export function listModelsForBrand(brand: string): CatalogModel[] {
   ensureIndex();
-  return cachedByBrand?.get(brand) || [];
+  const canonical = resolveCanonicalBrand(brand) || brand;
+  return cachedByBrand?.get(canonical) || cachedByBrand?.get(brand) || [];
 }
 
 export function searchModelsForBrand(brand: string, query: string, limit = 12): CatalogModel[] {
   const models = listModelsForBrand(brand);
-  const q = normalizeCarToken(query);
+  let q = normalizeCarToken(query);
   if (!q) return models.slice(0, limit);
+
+  // если ввели «Киа Рио» на шаге модели — отбросить марку
+  const brandCanon = brandKey(brand);
+  const parts = q.split(" ");
+  if (parts.length >= 2 && brandKey(parts[0]) === brandCanon) {
+    q = parts.slice(1).join(" ");
+  }
+  const qCanon = canonicalizeCarToken(q, "model");
+
   const scored: Array<{ row: CatalogModel; score: number }> = [];
   for (const row of models) {
-    const n = normalizeCarToken(row.model);
-    if (n === q) scored.push({ row, score: 0 });
-    else if (n.startsWith(q)) scored.push({ row, score: 1 });
-    else if (n.includes(q)) scored.push({ row, score: 2 });
+    const n = canonicalizeCarToken(row.model, "model");
+    const plain = normalizeCarToken(row.model);
+    if (n === qCanon || plain === q || plain === qCanon) scored.push({ row, score: 0 });
+    else if (n.startsWith(qCanon) || plain.startsWith(q)) scored.push({ row, score: 1 });
+    else if (n.includes(qCanon) || plain.includes(q)) scored.push({ row, score: 2 });
   }
   scored.sort((a, b) => a.score - b.score || a.row.model.localeCompare(b.row.model, "ru"));
   return scored.slice(0, limit).map((x) => x.row);
@@ -117,8 +293,61 @@ export function searchModelsForBrand(brand: string, query: string, limit = 12): 
 
 export function findCatalogModel(brand: string, model: string): CatalogModel | null {
   const models = listModelsForBrand(brand);
-  const want = normalizeCarToken(model);
-  return models.find((m) => normalizeCarToken(m.model) === want) || null;
+  const want = canonicalizeCarToken(model, "model");
+  const wantPlain = normalizeCarToken(model);
+  return models.find((m) => {
+    const n = canonicalizeCarToken(m.model, "model");
+    const p = normalizeCarToken(m.model);
+    return n === want || p === wantPlain || n === wantPlain || p === want;
+  }) || null;
+}
+
+/** Разбор «Киа Рио» / «Kia Rio» → модель каталога. */
+export function resolveCatalogQuery(raw: string): CatalogModel | null {
+  const text = normalizeCarToken(raw);
+  if (!text) return null;
+  const parts = text.split(" ");
+  if (parts.length >= 2) {
+    const brandPart = parts[0];
+    const modelPart = parts.slice(1).join(" ");
+    const brands = searchCatalogBrands(brandPart, 3);
+    for (const b of brands) {
+      const hit = findCatalogModel(b, modelPart) ||
+        searchModelsForBrand(b, modelPart, 1)[0] ||
+        null;
+      if (hit) return hit;
+    }
+  }
+  // одна марка без модели — не резолвим класс
+  return null;
+}
+
+/**
+ * Класс для смены/анкеты: каталог марка+модель — источник истины
+ * (Kia Rio → econom). Fleet category — только fallback.
+ */
+export function resolveClassFromCar(
+  brand: string | null | undefined,
+  model: string | null | undefined,
+  fleetCategories?: unknown,
+  pickFleetClass?: (categories: unknown) => CarClass | null,
+): { carClass: CarClass | null; source: "catalog" | "fleet" | null; row: CatalogModel | null } {
+  if (brand && model) {
+    const row = findCatalogModel(brand, model) ||
+      resolveCatalogQuery(`${brand} ${model}`);
+    if (row) {
+      return { carClass: row.default_class, source: "catalog", row };
+    }
+  }
+  if (brand && !model) {
+    const row = resolveCatalogQuery(brand);
+    if (row) return { carClass: row.default_class, source: "catalog", row };
+  }
+  if (pickFleetClass) {
+    const fleet = pickFleetClass(fleetCategories);
+    if (fleet) return { carClass: fleet, source: "fleet", row: null };
+  }
+  return { carClass: null, source: null, row: null };
 }
 
 export function classForYear(row: CatalogModel, year?: number | null): CarClass {
@@ -143,15 +372,14 @@ export async function seedCarCatalog(sb: SupabaseClient): Promise<{ rows: number
   const rows: Record<string, unknown>[] = [];
   const now = new Date().toISOString();
   for (const item of catalog.models || []) {
-    const brandNorm = normalizeCarToken(item.brand);
-    const modelNorm = normalizeCarToken(item.model);
+    const brandNorm = canonicalizeCarToken(item.brand, "brand");
+    const modelNorm = canonicalizeCarToken(item.model, "model");
     if (!brandNorm || !modelNorm) continue;
     const defaultClass = item.default_class as CarClass;
     for (const cls of CAR_CLASSES) {
       const yearFrom = item.classes[cls];
       if (yearFrom == null && cls !== defaultClass) continue;
       if (yearFrom == null && cls === defaultClass) {
-        // default without explicit year still stored
         rows.push({
           brand: item.brand,
           model: item.model,
