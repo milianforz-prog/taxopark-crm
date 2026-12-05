@@ -442,13 +442,19 @@ async function resolveShiftOffer(p: Park, driverId: string): Promise<{
   return resolveShiftOfferForCar(car);
 }
 
-/** Класс смены: каталог марка/модель (Kia Rio → econom), не max(Fleet category). */
+/** Класс смены/кабинета: только каталог марка/модель (Kia Rio → econom). */
 async function resolveShiftOfferForCar(car: FleetCar): Promise<{
-  carClass: CarClass | null; price: number | null; label: string; car: FleetCar;
+  carClass: CarClass | null; price: number | null; label: string; car: FleetCar; source: string | null;
 }> {
-  const resolved = resolveClassFromCar(car.brand, car.model, car.category, pickCarClass);
+  const resolved = resolveClassFromCar(
+    car.brand,
+    car.model,
+    undefined,
+    undefined,
+    [car.brand, car.model].filter(Boolean).join(" "),
+  );
   if (!resolved.carClass) {
-    return { carClass: null, price: null, label: "класс авто не определён", car };
+    return { carClass: null, price: null, label: "класс авто не определён", car, source: null };
   }
   const price = await classShiftPrice(resolved.carClass);
   return {
@@ -456,7 +462,75 @@ async function resolveShiftOfferForCar(car: FleetCar): Promise<{
     price,
     label: CAR_CLASS_LABEL[resolved.carClass],
     car,
+    source: resolved.source,
   };
+}
+
+/** Класс для кабинета: Fleet-авто → каталог; иначе CRM brand/model/car. Без Fleet category. */
+async function resolveDriverDisplayClass(
+  p: Park,
+  d: Driver,
+): Promise<{
+  carClass: CarClass | null;
+  label: string;
+  car: FleetCar | null;
+  source: string | null;
+}> {
+  const bound = await driverBoundCar(p, d.id);
+  if (bound) {
+    const offer = await resolveShiftOfferForCar(bound);
+    if (offer.carClass) {
+      // перезаписать CRM, если раньше лежал business из Fleet
+      try {
+        await sb.from("drivers").update({
+          car_brand: bound.brand || d.car_brand || null,
+          car_model: bound.model || d.car_model || null,
+          car: [bound.brand, bound.model].filter(Boolean).join(" ") || d.car,
+          car_number: bound.number || d.car_number,
+          car_class: offer.carClass,
+          car_class_source: "catalog",
+          updated_at: new Date().toISOString(),
+        }).eq("id", d.id);
+      } catch (e) {
+        console.error("persist catalog class:", e);
+      }
+      return {
+        carClass: offer.carClass,
+        label: offer.label,
+        car: bound,
+        source: "catalog",
+      };
+    }
+  }
+  const fromCrm = resolveClassFromCar(
+    d.car_brand,
+    d.car_model,
+    undefined,
+    undefined,
+    d.car,
+  );
+  if (fromCrm.carClass) {
+    if (d.car_class !== fromCrm.carClass || d.car_class_source !== "catalog") {
+      try {
+        await sb.from("drivers").update({
+          car_class: fromCrm.carClass,
+          car_class_source: "catalog",
+          car_brand: fromCrm.row?.brand || d.car_brand,
+          car_model: fromCrm.row?.model || d.car_model,
+          updated_at: new Date().toISOString(),
+        }).eq("id", d.id);
+      } catch (e) {
+        console.error("persist crm catalog class:", e);
+      }
+    }
+    return {
+      carClass: fromCrm.carClass,
+      label: CAR_CLASS_LABEL[fromCrm.carClass],
+      car: bound,
+      source: "catalog",
+    };
+  }
+  return { carClass: null, label: "класс авто не определён", car: bound, source: null };
 }
 
 async function shiftCarPickScreen(p: Park, d: Driver): Promise<[string, Btn[][]]> {
@@ -568,24 +642,32 @@ async function getDialog(tgId: number): Promise<{ step: string; payload: Record<
 // ---------- экраны ----------
 
 async function cabinet(p: Park, d: Driver, link: Link): Promise<[string, Btn[][]]> {
-  const [shift, offer, contract, vpn] = await Promise.all([
-    activeShift(d.id), resolveShiftOffer(p, d.id), getContract(d.id), getVpn(d.id),
+  const [shift, display, contract, vpn] = await Promise.all([
+    activeShift(d.id), resolveDriverDisplayClass(p, d), getContract(d.id), getVpn(d.id),
   ]);
+  // цена смены — тем же каталожным классом, что и в шапке кабинета
+  const offer = display.car
+    ? await resolveShiftOfferForCar(display.car)
+    : {
+      carClass: display.carClass,
+      price: display.carClass ? await classShiftPrice(display.carClass) : null,
+      label: display.label,
+      car: null as FleetCar | null,
+      source: display.source,
+    };
   const ok = unlocked(link, contract);
+  const carTitle = display.car
+    ? carLabel(display.car)
+    : [[d.car_brand, d.car_model].filter(Boolean).join(" ") || d.car, d.car_number]
+      .filter(Boolean).join(" · ") || "—";
   const lines = [
     `🚕 <b>Интерсити 2</b>`,
     `👤 <b>${esc(fullName(d))}</b>`,
     "",
     `${d.balance < 0 ? "🔴" : "🟢"} Баланс: <b>${money(d.balance)}</b>`,
-    `🚗 ${esc([
-      [d.car_brand, d.car_model].filter(Boolean).join(" ") || d.car,
-      d.car_number,
-    ].filter(Boolean).join(" · ") || "—")}`,
-    offer.carClass
-      ? `🏷 Класс: <b>${esc(offer.label)}</b>`
-      : d.car_class && CAR_CLASSES.includes(d.car_class as CarClass)
-      ? `🏷 Класс: <b>${esc(formatCatalogClass(d.car_class as CarClass))}</b>` +
-        (d.car_class_source ? ` · ${esc(d.car_class_source)}` : "")
+    `🚗 ${esc(carTitle)}`,
+    display.carClass
+      ? `🏷 Класс: <b>${esc(display.label)}</b>`
       : "🏷 Класс авто: не определён",
     `📍 Сейчас: ${STATUS[d.current_status || "offline"] || STATUS.offline}`,
     "",
@@ -825,7 +907,11 @@ async function refreshOnlineFromFleet(p: Park): Promise<OnlineLiveMeta> {
       const carBrand = car.brand ? String(car.brand) : null;
       const carModel = car.model ? String(car.model) : null;
       const resolved = resolveClassFromCar(
-        carBrand, carModel, car.category ?? car.categories, pickCarClass,
+        carBrand,
+        carModel,
+        undefined,
+        undefined,
+        [carBrand, carModel].filter(Boolean).join(" "),
       );
       const row: OnlineDriverRow = {
         id: String(dp.id),
@@ -920,7 +1006,11 @@ async function syncParkDriversFromFleet(p: Park): Promise<{
       const carBrand = car.brand ? String(car.brand) : null;
       const carModel = car.model ? String(car.model) : null;
       const resolved = resolveClassFromCar(
-        carBrand, carModel, car.category ?? car.categories, pickCarClass,
+        carBrand,
+        carModel,
+        undefined,
+        undefined,
+        [carBrand, carModel].filter(Boolean).join(" "),
       );
       rows.push({
         id: dp.id,
@@ -1954,7 +2044,9 @@ async function onMessage(msg: any) {
       }
       await clearDialog(tgId);
       const kb: Btn[][] = cars.map((c) => {
-        const offerClass = resolveClassFromCar(c.brand, c.model, c.category, pickCarClass).carClass;
+        const offerClass = resolveClassFromCar(
+          c.brand, c.model, undefined, undefined, carLabel(c),
+        ).carClass;
         const label = offerClass ? CAR_CLASS_LABEL[offerClass] : "?";
         return [btn(`${carLabel(c).slice(0, 48)} · ${label}`, `BC|${c.id}`)];
       });
@@ -2320,7 +2412,7 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
         `🔄 Синк из Fleet: загружено <b>${result.count}</b> (это «всего» в CRM, включая уволенных).\n` +
         `🟢 На линии: <b>${result.online}</b> ` +
         `(своб. ${result.byStatus.free} · занят ${result.byStatus.busy} · заказ ${result.byStatus.in_order}).\n` +
-        `🏷 Класс авто: из Fleet <code>category</code> → car_class (эконом…ультима).\n` +
+        `🏷 Класс авто: из каталога марка/модель (не Fleet category).\n` +
         `📚 Классификатор СПб: ${catMeta.models} моделей` +
         (catalogRows ? ` · seed ${catalogRows} строк` : " · уже в БД") + ".\n" +
         `Списание идёт только с <b>активных</b> (не fired).\n` +
