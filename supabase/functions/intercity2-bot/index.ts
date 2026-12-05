@@ -51,6 +51,12 @@ import {
   type EmploymentType,
   type TaxSystem,
 } from "./park_add.ts";
+import {
+  issueOtp,
+  smsConfigured,
+  verifyOtp,
+  type OtpPurpose,
+} from "./sms_otp.ts";
 
 const FLEET = "https://fleet-api.taxi.yandex.net";
 const MIN_DAYS = 6;
@@ -166,11 +172,18 @@ const MAIN_KB_WITH_ADMIN = {
 function driverKb(isStaffMember: boolean) {
   return isStaffMember ? MAIN_KB_WITH_ADMIN : MAIN_KB;
 }
+/** Контакт TG — только для whitelist сотрудников / «Мой налог», не для Яндекс Про. */
 const PHONE_KB = {
   keyboard: [[{ text: "📱 Отправить номер телефона", request_contact: true }]],
   resize_keyboard: true,
   one_time_keyboard: true,
 };
+
+function otpResendKb(purpose: OtpPurpose): { inline_keyboard: Btn[][] } {
+  return {
+    inline_keyboard: [[btn("🔄 Отправить код ещё раз", `OTP|${purpose}`)]],
+  };
+}
 
 const esc = (s: unknown) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const money = (x: number) => (x < 0 ? "−" : "") + Math.abs(Math.round(x)).toLocaleString("ru-RU").replace(/,/g, " ") + " ₽";
@@ -450,8 +463,8 @@ function pathChoiceText(name: string): [string, Btn[][]] {
     "",
     "Выберите, как продолжить:",
     "",
-    "• <b>Новый водитель</b> — анкета → заявка сотрудникам → в парк после подтверждения. Договор можно позже.",
-    "• <b>Уже работаю</b> — телефон из Яндекс Про → кабинет смены и VPN",
+    "• <b>Новый водитель</b> — анкета → SMS-код на телефон Яндекс Про → заявка → в парк после подтверждения.",
+    "• <b>Уже работаю</b> — телефон Яндекс Про текстом → SMS-код → кабинет смены и VPN",
   ].join("\n");
   const kb: Btn[][] = [
     [btn("🆕 Новый водитель", "P|new")],
@@ -1072,10 +1085,10 @@ async function beginExistingDriver(chat: number, tgId: number) {
   await setDialog(tgId, "exist_yandex_phone", {});
   await send(chat,
     "✅ <b>Уже работаю</b>\n\n" +
-    "Введите <b>номер телефона из Яндекс Про</b> текстом (можно +7…).\n" +
+    "Введите <b>номер телефона из Яндекс Про</b> текстом (+7… / 8…).\n" +
     "Telegram может быть на другом номере — это нормально.\n" +
-    "Или нажмите кнопку контакта, если номер совпадает.",
-    PHONE_KB);
+    "На этот номер придёт SMS с кодом подтверждения.",
+    { remove_keyboard: true });
 }
 
 async function finishParkAddAndOpenCabinet(
@@ -1113,8 +1126,16 @@ async function askYandexPhone(chat: number) {
   await send(chat,
     "Введите <b>номер телефона из Яндекс Про</b> текстом (+7… / 8…).\n" +
     "Если Telegram на другом номере — это нормально.\n" +
-    "Можно также нажать кнопку контакта, если номер совпадает с Про.",
-    PHONE_KB);
+    "На этот номер придёт SMS с кодом подтверждения.",
+    { remove_keyboard: true });
+}
+
+async function askOtpCode(chat: number, phone: string, purpose: OtpPurpose) {
+  const masked = phone.length >= 4 ? `***${phone.slice(-4)}` : phone;
+  await send(chat,
+    `📨 На номер <b>${esc(masked)}</b> отправили SMS с <b>4-значным</b> кодом.\n` +
+    "Введите код из сообщения:",
+    otpResendKb(purpose));
 }
 
 async function askEmploymentType(chat: number) {
@@ -1132,19 +1153,51 @@ async function askEmploymentType(chat: number) {
     });
 }
 
+/** После ручного ввода телефона Яндекс Про — шлём SMS-код, не шарим контакт TG. */
 async function handleYandexPhoneInput(
   chat: number,
   tgId: number,
   rawPhone: string,
   existingPath: boolean,
-  staffByPhone: Staff | null,
+  _staffByPhone: Staff | null,
   p: Park | null,
 ) {
   if (!p) return send(chat, "Парк «Интерсити 2» не настроен.");
   const phone = toFleetPhone(rawPhone);
   if (!phone) {
-    return send(chat, "Не понял номер. Введите ещё раз, например <code>+79991234567</code>.", PHONE_KB);
+    return send(chat, "Не понял номер. Введите ещё раз, например <code>+79991234567</code>.");
   }
+  if (!smsConfigured()) {
+    return send(chat,
+      "⚠️ SMS-подтверждение не настроено (нет <code>SMS_RU_API_ID</code>).\n" +
+      "Администратору: добавьте secret в Edge Function и передеплойте.");
+  }
+
+  const purpose: OtpPurpose = existingPath ? "exist_yandex" : "new_yandex";
+  const dialog = await getDialog(tgId);
+  const payload = { ...(dialog?.payload || {}), yandex_phone: phone, otp_purpose: purpose };
+  const issued = await issueOtp(sb, tgId, phone, purpose);
+  if (!issued.ok) {
+    await setDialog(tgId, existingPath ? "exist_yandex_phone" : "new_yandex_phone", payload);
+    return send(chat, `❌ ${issued.error}`);
+  }
+  await setDialog(tgId, existingPath ? "exist_otp_code" : "new_otp_code", {
+    ...payload,
+    yandex_phone: issued.phone,
+    otp_id: issued.otpId,
+  });
+  return askOtpCode(chat, issued.phone, purpose);
+}
+
+async function completeYandexPhoneAfterOtp(
+  chat: number,
+  tgId: number,
+  phone: string,
+  existingPath: boolean,
+  staffByPhone: Staff | null,
+  p: Park | null,
+) {
+  if (!p) return send(chat, "Парк «Интерсити 2» не настроен.");
 
   if (existingPath) {
     const existing = await findInParkByPhone(sb, phone);
@@ -1169,13 +1222,12 @@ async function handleYandexPhoneInput(
       await send(chat, "✅ Вход сотрудника (водитель в парке не найден).", staffKeyboard(false));
       return openStaffHome(chat, staffByPhone, false);
     }
+    await setDialog(tgId, "exist_yandex_phone", {});
     return send(chat,
       `😔 Номер <b>${esc(phone)}</b> не найден в «Интерсити 2».\n` +
-      "Проверьте номер в Яндекс Про или /start → «🆕 Новый водитель».",
-      PHONE_KB);
+      "Проверьте номер в Яндекс Про или /start → «🆕 Новый водитель».");
   }
 
-  // новый: телефон Про после сбора остальных полей
   const dialog = await getDialog(tgId);
   const payload = { ...(dialog?.payload || {}), yandex_phone: phone };
   const already = await findInParkByPhone(sb, phone);
@@ -1198,9 +1250,25 @@ async function handleYandexPhoneInput(
     return;
   }
   await setDialog(tgId, "new_vu", payload);
-  await send(chat, "✅ Телефон Яндекс Про принят.\n\nВведите <b>номер водительского удостоверения</b>:", {
+  await send(chat, "✅ Телефон Яндекс Про подтверждён.\n\nВведите <b>номер водительского удостоверения</b>:", {
     remove_keyboard: true,
   });
+}
+
+async function handleOtpCodeInput(
+  chat: number,
+  tgId: number,
+  rawCode: string,
+  existingPath: boolean,
+  staffByPhone: Staff | null,
+  p: Park | null,
+) {
+  const purpose: OtpPurpose = existingPath ? "exist_yandex" : "new_yandex";
+  const result = await verifyOtp(sb, tgId, purpose, rawCode);
+  if (!result.ok) {
+    return send(chat, `❌ ${result.error}`, otpResendKb(purpose));
+  }
+  return completeYandexPhoneAfterOtp(chat, tgId, result.phone, existingPath, staffByPhone, p);
 }
 
 async function openStaffHome(chat: number, staff: Staff, alsoDriver: boolean) {
@@ -1273,9 +1341,14 @@ async function onMessage(msg: any) {
     const dialog = await getDialog(tgId);
     const step = dialog?.step || "";
 
-    // контакт как телефон Яндекс Про (новый или уже работаю)
-    if (step === "new_yandex_phone" || step === "exist_yandex_phone" || step === "exist_wait_phone") {
-      return handleYandexPhoneInput(chat, tgId, phone, step.startsWith("exist"), staffByPhone, p);
+    // Яндекс Про — только ручной ввод + SMS; контакт TG не принимаем
+    if (
+      step === "new_yandex_phone" || step === "exist_yandex_phone" || step === "exist_wait_phone" ||
+      step === "new_otp_code" || step === "exist_otp_code"
+    ) {
+      return send(chat,
+        "Номер Яндекс Про введите <b>текстом</b> (не кнопкой контакта) — на него придёт SMS-код.",
+        { remove_keyboard: true });
     }
     if (step === "new_self_phone") {
       const fleet = toFleetPhone(phone);
@@ -1322,10 +1395,14 @@ async function onMessage(msg: any) {
     return askPhone(chat);
   }
 
-  // --- уже работаю: телефон Яндекс Про текстом ---
+  // --- уже работаю: телефон Яндекс Про текстом + OTP ---
   if (dialog?.step === "exist_yandex_phone" && msg.text && !msg.text.startsWith("/")) {
     const p = await park();
     return handleYandexPhoneInput(chat, tgId, String(msg.text), true, staff, p);
+  }
+  if (dialog?.step === "exist_otp_code" && msg.text && !msg.text.startsWith("/")) {
+    const p = await park();
+    return handleOtpCodeInput(chat, tgId, String(msg.text), true, staff, p);
   }
 
   // --- онбординг нового водителя ---
@@ -1363,6 +1440,9 @@ async function onMessage(msg: any) {
     }
     if (dialog.step === "new_yandex_phone") {
       return handleYandexPhoneInput(chat, tgId, String(msg.text), false, staff, p);
+    }
+    if (dialog.step === "new_otp_code") {
+      return handleOtpCodeInput(chat, tgId, String(msg.text), false, staff, p);
     }
     if (dialog.step === "new_vu") {
       payload.license_number = String(msg.text).trim();
@@ -1439,6 +1519,10 @@ async function onMessage(msg: any) {
       if (dialog.step === "new_fio") return beginNewDriver(chat, tgId);
       if (dialog.step === "exist_yandex_phone" || dialog.step === "exist_wait_phone") {
         return beginExistingDriver(chat, tgId);
+      }
+      if (dialog.step === "exist_otp_code" || dialog.step === "new_otp_code") {
+        return send(chat, "Введите 4-значный код из SMS или нажмите «Отправить код ещё раз».",
+          otpResendKb(dialog.step.startsWith("exist") ? "exist_yandex" : "new_yandex"));
       }
       return send(chat, "Продолжите ввод или нажмите /start.");
     }
@@ -1997,6 +2081,37 @@ async function onCallback(cq: any) {
       data === "ST" || data.startsWith("STA") || data.startsWith("STR")) {
     if (!staff) return answer(cq.id, "Нет доступа сотрудника", true);
     return onStaffCallback(cq, staff, !!linked);
+  }
+
+  // повторная отправка SMS-кода
+  if (data.startsWith("OTP|")) {
+    const purpose = data.slice(4) as OtpPurpose;
+    if (purpose !== "new_yandex" && purpose !== "exist_yandex") {
+      return answer(cq.id, "Неизвестно", true);
+    }
+    const dialog = await getDialog(cq.from.id);
+    const expectStep = purpose === "exist_yandex" ? "exist_otp_code" : "new_otp_code";
+    const phoneStep = purpose === "exist_yandex" ? "exist_yandex_phone" : "new_yandex_phone";
+    if (!dialog || (dialog.step !== expectStep && dialog.step !== phoneStep)) {
+      return answer(cq.id, "Сначала введите номер", true);
+    }
+    const phone = String(dialog.payload.yandex_phone || "");
+    if (!phone) {
+      await setDialog(cq.from.id, phoneStep, dialog.payload);
+      await answer(cq.id, "Сначала номер");
+      return askYandexPhone(chat);
+    }
+    const issued = await issueOtp(sb, cq.from.id, phone, purpose);
+    if (!issued.ok) {
+      return answer(cq.id, issued.error.replace(/<[^>]+>/g, ""), true);
+    }
+    await setDialog(cq.from.id, expectStep, {
+      ...dialog.payload,
+      yandex_phone: issued.phone,
+      otp_id: issued.otpId,
+    });
+    await answer(cq.id, "Код отправлен");
+    return askOtpCode(chat, issued.phone, purpose);
   }
 
   // город регистрации нового водителя

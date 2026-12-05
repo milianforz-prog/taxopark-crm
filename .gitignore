@@ -11,3 +11,4 @@ bot_state.json
 __pycache__/
 node_modules/
 dist/
+supabase/.temp/
