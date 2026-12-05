@@ -66,11 +66,9 @@ import {
   catalogMeta,
   classForYear,
   formatCatalogClass,
+  listCatalogBrands,
   listModelsForBrand,
-  resolveCatalogQuery,
   resolveClassFromCar,
-  searchCatalogBrands,
-  searchModelsForBrand,
   seedCarCatalog,
 } from "./car_catalog.ts";
 
@@ -104,7 +102,22 @@ type Driver = {
   car_class?: string | null; car_class_source?: string | null;
 };
 
+const BRAND_PAGE = 10;
 const MODEL_PAGE = 8;
+
+function catalogBrandLetters(): string[] {
+  const set = new Set<string>();
+  for (const b of listCatalogBrands()) {
+    const ch = String(b || "").trim().charAt(0).toUpperCase();
+    if (ch) set.add(ch);
+  }
+  return [...set].sort((a, b) => a.localeCompare(b, "en"));
+}
+
+function brandsForLetter(letter: string): string[] {
+  const L = String(letter || "").toUpperCase();
+  return listCatalogBrands().filter((b) => b.charAt(0).toUpperCase() === L);
+}
 type Shift = {
   id: string; price: number; status: string; started_at: string; min_end_at: string;
   last_charged_at: string | null; next_charge_at: string | null; charge_count: number;
@@ -1540,28 +1553,61 @@ async function completeYandexPhoneAfterOtp(
     await send(chat, text, { inline_keyboard: kb });
     return;
   }
-  await setDialog(tgId, "new_car_brand", payload);
-  return askCarBrand(chat);
+  await setDialog(tgId, "new_car_letter", payload);
+  return askCarLetter(chat);
 }
 
-async function askCarBrand(chat: number) {
+/** Шаг 1: буква марки из полного каталога СПб (без текстового ввода). */
+async function askCarLetter(chat: number) {
   const meta = catalogMeta();
-  await send(chat,
-    "✅ Телефон Яндекс Про подтверждён.\n\n" +
-    "🚗 Укажите <b>марку автомобиля</b> (как в ПТС / классификаторе Яндекс Про).\n" +
-    `Каталог: СПб · ${meta.brands} марок · ${meta.models} моделей` +
-    (meta.pageUpdated ? ` · обновлён ${esc(meta.pageUpdated)}` : "") +
-    ".\n\nВведите марку (<code>Киа</code>/<code>Kia</code>) или сразу марку и модель: <code>Киа Рио</code>:",
-    { remove_keyboard: true });
+  const letters = catalogBrandLetters();
+  const lines = [
+    "✅ Телефон Яндекс Про подтверждён.",
+    "",
+    "🚗 Выберите <b>марку</b> из классификатора Яндекс Про (СПб).",
+    `Каталог: <b>${meta.brands}</b> марок · <b>${meta.models}</b> моделей` +
+      (meta.pageUpdated ? ` · обновлён ${esc(meta.pageUpdated)}` : "") + ".",
+    "",
+    "Сначала буква марки:",
+  ];
+  const kb: Btn[][] = [];
+  for (let i = 0; i < letters.length; i += 6) {
+    kb.push(letters.slice(i, i + 6).map((L) => btn(L, `NCLT|${L}`)));
+  }
+  await send(chat, lines.join("\n"), { inline_keyboard: kb, remove_keyboard: true });
 }
 
+/** Шаг 2: марки на выбранную букву, пагинация. */
+async function askCarBrand(chat: number, letter: string, page = 0) {
+  const brands = brandsForLetter(letter);
+  const from = page * BRAND_PAGE;
+  const slice = brands.slice(from, from + BRAND_PAGE);
+  const totalPages = Math.max(1, Math.ceil(brands.length / BRAND_PAGE) || 1);
+  const lines = [
+    `🚗 Марки на «<b>${esc(letter)}</b>» · стр. ${page + 1}/${totalPages} · ${brands.length} шт.`,
+    "Выберите марку кнопкой (текст не нужен):",
+  ];
+  const kb: Btn[][] = [];
+  for (let i = 0; i < slice.length; i++) {
+    kb.push([btn(slice[i].slice(0, 64), `NCB|${letter}|${from + i}`)]);
+  }
+  const nav: Btn[] = [];
+  if (page > 0) nav.push(btn("⬅️", `NCBL|${letter}|${page - 1}`));
+  if (from + BRAND_PAGE < brands.length) nav.push(btn("➡️", `NCBL|${letter}|${page + 1}`));
+  if (nav.length) kb.push(nav);
+  kb.push([btn("↩️ К буквам", "NCBR")]);
+  await send(chat, lines.join("\n"), { inline_keyboard: kb });
+}
+
+/** Шаг 3: все модели марки, пагинация + класс на кнопке. */
 async function askCarModel(chat: number, brand: string, page = 0) {
   const models = listModelsForBrand(brand);
   const from = page * MODEL_PAGE;
   const slice = models.slice(from, from + MODEL_PAGE);
+  const totalPages = Math.max(1, Math.ceil(models.length / MODEL_PAGE));
   const lines = [
-    `🚗 Марка: <b>${esc(brand)}</b>`,
-    "Введите <b>модель</b> текстом или выберите кнопку:",
+    `🚗 Марка: <b>${esc(brand)}</b> · стр. ${page + 1}/${totalPages} · ${models.length} моделей`,
+    "Выберите <b>модель</b> кнопкой (класс из классификатора):",
   ];
   const kb: Btn[][] = [];
   slice.forEach((m, i) => {
@@ -1573,7 +1619,7 @@ async function askCarModel(chat: number, brand: string, page = 0) {
   if (page > 0) nav.push(btn("⬅️", `NCML|${page - 1}`));
   if (from + MODEL_PAGE < models.length) nav.push(btn("➡️", `NCML|${page + 1}`));
   if (nav.length) kb.push(nav);
-  kb.push([btn("↩️ Другая марка", "NCBR")]);
+  kb.push([btn("↩️ К маркам", "NCBR")]);
   await send(chat, lines.join("\n"), { inline_keyboard: kb });
 }
 
@@ -1791,61 +1837,26 @@ async function onMessage(msg: any) {
     if (dialog.step === "new_otp_code") {
       return handleOtpCodeInput(chat, tgId, String(msg.text), false, staff, p);
     }
+    if (dialog.step === "new_car_letter") {
+      await send(chat, "Выберите букву марки <b>кнопкой</b> ниже (ввод текстом отключён).");
+      await setDialog(tgId, "new_car_letter", payload);
+      return askCarLetter(chat);
+    }
     if (dialog.step === "new_car_brand") {
-      const raw = String(msg.text).trim();
-      // «Киа Рио» / «Kia Rio» сразу → класс
-      const combined = resolveCatalogQuery(raw);
-      if (combined) {
-        payload.car_brand = combined.brand;
-        payload.car_model = combined.model;
-        payload.car_class = classForYear(combined);
-        return beginVuAfterCar(chat, tgId, payload);
-      }
-      const matches = searchCatalogBrands(raw, 10);
-      if (!matches.length) {
-        return send(chat,
-          "Марку не нашли в классификаторе СПб. Можно кириллицей: <code>Киа</code>, <code>Тойота</code> " +
-          "или латиницей: <code>Kia</code>, <code>Toyota</code>. Либо сразу <code>Киа Рио</code>:");
-      }
-      if (matches.length === 1) {
-        payload.car_brand = matches[0];
-        payload.brand_choices = matches;
-        payload.model_choices = listModelsForBrand(matches[0]);
-        await setDialog(tgId, "new_car_model", payload);
-        return askCarModel(chat, matches[0], 0);
-      }
-      payload.brand_choices = matches;
+      const letter = String(payload.car_letter || "A");
+      await send(chat, "Выберите марку <b>кнопкой</b> из списка (текст не принимается).");
       await setDialog(tgId, "new_car_brand", payload);
-      const kb: Btn[][] = matches.map((b, i) => [btn(b.slice(0, 64), `NCB|${i}`)]);
-      return send(chat, "Выберите марку:", { inline_keyboard: kb });
+      return askCarBrand(chat, letter, Number(payload.brand_page) || 0);
     }
     if (dialog.step === "new_car_model") {
       const brand = String(payload.car_brand || "");
       if (!brand) {
-        await setDialog(tgId, "new_car_brand", payload);
-        return askCarBrand(chat);
+        await setDialog(tgId, "new_car_letter", payload);
+        return askCarLetter(chat);
       }
-      const matches = searchModelsForBrand(brand, String(msg.text), 10);
-      if (!matches.length) {
-        return send(chat,
-          `Модель не найдена для <b>${esc(brand)}</b>. Введите ещё раз или выберите кнопку выше.`);
-      }
-      if (matches.length === 1) {
-        const row = matches[0];
-        payload.car_brand = row.brand;
-        payload.car_model = row.model;
-        payload.car_class = classForYear(row);
-        payload.model_choices = matches;
-        return beginVuAfterCar(chat, tgId, payload);
-      }
-      payload.model_choices = matches;
+      await send(chat, "Выберите модель <b>кнопкой</b> из списка (текст не принимается).");
       await setDialog(tgId, "new_car_model", payload);
-      const kb: Btn[][] = matches.map((m, i) => [btn(
-        `${m.model} · ${formatCatalogClass(m.default_class)}`.slice(0, 64),
-        `NCM|${i}`,
-      )]);
-      kb.push([btn("↩️ Другая марка", "NCBR")]);
-      return send(chat, "Уточните модель:", { inline_keyboard: kb });
+      return askCarModel(chat, brand, Number(payload.model_page) || 0);
     }
     if (dialog.step === "new_vu") {
       payload.license_number = String(msg.text).trim();
@@ -2569,10 +2580,10 @@ async function onCallback(cq: any) {
     return askOtpCode(chat, issued.phone, purpose);
   }
 
-  // выбор марки/модели из классификатора
+  // выбор авто из каталога: буква → марка → модель (только кнопки)
   if (data === "NCBR") {
     const dialog = await getDialog(cq.from.id);
-    if (!dialog || (dialog.step !== "new_car_model" && dialog.step !== "new_car_brand")) {
+    if (!dialog || !String(dialog.step || "").startsWith("new_car")) {
       return answer(cq.id, "Начните с /start", true);
     }
     await answer(cq.id);
@@ -2580,26 +2591,56 @@ async function onCallback(cq: any) {
     delete payload.car_brand;
     delete payload.car_model;
     delete payload.car_class;
+    delete payload.car_letter;
+    delete payload.brand_page;
+    delete payload.model_page;
     delete payload.model_choices;
     delete payload.brand_choices;
+    await setDialog(cq.from.id, "new_car_letter", payload);
+    return askCarLetter(chat);
+  }
+  if (data.startsWith("NCLT|")) {
+    const dialog = await getDialog(cq.from.id);
+    if (!dialog || (dialog.step !== "new_car_letter" && dialog.step !== "new_car_brand")) {
+      return answer(cq.id, "Начните с /start", true);
+    }
+    const letter = data.slice(5).slice(0, 1).toUpperCase();
+    if (!letter) return answer(cq.id, "Буква?", true);
+    await answer(cq.id, letter);
+    const payload = { ...dialog.payload, car_letter: letter, brand_page: 0 };
     await setDialog(cq.from.id, "new_car_brand", payload);
-    return askCarBrand(chat);
+    return askCarBrand(chat, letter, 0);
+  }
+  if (data.startsWith("NCBL|")) {
+    const dialog = await getDialog(cq.from.id);
+    if (!dialog || dialog.step !== "new_car_brand") {
+      return answer(cq.id, "Начните с /start", true);
+    }
+    const parts = data.split("|");
+    const letter = String(parts[1] || dialog.payload.car_letter || "A").toUpperCase();
+    const page = Math.max(0, Number(parts[2]) || 0);
+    await answer(cq.id);
+    const payload = { ...dialog.payload, car_letter: letter, brand_page: page };
+    await setDialog(cq.from.id, "new_car_brand", payload);
+    return askCarBrand(chat, letter, page);
   }
   if (data.startsWith("NCB|")) {
     const dialog = await getDialog(cq.from.id);
     if (!dialog || dialog.step !== "new_car_brand") {
       return answer(cq.id, "Начните с /start", true);
     }
-    const idx = Number(data.slice(4));
-    const choices = Array.isArray(dialog.payload.brand_choices)
-      ? dialog.payload.brand_choices as string[]
-      : [];
-    const brand = choices[idx];
+    const parts = data.split("|");
+    const letter = String(parts[1] || dialog.payload.car_letter || "").toUpperCase();
+    const idx = Number(parts[2]);
+    const brands = brandsForLetter(letter);
+    const brand = brands[idx];
     if (!brand) return answer(cq.id, "Марка не найдена", true);
     await answer(cq.id, brand);
     const payload = {
       ...dialog.payload,
+      car_letter: letter,
       car_brand: brand,
+      model_page: 0,
       model_choices: listModelsForBrand(brand),
     };
     await setDialog(cq.from.id, "new_car_model", payload);
@@ -2616,6 +2657,7 @@ async function onCallback(cq: any) {
     await answer(cq.id);
     const payload = {
       ...dialog.payload,
+      model_page: page,
       model_choices: listModelsForBrand(brand),
     };
     await setDialog(cq.from.id, "new_car_model", payload);
@@ -2628,12 +2670,10 @@ async function onCallback(cq: any) {
     }
     const brand = String(dialog.payload.car_brand || "");
     const idx = Number(data.slice(4));
-    const choices = Array.isArray(dialog.payload.model_choices)
-      ? dialog.payload.model_choices as ReturnType<typeof listModelsForBrand>
-      : listModelsForBrand(brand);
+    const choices = listModelsForBrand(brand);
     const row = choices[idx];
     if (!row) return answer(cq.id, "Модель не найдена", true);
-    await answer(cq.id, row.model);
+    await answer(cq.id, `${row.brand} ${row.model}`);
     const payload = {
       ...dialog.payload,
       car_brand: row.brand,
