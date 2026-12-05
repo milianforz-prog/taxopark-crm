@@ -39,6 +39,12 @@ export function smsConfigured(): boolean {
   return !!apiId();
 }
 
+/** Temporary kill-switch: SMS_AUTH_DISABLED=1|true|yes|on — skip OTP gate (login → cabinet without SMS). */
+export function smsAuthDisabled(): boolean {
+  const raw = (Deno.env.get("SMS_AUTH_DISABLED") || "").trim().toLowerCase();
+  return raw === "1" || raw === "true" || raw === "yes" || raw === "on";
+}
+
 /** 4 digits, cryptographically random. */
 export function generateOtpCode(): string {
   const buf = new Uint32Array(1);
