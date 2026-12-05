@@ -72,6 +72,22 @@ export async function listWorkRules(p: Park): Promise<WorkRule[]> {
   return (data.rules || []) as WorkRule[];
 }
 
+/** Новые водители и режим вне смены / ниже лимита баланса. */
+export const NEW_DRIVER_PARK_PERCENT = 3;
+export const SHIFT_OFF_PARK_PERCENT = 3;
+/** Режим активной смены. */
+export const SHIFT_ON_PARK_PERCENT = 6;
+/** Списания смены могут уводить баланс до этого пола (включительно). */
+export const SHIFT_BALANCE_FLOOR = -8000;
+
+export function canAffordShiftCharge(balance: number, price: number): boolean {
+  return Number(balance) - Number(price) >= SHIFT_BALANCE_FLOOR;
+}
+
+export function isBelowShiftBalanceFloor(balance: number): boolean {
+  return Number(balance) < SHIFT_BALANCE_FLOOR;
+}
+
 /** Из названия условия Fleet («6 смена», «3 проц», «4 ») достаём процент. */
 export function parseWorkRulePercent(name: string): number | null {
   const raw = String(name || "").trim();
@@ -83,18 +99,23 @@ export function parseWorkRulePercent(name: string): number | null {
   return Math.round(n);
 }
 
-/** СПб → 6%, Москва → 8%, другой город → как СПб (6%). */
+/**
+ * Legacy: город → % для старых сценариев.
+ * Новые водители всегда на {@link NEW_DRIVER_PARK_PERCENT} (3%), не через эту функцию.
+ */
 export function parkPercentForCity(city: "spb" | "msk" | "other"): number {
   return city === "msk" ? 8 : 6;
 }
 
 /**
  * Найти условие работы по проценту (6 → «6 смена», 8 → «8 смена», 3 → «3 проц»…).
- * Предпочитаем enabled и имена со «смена» при прочих равных.
+ * `preferShift: true` — предпочитаем имена со «смена» (режим смены 6%).
+ * Иначе — «проц» / без «смена» (3% вне смены).
  */
 export async function resolveWorkRuleByPercent(
   p: Park,
   percent: number,
+  opts?: { preferShift?: boolean },
 ): Promise<{ id: string; name: string; percent: number }> {
   const rules = await listWorkRules(p);
   const matched = rules
@@ -105,13 +126,65 @@ export async function resolveWorkRuleByPercent(
       `В парке нет условия работы на ${percent}% (проверьте названия в Диспетчерской)`,
     );
   }
+  const preferShift = opts?.preferShift === true;
   matched.sort((a, b) => {
-    const score = (r: typeof matched[number]) =>
-      (r.is_enabled === false ? 0 : 2) + (/смена/i.test(String(r.name || "")) ? 1 : 0);
+    const score = (r: typeof matched[number]) => {
+      const name = String(r.name || "");
+      let s = r.is_enabled === false ? 0 : 2;
+      if (preferShift) {
+        s += /смена/i.test(name) ? 2 : 0;
+      } else {
+        s += /проц/i.test(name) ? 2 : 0;
+        s += /смена/i.test(name) ? 0 : 1;
+      }
+      return s;
+    };
     return score(b) - score(a);
   });
   const best = matched[0];
   return { id: best.id, name: String(best.name || ""), percent };
+}
+
+/**
+ * Сменить условие работы водителя в Fleet + CRM (`work_rule_id` / `park_percent`).
+ * Как `set_work_rule` в fleet.py: GET профиля → PUT с новым work_rule_id.
+ */
+export async function setDriverWorkPercent(
+  sb: SupabaseClient,
+  p: Park,
+  driverId: string,
+  percent: number,
+  opts?: { preferShift?: boolean },
+): Promise<{ workRuleId: string; workRuleName: string; percent: number }> {
+  const rule = await resolveWorkRuleByPercent(p, percent, opts);
+  const profile = await fleetJson(
+    p,
+    "GET",
+    `/v2/parks/contractors/driver-profile?contractor_profile_id=${encodeURIComponent(driverId)}`,
+  );
+  const account = { ...(profile?.account || {}), work_rule_id: rule.id };
+  const body = { ...profile, account };
+  const idem = `i2wr${driverId}p${percent}${crypto.randomUUID()}`
+    .replace(/[^a-zA-Z0-9]/g, "")
+    .slice(0, 32);
+  await fleetJson(
+    p,
+    "PUT",
+    `/v2/parks/contractors/driver-profile?contractor_profile_id=${encodeURIComponent(driverId)}`,
+    body,
+    { "X-Idempotency-Token": idem },
+  );
+  const { error } = await sb.from("drivers").update({
+    work_rule_id: rule.id,
+    park_percent: percent,
+    updated_at: new Date().toISOString(),
+  }).eq("id", driverId);
+  if (error) throw new Error(`CRM work_rule: ${error.message}`);
+  console.log(
+    `setDriverWorkPercent: ${driverId} → ${percent}% rule=${rule.name || rule.id}` +
+      (opts?.preferShift ? " (shift)" : ""),
+  );
+  return { workRuleId: rule.id, workRuleName: rule.name, percent };
 }
 
 export async function resolveDefaultWorkRuleId(p: Park): Promise<string> {
@@ -143,7 +216,7 @@ export type CreateDriverInput = {
   inn?: string;
   /** Город регистрации: spb / msk / other */
   city?: "spb" | "msk" | "other";
-  /** % условий работы (6 для СПб, 8 для Москвы) */
+  /** % условий работы; новые водители по умолчанию 3% */
   parkPercent?: number;
   carBrand?: string;
   carModel?: string;
@@ -160,11 +233,11 @@ export async function createDriverInPark(
   if (!phone) throw new Error("Некорректный телефон Яндекс Про");
   const fio = splitFio(input.fullName);
   const city = input.city || "spb";
-  const parkPercent = input.parkPercent ?? parkPercentForCity(city);
+  const parkPercent = input.parkPercent ?? NEW_DRIVER_PARK_PERCENT;
   let workRuleId: string;
   let workRuleName: string | null = null;
   try {
-    const rule = await resolveWorkRuleByPercent(p, parkPercent);
+    const rule = await resolveWorkRuleByPercent(p, parkPercent, { preferShift: false });
     workRuleId = rule.id;
     workRuleName = rule.name;
   } catch (e) {
