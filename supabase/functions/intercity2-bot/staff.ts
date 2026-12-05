@@ -224,6 +224,28 @@ export const CAR_CLASS_LABEL: Record<CarClass, string> = {
   ultima: "Ультима",
 };
 
+/** Админка: класс только из catalog; fleet/business в CRM не показываем. */
+export function formatDriverCatalogClass(data: {
+  car_class?: string | null;
+  car_class_source?: string | null;
+  car_brand?: string | null;
+  car_model?: string | null;
+  car?: string | null;
+}): string {
+  const cls = data.car_class;
+  const src = data.car_class_source;
+  if (cls && CAR_CLASSES.includes(cls as CarClass) && src === "catalog") {
+    return `Класс/тариф: <b>${CAR_CLASS_LABEL[cls as CarClass]}</b>`;
+  }
+  const name = [data.car_brand, data.car_model].filter(Boolean).join(" ") || data.car || "";
+  if (name || src === "fleet" || cls) {
+    return name
+      ? `Класс/тариф: по каталогу после синка/кабинета (${esc(String(name))})`
+      : "Класс/тариф: по каталогу после синка/кабинета";
+  }
+  return "Класс/тариф: не определён";
+}
+
 /** Проценты условий работы для фильтра разового списания. */
 export const PARK_PERCENTS = [3, 4, 6, 8] as const;
 export type ParkPercent = (typeof PARK_PERCENTS)[number];
@@ -290,7 +312,7 @@ export async function staffDriversPage(
   const c = await counts(sb, parkId);
   const from = page * PAGE;
   const { data, count } = await sb.from("drivers")
-    .select("id, last_name, first_name, middle_name, phone, work_status, balance", { count: "exact" })
+    .select("id, last_name, first_name, middle_name, phone, work_status, balance, car_class, car_class_source", { count: "exact" })
     .eq("park_id", parkId)
     .order("last_name", { ascending: true })
     .range(from, from + PAGE - 1);
@@ -308,7 +330,14 @@ export async function staffDriversPage(
     for (const row of data) {
       const name = [row.last_name, row.first_name, row.middle_name].filter(Boolean).join(" ") || "без имени";
       const st = row.work_status || "?";
-      lines.push(`• ${esc(name)} · ${esc(row.phone || "—")} · ${esc(st)} · ${Number(row.balance).toFixed(0)} ₽`);
+      const cls = row.car_class && row.car_class_source === "catalog" &&
+          CAR_CLASSES.includes(row.car_class as CarClass)
+        ? CAR_CLASS_LABEL[row.car_class as CarClass]
+        : null;
+      lines.push(
+        `• ${esc(name)} · ${esc(row.phone || "—")} · ${esc(st)} · ${Number(row.balance).toFixed(0)} ₽` +
+          (cls ? ` · ${esc(cls)}` : ""),
+      );
       kb.push([btn(`ℹ️ ${String(name).slice(0, 28)}`, `SDI|${row.id}`)]);
     }
   }
@@ -340,9 +369,13 @@ export async function staffDriverCard(
     `Статус работы: <b>${esc(data.work_status || "—")}</b>`,
     `Онлайн (Fleet): <b>${esc(data.current_status || "—")}</b>`,
     `Баланс: <b>${Number(data.balance).toFixed(2)} ₽</b>`,
-    data.car || data.car_number
-      ? `Авто: ${esc([data.car, data.car_number].filter(Boolean).join(" · "))}`
+    data.car || data.car_number || data.car_brand || data.car_model
+      ? `Авто: ${esc([
+        [data.car_brand, data.car_model].filter(Boolean).join(" ") || data.car,
+        data.car_number,
+      ].filter(Boolean).join(" · "))}`
       : "",
+    formatDriverCatalogClass(data),
     `TG: ${link ? `<code>${link.telegram_id}</code> · path=${esc(link.path || "—")}` : "не привязан"}`,
     `VPN: ${vpn ? `${esc(vpn.status)} · ${Number(vpn.price)} ₽` : "нет"}`,
     `Смена бота: ${shift ? `active · ${Number(shift.price)} ₽` : "нет"}`,
@@ -410,6 +443,9 @@ export type ParkApplication = {
   license_expiry: string;
   city: string | null;
   park_percent: number | null;
+  car_brand?: string | null;
+  car_model?: string | null;
+  car_class?: string | null;
   created_at: string;
 };
 
@@ -467,6 +503,12 @@ export async function staffAppCard(
     `Занятость: <b>${emp}</b>`,
     cityLabel ? `Город: <b>${esc(cityLabel)}</b>` : "",
     row.park_percent != null ? `Условия парка: <b>${Number(row.park_percent)}%</b>` : "",
+    row.car_brand || row.car_model
+      ? `Авто: <b>${esc([row.car_brand, row.car_model].filter(Boolean).join(" "))}</b>`
+      : "",
+    row.car_class && CAR_CLASSES.includes(row.car_class as CarClass)
+      ? `Класс/тариф: <b>${CAR_CLASS_LABEL[row.car_class as CarClass]}</b>`
+      : "",
     row.selfemployed_phone ? `Мой налог: ${esc(row.selfemployed_phone)}` : "",
     row.tax_system ? `Налогообложение: ${esc(row.tax_system)}` : "",
     row.id_doc_address ? `Адрес ИП: ${esc(row.id_doc_address)}` : "",
