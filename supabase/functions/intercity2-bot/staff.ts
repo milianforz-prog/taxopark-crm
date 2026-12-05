@@ -15,8 +15,58 @@ export type Btn = { text: string; callback_data: string };
 
 const PAGE = 8;
 const TZ = "Europe/Moscow";
-/** Реально online в Яндекс Про (не весь work_status=working). */
+/**
+ * «На линии» в диспетчерской Яндекс = current_status online.
+ * Не путать с work_status=working (весь штат парка).
+ */
 export const FLEET_ONLINE = ["free", "busy", "in_order"] as const;
+export type FleetOnlineStatus = (typeof FLEET_ONLINE)[number];
+
+export type OnlineDriverRow = {
+  id: string;
+  last_name: string | null;
+  first_name: string | null;
+  middle_name: string | null;
+  phone: string | null;
+  current_status: string | null;
+  balance?: number | null;
+  car?: string | null;
+  car_number?: string | null;
+};
+
+export type OnlineLiveMeta = {
+  rows: OnlineDriverRow[];
+  byStatus: Record<FleetOnlineStatus, number>;
+  fetchedAt: string;
+  source: "fleet" | "crm";
+  /** Сколько профилей просмотрено в Fleet (для подписи). */
+  scanned?: number;
+};
+
+const ONLINE_RANK: Record<string, number> = { in_order: 0, busy: 1, free: 2 };
+
+export function isFleetOnline(status: string | null | undefined): status is FleetOnlineStatus {
+  return !!status && (FLEET_ONLINE as readonly string[]).includes(status);
+}
+
+export function summarizeOnline(rows: OnlineDriverRow[]): Record<FleetOnlineStatus, number> {
+  const by: Record<FleetOnlineStatus, number> = { free: 0, busy: 0, in_order: 0 };
+  for (const row of rows) {
+    if (isFleetOnline(row.current_status)) by[row.current_status] += 1;
+  }
+  return by;
+}
+
+export function sortOnlineDrivers(rows: OnlineDriverRow[]): OnlineDriverRow[] {
+  return [...rows].sort((a, b) => {
+    const ra = ONLINE_RANK[a.current_status || ""] ?? 9;
+    const rb = ONLINE_RANK[b.current_status || ""] ?? 9;
+    if (ra !== rb) return ra - rb;
+    const na = [a.last_name, a.first_name, a.middle_name].filter(Boolean).join(" ");
+    const nb = [b.last_name, b.first_name, b.middle_name].filter(Boolean).join(" ");
+    return na.localeCompare(nb, "ru");
+  });
+}
 
 export const BTN_ADMIN = "🛠 Админ";
 export const BTN_DRIVER = "👤 Кабинет водителя";
@@ -212,13 +262,13 @@ export async function staffHome(
     `📝 Договоры запрошены: <b>${c.contracts_requested}</b>`,
     `🔐 VPN: активных <b>${c.vpn_active}</b> · отключён <b>${c.vpn_disabled}</b>`,
     `🕐 Смены бота (active): <b>${c.shifts_active}</b>`,
-    `🟢 На линии (free/busy/in_order): <b>${c.drivers_working}</b>`,
+    `🟢 На линии (CRM): <b>${c.drivers_working}</b> · live — кнопка ниже`,
     "",
     "Выберите очередь:",
   ].join("\n");
   const kb: Btn[][] = [
     [btn(`🚕 Водители (${c.drivers_total})`, "SD|0")],
-    [btn(`🟢 На линии (${c.drivers_working})`, "SW|0")],
+    [btn(`🟢 На линии live (${c.drivers_working})`, "SW|0")],
     [btn(`🕐 Смены бота (${c.shifts_active})`, "SH|0")],
     [btn(`🆕 Заявки в парк (${c.apps_pending})`, "SA|0")],
     [btn(`📄 К подписи (${c.contracts_issued})`, "SC|0")],
@@ -597,7 +647,7 @@ export async function staffShiftsPage(
   ];
   const kb: Btn[][] = [
     [btn("🔄 Обновить статусы этих смен", "SHRF")],
-    [btn("🟢 На линии (online)", "SW|0")],
+    [btn("🟢 На линии live", "SW|0")],
   ];
   if (!data?.length) {
     lines.push("Список пуст — никто не включил смену через бота.");
@@ -632,35 +682,66 @@ export async function staffShiftsPage(
   return [lines.join("\n"), kb];
 }
 
-/** Водители реально online в Яндекс: free / busy / in_order. */
+/**
+ * Водители «на линии» = current_status free/busy/in_order
+ * (как счётчик online в диспетчерской; не весь work_status=working).
+ * Предпочтительно передать live из Fleet; иначе — снимок CRM.
+ */
 export async function staffWorkingPage(
   sb: SupabaseClient,
   parkId: string,
   page: number,
+  live?: OnlineLiveMeta | null,
 ): Promise<[string, Btn[][]]> {
   const from = page * PAGE;
-  const { data, count } = await sb.from("drivers")
-    .select("id, last_name, first_name, middle_name, phone, current_status, balance, car, car_number", { count: "exact" })
-    .eq("park_id", parkId)
-    .in("current_status", [...FLEET_ONLINE])
-    .order("last_name", { ascending: true })
-    .range(from, from + PAGE - 1);
-  const total = count ?? 0;
+  let rows: OnlineDriverRow[] = [];
+  let source: "fleet" | "crm" = "crm";
+  let fetchedAt: string | null = null;
+  let scanned: number | undefined;
+
+  if (live?.rows) {
+    rows = sortOnlineDrivers(live.rows);
+    source = live.source;
+    fetchedAt = live.fetchedAt;
+    scanned = live.scanned;
+  } else {
+    const { data } = await sb.from("drivers")
+      .select("id, last_name, first_name, middle_name, phone, current_status, balance, car, car_number")
+      .eq("park_id", parkId)
+      .in("current_status", [...FLEET_ONLINE])
+      .order("last_name", { ascending: true });
+    rows = sortOnlineDrivers((data || []) as OnlineDriverRow[]);
+    source = "crm";
+  }
+
+  const by = live?.byStatus ?? summarizeOnline(rows);
+  const total = rows.length;
+  const pageRows = rows.slice(from, from + PAGE);
+  const when = fetchedAt ? fmt(fetchedAt) : null;
   const lines = [
     `🟢 <b>На линии (Яндекс online)</b> · стр. ${page + 1}`,
-    `Всего: <b>${total}</b>`,
-    "Только current_status: free / busy / in_order (не весь working).",
-    "Актуальность — после «🔄 Синк водителей».",
+    `Всего: <b>${total}</b>` +
+      ` · свободен <b>${by.free}</b> · занят <b>${by.busy}</b> · на заказе <b>${by.in_order}</b>`,
+    "Как «на линии» в диспетчерской: current_status free / busy / in_order",
+    "(не весь work_status=working и не только «выполняют заказ»).",
+    source === "fleet"
+      ? `Источник: <b>live Fleet</b>${when ? ` · ${when}` : ""}${scanned != null ? ` · профилей ${scanned}` : ""}.`
+      : "Источник: <b>CRM</b> (может отставать) — нажмите «🔄 Live из Fleet».",
     "",
   ];
   const kb: Btn[][] = [
-    [btn("🔄 Синк из Fleet", "SSY")],
+    [btn("🔄 Live из Fleet", "SWL|0")],
+    [btn("🔄 Полный синк водителей", "SSY")],
     [btn("🕐 Смены бота", "SH|0")],
   ];
-  if (!data?.length) {
-    lines.push("Сейчас никого online. Сделайте синк или проверьте статусы в Про.");
+  if (!pageRows.length) {
+    lines.push(
+      source === "fleet"
+        ? "Сейчас никого online по Fleet."
+        : "В CRM никого online. Нажмите «🔄 Live из Fleet».",
+    );
   } else {
-    for (const row of data) {
+    for (const row of pageRows) {
       const name = [row.last_name, row.first_name, row.middle_name].filter(Boolean).join(" ") || "без имени";
       const online = row.current_status || "—";
       const car = [row.car, row.car_number].filter(Boolean).join(" · ");
@@ -670,6 +751,7 @@ export async function staffWorkingPage(
     }
   }
   const nav: Btn[] = [];
+  // SW|/SWL| в index.ts каждый раз делает live Fleet, затем эту страницу.
   if (page > 0) nav.push(btn("⬅️", `SW|${page - 1}`));
   if (from + PAGE < total) nav.push(btn("➡️", `SW|${page + 1}`));
   if (nav.length) kb.push(nav);
