@@ -1321,15 +1321,12 @@ async function beginNewDriver(chat: number, tgId: number) {
 
 async function askCity(chat: number) {
   await send(chat,
-    "Выберите <b>город</b> работы.\n\n" +
-    "• <b>Санкт-Петербург</b> — условия парка <b>6%</b>\n" +
-    "• <b>Москва</b> — условия парка <b>8%</b>\n" +
-    "• <b>Другой город</b> — как СПб, условия <b>6%</b>",
+    "Выберите <b>город</b> работы.",
     {
       inline_keyboard: [
-        [btn("🏙 Санкт-Петербург · 6%", "NCY|spb")],
-        [btn("🏙 Москва · 8%", "NCY|msk")],
-        [btn("Другой город → СПб · 6%", "NCY|other")],
+        [btn("🏙 Санкт-Петербург", "NCY|spb")],
+        [btn("🏙 Москва", "NCY|msk")],
+        [btn("Другой город → СПб", "NCY|other")],
       ],
     });
 }
@@ -2692,7 +2689,7 @@ async function onCallback(cq: any) {
     const cityRaw = data.slice(4);
     const city = (cityRaw === "msk" || cityRaw === "other" || cityRaw === "spb") ? cityRaw : "spb";
     const parkPercent = parkPercentForCity(city);
-    await answer(cq.id, `${CITY_LABEL[city]} · ${parkPercent}%`);
+    await answer(cq.id, CITY_LABEL[city]);
     await setDialog(cq.from.id, "new_employment", {
       ...dialog.payload,
       city,
