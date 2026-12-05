@@ -146,8 +146,37 @@ export async function resolveWorkRuleByPercent(
 }
 
 /**
+ * Разрешить уход баланса до {@link SHIFT_BALANCE_FLOOR} в Fleet
+ * (`account.balance_limit`), иначе списания в минус могут отвергаться.
+ */
+export async function ensureShiftBalanceLimit(p: Park, driverId: string): Promise<void> {
+  const profile = await fleetJson(
+    p,
+    "GET",
+    `/v2/parks/contractors/driver-profile?contractor_profile_id=${encodeURIComponent(driverId)}`,
+  );
+  const account = {
+    ...(profile?.account || {}),
+    balance_limit: String(SHIFT_BALANCE_FLOOR),
+    block_orders_on_balance_below_limit: false,
+  };
+  const body = { ...profile, account };
+  const idem = `i2bl${driverId}${crypto.randomUUID()}`
+    .replace(/[^a-zA-Z0-9]/g, "")
+    .slice(0, 32);
+  await fleetJson(
+    p,
+    "PUT",
+    `/v2/parks/contractors/driver-profile?contractor_profile_id=${encodeURIComponent(driverId)}`,
+    body,
+    { "X-Idempotency-Token": idem },
+  );
+}
+
+/**
  * Сменить условие работы водителя в Fleet + CRM (`work_rule_id` / `park_percent`).
  * Как `set_work_rule` в fleet.py: GET профиля → PUT с новым work_rule_id.
+ * На смене (`preferShift`) также выставляет balance_limit = −8000.
  */
 export async function setDriverWorkPercent(
   sb: SupabaseClient,
@@ -162,7 +191,14 @@ export async function setDriverWorkPercent(
     "GET",
     `/v2/parks/contractors/driver-profile?contractor_profile_id=${encodeURIComponent(driverId)}`,
   );
-  const account = { ...(profile?.account || {}), work_rule_id: rule.id };
+  const account: Record<string, unknown> = {
+    ...(profile?.account || {}),
+    work_rule_id: rule.id,
+  };
+  if (opts?.preferShift) {
+    account.balance_limit = String(SHIFT_BALANCE_FLOOR);
+    account.block_orders_on_balance_below_limit = false;
+  }
   const body = { ...profile, account };
   const idem = `i2wr${driverId}p${percent}${crypto.randomUUID()}`
     .replace(/[^a-zA-Z0-9]/g, "")
@@ -295,7 +331,8 @@ export async function createDriverInPark(
       profile: { hire_date: hire },
       order_provider: { platform: true, partner: true },
       account: {
-        balance_limit: "0",
+        // Смены могут уводить баланс до −8000; Fleet не должен резать списания у нуля.
+        balance_limit: String(SHIFT_BALANCE_FLOOR),
         work_rule_id: workRuleId,
         block_orders_on_balance_below_limit: false,
       },

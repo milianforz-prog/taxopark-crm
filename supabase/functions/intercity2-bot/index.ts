@@ -49,6 +49,7 @@ import { createVpnIssuer } from "./vpn/index.ts";
 import {
   canAffordShiftCharge,
   createDriverInPark,
+  ensureShiftBalanceLimit,
   findInParkByPhone,
   isBelowShiftBalanceFloor,
   listWorkRules,
@@ -2930,6 +2931,11 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
   }
 
   try {
+    try {
+      await ensureShiftBalanceLimit(p, d.id);
+    } catch (e) {
+      console.error("shift balance_limit before charge:", d.id, e);
+    }
     await chargeDriver(
       p, d, price,
       `Смена Интерсити 2 (${label}), день 1/${MIN_DAYS}, ${fmt(now.toISOString())}`,
@@ -2939,7 +2945,12 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
     console.error("списание смены:", e);
     await sb.from("shifts").update({ status: "failed", error: String(e).slice(0, 500) }).eq("id", shift.id);
     await clearDialog(cq.from.id);
-    return edit(chat, msgId, "❌ Не удалось оплатить смену.", [[btn("⬅️ В кабинет", "R")]]);
+    return edit(
+      chat,
+      msgId,
+      `❌ Не удалось оплатить смену: ${esc(String(e).slice(0, 180))}`,
+      [[btn("⬅️ В кабинет", "R")]],
+    );
   }
   await sb.from("shifts").update({
     status: "active",
@@ -3073,6 +3084,11 @@ async function processShiftBilling(p: Park): Promise<{ charged: number; ended: n
 
     const idem = `${row.id}d${moscowDateKey(now)}`.replace(/-/g, "").slice(0, 32);
     try {
+      try {
+        await ensureShiftBalanceLimit(p, d.id);
+      } catch (e) {
+        console.error("shift billing balance_limit:", d.id, e);
+      }
       await chargeDriver(
         p, d, price,
         `Смена Интерсити 2 (ежедневно), день ${dayNum}/${MIN_DAYS}, ${fmt(nowIso)}`,
