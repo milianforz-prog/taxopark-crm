@@ -351,6 +351,7 @@ export async function staffHome(
     [btn(`🔐 VPN проблемы (${c.vpn_disabled})`, "SV|0")],
     [btn("💰 Цены смен", "SP")],
     [btn("🔄 Синк водителей из Fleet", "SSY")],
+    [btn("📥 Импорт смен (6 смена)", "SIS")],
     [btn("💸 Разовое списание по %", "SB")],
     [btn("👥 Сотрудники", "ST")],
   ];

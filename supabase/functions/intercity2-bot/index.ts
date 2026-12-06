@@ -97,6 +97,11 @@ import {
   type FuelType,
   type Transmission,
 } from "./car_create.ts";
+import {
+  formatImportReport,
+  importActiveFleetShifts,
+  type ImportResult,
+} from "./import_shifts.ts";
 
 const FLEET = "https://fleet-api.taxi.yandex.net";
 const MIN_DAYS = 6;
@@ -2797,6 +2802,24 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
       return send(chat, `❌ Синк не удался: ${esc(String(e).slice(0, 280))}`);
     }
   }
+  if (data === "SIS" || data === "SISY") {
+    const apply = data === "SISY";
+    await answer(cq.id, apply ? "Импортирую…" : "Считаю dry-run…");
+    try {
+      // свежий work_rule_id из Fleet перед импортом
+      await syncParkDriversFromFleet(p);
+      const result = await processImportActiveShifts(p, !apply);
+      const kb: Btn[][] = [];
+      if (!apply && result.create > 0) {
+        kb.push([btn(`✅ Применить create (${result.create})`, "SISY")]);
+      }
+      kb.push([btn("🔄 Dry-run ещё раз", "SIS")], [btn("⬅️ Админ", "S")]);
+      return edit(chat, msgId, formatImportReport(result), kb);
+    } catch (e) {
+      console.error("import shifts:", e);
+      return send(chat, `❌ Импорт смен: ${esc(String(e).slice(0, 280))}`);
+    }
+  }
   if (data === "SB") {
     await answer(cq.id);
     let counts: Map<number, number>;
@@ -2934,7 +2957,8 @@ async function onCallback(cq: any) {
   if (data === "S" || data.startsWith("SC") || data.startsWith("SV") || data.startsWith("SH") ||
       data === "SHRF" || data.startsWith("SW") ||
       data === "SP" || data.startsWith("SPE") || data.startsWith("SA") || data.startsWith("SD") ||
-      data === "SSY" || data === "SB" || data.startsWith("SB%") || data.startsWith("SBL|") ||
+      data === "SSY" || data === "SIS" || data === "SISY" ||
+      data === "SB" || data.startsWith("SB%") || data.startsWith("SBL|") ||
       data.startsWith("SBA|") || data === "SBY" || data === "SBN" ||
       data === "ST" || data.startsWith("STA") || data.startsWith("STR")) {
     if (!staff) return answer(cq.id, "Нет доступа сотрудника", true);
@@ -3898,6 +3922,37 @@ async function processShiftReport() {
   return { staff: ids.length };
 }
 
+async function processImportActiveShifts(p: Park, dryRun: boolean): Promise<ImportResult> {
+  return importActiveFleetShifts({
+    sb,
+    park: p,
+    helpers: { nextMoscowMidnight, moscowDateKey },
+    fleetPost: fleet,
+    resolveClassPrice: async (driverId) => {
+      const offer = await resolveShiftOffer(p, driverId);
+      if (offer.price && offer.carClass) {
+        return { price: offer.price, carClass: offer.carClass, label: offer.label };
+      }
+      const { data: d } = await sb.from("drivers")
+        .select("car_class, car_brand, car_model, car")
+        .eq("id", driverId)
+        .maybeSingle();
+      const carClass = (d?.car_class || null) as CarClass | null;
+      if (carClass && CAR_CLASSES.includes(carClass)) {
+        const price = await classShiftPrice(carClass);
+        return {
+          price,
+          carClass,
+          label: CAR_CLASS_LABEL[carClass],
+        };
+      }
+      return { price: offer.price, carClass: offer.carClass, label: offer.label };
+    },
+    dryRun,
+    sampleLimit: 20,
+  });
+}
+
 /** Ежедневные списания смен (cron 00:00 МСК): до 6 списаний с started_at. */
 async function processShiftBilling(p: Park): Promise<{ charged: number; ended: number; skipped: number }> {
   const now = new Date();
@@ -4029,8 +4084,11 @@ Deno.serve(async (req) => {
   const url = new URL(req.url);
   const task = url.searchParams.get("task");
 
-  // Внутренние задачи (cron / ручной вызов): vpn_billing, shift_report, shift_billing.
-  if (task === "vpn_billing" || task === "shift_report" || task === "shift_billing") {
+  // Внутренние задачи (cron / ручной вызов): vpn_billing, shift_report, shift_billing, import_active_shifts.
+  if (
+    task === "vpn_billing" || task === "shift_report" || task === "shift_billing" ||
+    task === "import_active_shifts"
+  ) {
     try {
       await ensureBotSettings();
     } catch {
@@ -4050,6 +4108,17 @@ Deno.serve(async (req) => {
         if (!p) return new Response("no park", { status: 500 });
         const result = await processShiftBilling(p);
         return new Response(JSON.stringify({ ok: true, ...result }), {
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (task === "import_active_shifts") {
+        const p = await park();
+        if (!p) return new Response("no park", { status: 500 });
+        const dryRun = url.searchParams.get("dry_run") !== "0";
+        // перед импортом синк work_rule_id
+        await syncParkDriversFromFleet(p);
+        const result = await processImportActiveShifts(p, dryRun);
+        return new Response(JSON.stringify(result), {
           headers: { "Content-Type": "application/json" },
         });
       }
