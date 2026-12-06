@@ -440,18 +440,35 @@ async function classShiftPrice(carClass: CarClass): Promise<number | null> {
   return data ? Number(data.price) : null;
 }
 
-async function resolveShiftOffer(p: Park, driverId: string): Promise<{
+async function resolveShiftOffer(p: Park, driverId: string, driver?: Driver | null): Promise<{
   carClass: CarClass | null; price: number | null; label: string; car: FleetCar | null;
 }> {
   const car = await driverBoundCar(p, driverId);
   if (!car) return { carClass: null, price: null, label: "авто не привязано", car: null };
-  return resolveShiftOfferForCar(car);
+  return resolveShiftOfferForCar(car, driver);
 }
 
-/** Класс смены/кабинета: только каталог марка/модель (Kia Rio → econom). */
-async function resolveShiftOfferForCar(car: FleetCar): Promise<{
+/**
+ * Класс смены: 1) залоченный catalog у водителя, 2) каталог по марке/модели авто.
+ * Fleet category не используется.
+ */
+async function resolveShiftOfferForCar(
+  car: FleetCar,
+  driver?: Driver | null,
+): Promise<{
   carClass: CarClass | null; price: number | null; label: string; car: FleetCar; source: string | null;
 }> {
+  if (driver && isCatalogLocked(driver)) {
+    const carClass = driver.car_class as CarClass;
+    const price = await classShiftPrice(carClass);
+    return {
+      carClass,
+      price,
+      label: CAR_CLASS_LABEL[carClass],
+      car,
+      source: "catalog",
+    };
+  }
   const resolved = resolveClassFromCar(
     car.brand,
     car.model,
@@ -472,7 +489,72 @@ async function resolveShiftOfferForCar(car: FleetCar): Promise<{
   };
 }
 
-/** Класс для кабинета: Fleet-авто → каталог; иначе CRM brand/model/car. Без Fleet category. */
+/** Починить незалоченные/fleet классы из каталога (Kia Rio → econom). Catalog lock не трогаем. */
+async function repairUnlockedCatalogClasses(parkId: string): Promise<number> {
+  const { data, error } = await sb.from("drivers")
+    .select("id, car_brand, car_model, car, car_class, car_class_source")
+    .eq("park_id", parkId);
+  if (error) {
+    console.error("repair catalog classes:", error.message);
+    return 0;
+  }
+  let fixed = 0;
+  for (const row of data || []) {
+    if (row.car_class_source === "catalog" && row.car_class &&
+      CAR_CLASSES.includes(row.car_class as CarClass)) {
+      continue; // lock
+    }
+    const resolved = resolveClassFromCar(
+      row.car_brand ? String(row.car_brand) : null,
+      row.car_model ? String(row.car_model) : null,
+      undefined,
+      undefined,
+      row.car ? String(row.car) : null,
+    );
+    if (!resolved.carClass) continue;
+    await persistCatalogClass(String(row.id), {
+      carClass: resolved.carClass,
+      brand: resolved.row?.brand || row.car_brand,
+      model: resolved.row?.model || row.car_model,
+    });
+    fixed += 1;
+  }
+  return fixed;
+}
+
+function isCatalogLocked(d: Driver): d is Driver & { car_class: CarClass } {
+  return !!(d.car_class && d.car_class_source === "catalog" &&
+    CAR_CLASSES.includes(d.car_class as CarClass));
+}
+
+/** Записать класс ТОЛЬКО из каталога; Fleet sync это поле не трогает. */
+async function persistCatalogClass(
+  driverId: string,
+  patch: {
+    carClass: CarClass;
+    brand?: string | null;
+    model?: string | null;
+    car?: string | null;
+    carNumber?: string | null;
+  },
+) {
+  const row: Record<string, unknown> = {
+    car_class: patch.carClass,
+    car_class_source: "catalog",
+    updated_at: new Date().toISOString(),
+  };
+  if (patch.brand != null) row.car_brand = patch.brand;
+  if (patch.model != null) row.car_model = patch.model;
+  if (patch.car != null) row.car = patch.car;
+  if (patch.carNumber != null) row.car_number = patch.carNumber;
+  const { error } = await sb.from("drivers").update(row).eq("id", driverId);
+  if (error) console.error("persistCatalogClass:", error.message);
+}
+
+/**
+ * Класс кабинета: залоченный catalog в CRM — источник истины.
+ * Fleet category никогда не пишет car_class. Sync тоже не трогает.
+ */
 async function resolveDriverDisplayClass(
   p: Park,
   d: Driver,
@@ -482,24 +564,29 @@ async function resolveDriverDisplayClass(
   car: FleetCar | null;
   source: string | null;
 }> {
-  const bound = await driverBoundCar(p, d.id);
+  const bound = await driverBoundCar(p, d.id).catch(() => null);
+
+  // 1) Уже назначен каталогом (регистрация) — не даём Fleet/sync перебить
+  if (isCatalogLocked(d)) {
+    return {
+      carClass: d.car_class as CarClass,
+      label: CAR_CLASS_LABEL[d.car_class as CarClass],
+      car: bound,
+      source: "catalog",
+    };
+  }
+
+  // 2) Иначе пробуем каталог по привязанному авто / CRM полям и ЛОЧИМ
   if (bound) {
     const offer = await resolveShiftOfferForCar(bound);
     if (offer.carClass) {
-      // перезаписать CRM, если раньше лежал business из Fleet
-      try {
-        await sb.from("drivers").update({
-          car_brand: bound.brand || d.car_brand || null,
-          car_model: bound.model || d.car_model || null,
-          car: [bound.brand, bound.model].filter(Boolean).join(" ") || d.car,
-          car_number: bound.number || d.car_number,
-          car_class: offer.carClass,
-          car_class_source: "catalog",
-          updated_at: new Date().toISOString(),
-        }).eq("id", d.id);
-      } catch (e) {
-        console.error("persist catalog class:", e);
-      }
+      await persistCatalogClass(d.id, {
+        carClass: offer.carClass,
+        brand: bound.brand,
+        model: bound.model,
+        car: [bound.brand, bound.model].filter(Boolean).join(" ") || null,
+        carNumber: bound.number,
+      });
       return {
         carClass: offer.carClass,
         label: offer.label,
@@ -516,19 +603,11 @@ async function resolveDriverDisplayClass(
     d.car,
   );
   if (fromCrm.carClass) {
-    if (d.car_class !== fromCrm.carClass || d.car_class_source !== "catalog") {
-      try {
-        await sb.from("drivers").update({
-          car_class: fromCrm.carClass,
-          car_class_source: "catalog",
-          car_brand: fromCrm.row?.brand || d.car_brand,
-          car_model: fromCrm.row?.model || d.car_model,
-          updated_at: new Date().toISOString(),
-        }).eq("id", d.id);
-      } catch (e) {
-        console.error("persist crm catalog class:", e);
-      }
-    }
+    await persistCatalogClass(d.id, {
+      carClass: fromCrm.carClass,
+      brand: fromCrm.row?.brand || d.car_brand,
+      model: fromCrm.row?.model || d.car_model,
+    });
     return {
       carClass: fromCrm.carClass,
       label: CAR_CLASS_LABEL[fromCrm.carClass],
@@ -543,12 +622,12 @@ async function shiftCarPickScreen(p: Park, d: Driver): Promise<[string, Btn[][]]
   const bound = await driverBoundCar(p, d.id);
   const lines = [
     "🛒 <b>Включить смену</b>",
-    "Выберите авто — цена подставится по классу.",
+    "Выберите авто — цена по классу из каталога (зафиксирован при регистрации).",
     "",
   ];
   const kb: Btn[][] = [];
   if (bound) {
-    const offer = await resolveShiftOfferForCar(bound);
+    const offer = await resolveShiftOfferForCar(bound, d);
     const pricePart = offer.price
       ? ` · ${offer.label} · ${money(offer.price)}`
       : offer.carClass
@@ -570,7 +649,7 @@ async function shiftConfirmScreen(
   d: Driver,
   car: FleetCar,
 ): Promise<[string, Btn[][]] | { error: string }> {
-  const offer = await resolveShiftOfferForCar(car);
+  const offer = await resolveShiftOfferForCar(car, d);
   if (!offer.carClass) {
     return { error: "Класс авто не определён — спросите диспетчера" };
   }
@@ -647,7 +726,7 @@ async function cabinet(p: Park, d: Driver, link: Link): Promise<[string, Btn[][]
   ]);
   // цена смены — тем же каталожным классом, что и в шапке кабинета
   const offer = display.car
-    ? await resolveShiftOfferForCar(display.car)
+    ? await resolveShiftOfferForCar(display.car, d)
     : {
       carClass: display.carClass,
       price: display.carClass ? await classShiftPrice(display.carClass) : null,
@@ -906,13 +985,6 @@ async function refreshOnlineFromFleet(p: Park): Promise<OnlineLiveMeta> {
       const status = (st.status ?? null) as string | null;
       const carBrand = car.brand ? String(car.brand) : null;
       const carModel = car.model ? String(car.model) : null;
-      const resolved = resolveClassFromCar(
-        carBrand,
-        carModel,
-        undefined,
-        undefined,
-        [carBrand, carModel].filter(Boolean).join(" "),
-      );
       const row: OnlineDriverRow = {
         id: String(dp.id),
         last_name: dp.last_name ?? null,
@@ -924,6 +996,7 @@ async function refreshOnlineFromFleet(p: Park): Promise<OnlineLiveMeta> {
         car: [carBrand, carModel].filter(Boolean).join(" ") || null,
         car_number: car.number ?? null,
       };
+      // car_class / car_class_source НЕ пишем — catalog lock, Fleet не перетирает
       statusRows.push({
         id: row.id,
         park_id: p.id,
@@ -939,8 +1012,6 @@ async function refreshOnlineFromFleet(p: Park): Promise<OnlineLiveMeta> {
         car_number: row.car_number,
         car_brand: carBrand,
         car_model: carModel,
-        car_class: resolved.carClass,
-        car_class_source: resolved.source,
         updated_at: new Date().toISOString(),
       });
       if (isFleetOnline(status)) online.push(row);
@@ -1005,13 +1076,7 @@ async function syncParkDriversFromFleet(p: Park): Promise<{
       const status = (st.status ?? null) as string | null;
       const carBrand = car.brand ? String(car.brand) : null;
       const carModel = car.model ? String(car.model) : null;
-      const resolved = resolveClassFromCar(
-        carBrand,
-        carModel,
-        undefined,
-        undefined,
-        [carBrand, carModel].filter(Boolean).join(" "),
-      );
+      // car_class НЕ трогаем в синке — иначе затирает catalog (Kia Rio→econom → business/null)
       rows.push({
         id: dp.id,
         park_id: p.id,
@@ -1029,8 +1094,6 @@ async function syncParkDriversFromFleet(p: Park): Promise<{
         car_number: car.number ?? null,
         car_brand: carBrand,
         car_model: carModel,
-        car_class: resolved.carClass,
-        car_class_source: resolved.source,
         work_rule_id: workRuleId,
         park_percent: parkPercent,
         updated_at: new Date().toISOString(),
@@ -2394,13 +2457,16 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
         console.error("catalog seed:", e);
       }
       const result = await syncParkDriversFromFleet(p);
+      // sync не пишет car_class; чиним только незалоченные (fleet/business → catalog)
+      const repaired = await repairUnlockedCatalogClasses(p.id);
       const [text, kb] = await staffHome(sb, p.id, staff);
       const catMeta = catalogMeta();
       return edit(chat, msgId,
         `🔄 Синк из Fleet: загружено <b>${result.count}</b> (это «всего» в CRM, включая уволенных).\n` +
         `🟢 На линии: <b>${result.online}</b> ` +
         `(своб. ${result.byStatus.free} · занят ${result.byStatus.busy} · заказ ${result.byStatus.in_order}).\n` +
-        `🏷 Класс авто: из каталога марка/модель (не Fleet category).\n` +
+        `🏷 Класс: catalog lock — sync <b>не перезаписывает</b> car_class.\n` +
+        `🔧 Починено незалоченных: <b>${repaired}</b> (Kia Rio → эконом и т.п.).\n` +
         `📚 Классификатор СПб: ${catMeta.models} моделей` +
         (catalogRows ? ` · seed ${catalogRows} строк` : " · уже в БД") + ".\n" +
         `Списание идёт только с <b>активных</b> (не fired).\n` +
@@ -2885,7 +2951,16 @@ async function onCallback(cq: any) {
     if ("error" in screen) {
       return edit(chat, msgId, `💳 ${esc(screen.error)}`, [[btn("⬅️ Назад", "B")]]);
     }
-    const offer = await resolveShiftOfferForCar(car);
+    const offer = await resolveShiftOfferForCar(car, d);
+    if (offer.carClass) {
+      await persistCatalogClass(d.id, {
+        carClass: offer.carClass,
+        brand: car.brand || d.car_brand,
+        model: car.model || d.car_model,
+        car: [car.brand, car.model].filter(Boolean).join(" ") || d.car,
+        carNumber: car.number || d.car_number,
+      });
+    }
     await setDialog(cq.from.id, "shift_confirm", {
       car_id: car.id,
       car_class: offer.carClass,
@@ -3020,6 +3095,13 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
   if (carMeta) {
     driverPatch.car = [carMeta.brand, carMeta.model].filter(Boolean).join(" ") || null;
     driverPatch.car_number = carMeta.number ?? null;
+    driverPatch.car_brand = carMeta.brand ?? d.car_brand ?? null;
+    driverPatch.car_model = carMeta.model ?? d.car_model ?? null;
+  }
+  // класс смены из dialog (catalog) — фиксируем, sync не сможет перебить
+  if (carClass && CAR_CLASSES.includes(carClass)) {
+    driverPatch.car_class = carClass;
+    driverPatch.car_class_source = "catalog";
   }
   await sb.from("drivers").update(driverPatch).eq("id", d.id);
   await clearDialog(cq.from.id);
