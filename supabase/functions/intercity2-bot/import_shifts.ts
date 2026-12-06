@@ -40,7 +40,10 @@ export type RuleCount = {
   id: string;
   name: string;
   percent: number | null;
-  fleet_not_fired: number;
+  fleet_total: number;
+  fleet_working: number;
+  fleet_not_working: number;
+  fleet_fired: number;
   candidates: number;
 };
 
@@ -228,7 +231,7 @@ async function fetchFleetShiftDrivers(
       if (!dp.id) continue;
       const rid = dp.work_rule_id ? String(dp.work_rule_id) : "";
       if (!shiftRuleIds.has(rid)) continue;
-      if (String(dp.work_status || "") === "fired") continue;
+      // Берём всех со сменой: working / not_working / fired — «есть смена» = work_rule.
       out.push({
         id: String(dp.id),
         last_name: dp.last_name ?? null,
@@ -355,10 +358,20 @@ export async function importActiveFleetShifts(deps: ImportDeps): Promise<ImportR
   const ruleNameById = new Map(shiftRules.map((r) => [r.id, r.name] as const));
 
   const fleetDrivers = await fetchFleetShiftDrivers(fleetPost, park, shiftRuleIds);
-  const fleetCountByRule = new Map<string, number>();
-  for (const r of shiftRules) fleetCountByRule.set(r.id, 0);
+  const fleetStats = new Map<string, { total: number; working: number; not_working: number; fired: number }>();
+  for (const r of shiftRules) {
+    fleetStats.set(r.id, { total: 0, working: 0, not_working: 0, fired: 0 });
+  }
   for (const d of fleetDrivers) {
-    fleetCountByRule.set(d.work_rule_id, (fleetCountByRule.get(d.work_rule_id) || 0) + 1);
+    const st = fleetStats.get(d.work_rule_id) || {
+      total: 0, working: 0, not_working: 0, fired: 0,
+    };
+    st.total++;
+    const ws = String(d.work_status || "");
+    if (ws === "fired") st.fired++;
+    else if (ws === "not_working") st.not_working++;
+    else st.working++;
+    fleetStats.set(d.work_rule_id, st);
   }
 
   // Всегда синкаем CRM по live Fleet shift-водителям (без car_*)
@@ -367,13 +380,14 @@ export async function importActiveFleetShifts(deps: ImportDeps): Promise<ImportR
   const classPrices = await loadClassPrices(sb);
   const knownPrices = new Set([...classPrices.values()].map(amountKey));
 
-  // Кандидаты = live Fleet not-fired на любом shift-правиле
+  // Кандидаты = live Fleet на любом shift-правиле, любой work_status (вкл. fired / not_working)
   const candidates = fleetDrivers.map((d) => ({
     id: d.id,
     last_name: d.last_name,
     first_name: d.first_name,
     middle_name: d.middle_name,
     phone: d.phone,
+    work_status: d.work_status,
     work_rule_id: d.work_rule_id,
     park_percent: percentByRule.get(d.work_rule_id) ?? null,
   }));
@@ -459,23 +473,37 @@ export async function importActiveFleetShifts(deps: ImportDeps): Promise<ImportR
     }
 
     const txs = txsByDriver.get(d.id) || [];
-    const inferred = inferStartedAtFromTransactions(txs, knownPrices);
+    let inferred = inferStartedAtFromTransactions(txs, knownPrices);
+    // Фоллбек: на условии «смена» без явных сменных проводок — старт = сейчас,
+    // чтобы всё равно завести CRM-смену (Алексей: перевести всех, у кого есть смена).
     if (!inferred) {
-      counts.needs_started_at++;
-      pushSample({
-        driver_id: d.id,
-        name,
-        phone: d.phone,
-        rule_name: ruleName,
-        started_at: null,
-        min_end_at: null,
-        price: null,
-        charge_count: null,
-        next_charge_at: null,
-        bucket: "needs_started_at",
-        note: "нет сменных проводок для started_at",
-      });
-      continue;
+      const classOffer = await resolveClassPrice(d.id);
+      const fbPrice = classOffer.price && classOffer.price > 0
+        ? classOffer.price
+        : ([...knownPrices][0] || null);
+      if (fbPrice && fbPrice > 0) {
+        inferred = {
+          started_at: now,
+          price: fbPrice,
+          note: `fallback_now · work_status=${d.work_status || "?"} · no shift txs`,
+        };
+      } else {
+        counts.needs_started_at++;
+        pushSample({
+          driver_id: d.id,
+          name,
+          phone: d.phone,
+          rule_name: ruleName,
+          started_at: null,
+          min_end_at: null,
+          price: null,
+          charge_count: null,
+          next_charge_at: null,
+          bucket: "needs_started_at",
+          note: `нет проводок и цены · work_status=${d.work_status || "?"}`,
+        });
+        continue;
+      }
     }
 
     let price = inferred.price;
@@ -558,13 +586,19 @@ export async function importActiveFleetShifts(deps: ImportDeps): Promise<ImportR
     counts.imported++;
   }
 
-  const rulesOut: RuleCount[] = shiftRules.map((r) => ({
-    id: r.id,
-    name: r.name,
-    percent: r.percent,
-    fleet_not_fired: fleetCountByRule.get(r.id) || 0,
-    candidates: candidateCountByRule.get(r.id) || 0,
-  }));
+  const rulesOut: RuleCount[] = shiftRules.map((r) => {
+    const st = fleetStats.get(r.id) || { total: 0, working: 0, not_working: 0, fired: 0 };
+    return {
+      id: r.id,
+      name: r.name,
+      percent: r.percent,
+      fleet_total: st.total,
+      fleet_working: st.working,
+      fleet_not_working: st.not_working,
+      fleet_fired: st.fired,
+      candidates: candidateCountByRule.get(r.id) || 0,
+    };
+  });
 
   return {
     ok: true,
@@ -590,7 +624,13 @@ export function formatImportReport(r: ImportResult): string {
     `Условия Fleet: <b>${r.rule_name}</b>`,
   ];
   for (const rule of r.rules || []) {
-    lines.push(`· ${rule.name}: Fleet <b>${rule.fleet_not_fired}</b>`);
+    lines.push(
+      `· ${rule.name}: Fleet <b>${rule.fleet_total}</b>` +
+        ` (раб. ${rule.fleet_working}` +
+        (rule.fleet_not_working ? ` · не раб. ${rule.fleet_not_working}` : "") +
+        (rule.fleet_fired ? ` · увол. ${rule.fleet_fired}` : "") +
+        ")",
+    );
   }
   lines.push(
     `На смене итого: <b>${r.on_shift}</b>` +
