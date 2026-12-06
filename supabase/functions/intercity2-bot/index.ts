@@ -37,9 +37,12 @@ import {
   staffKeyboard,
   staffPricesPage,
   staffShiftsPage,
+  staffTariffDriversPage,
+  staffTariffsHome,
   staffTeamPage,
   staffVpnPage,
   staffWorkingPage,
+  type TariffRuleInfo,
   isFleetOnline,
   summarizeOnline,
   type CarClass,
@@ -1423,6 +1426,18 @@ async function listChargeableDrivers(parkId: string, parkPercent: number): Promi
     if (page.length < SB_ROW_PAGE) break;
   }
   return rows;
+}
+
+/** Имена условий Fleet + % из названия («3 проц», «6 смена», «8 смена»…). */
+async function loadTariffRules(p: Park): Promise<TariffRuleInfo[]> {
+  const rules = await listWorkRules(p);
+  return rules
+    .filter((r) => r.id)
+    .map((r) => ({
+      id: String(r.id),
+      name: String(r.name || r.id),
+      percent: parseWorkRulePercent(String(r.name || "")),
+    }));
 }
 
 /** Точный count по каждому % (head:exact — не тянем все строки и не упираемся в max_rows). */
@@ -2860,6 +2875,47 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
       return send(chat, `❌ Импорт смен: ${esc(String(e).slice(0, 280))}`);
     }
   }
+  if (data === "SF") {
+    await answer(cq.id, "Считаю тарифы…");
+    try {
+      const rules = await loadTariffRules(p);
+      const [text, kb] = await staffTariffsHome(sb, p.id, rules);
+      return edit(chat, msgId, text, kb);
+    } catch (e) {
+      console.error("tariffs home:", e);
+      return send(chat, `❌ Тарифы: ${esc(String(e).slice(0, 280))}`);
+    }
+  }
+  if (data.startsWith("SF0|")) {
+    const page = Number(data.split("|")[1] || 0);
+    await answer(cq.id);
+    try {
+      const [text, kb] = await staffTariffDriversPage(sb, p.id, null, "Без work_rule", page);
+      return edit(chat, msgId, text, kb);
+    } catch (e) {
+      console.error("tariff none page:", e);
+      return send(chat, `❌ Список: ${esc(String(e).slice(0, 280))}`);
+    }
+  }
+  if (data.startsWith("SF|")) {
+    const parts = data.split("|");
+    const ruleId = String(parts[1] || "");
+    const page = Number(parts[2] || 0);
+    if (!ruleId) return answer(cq.id, "Нет work_rule_id", true);
+    await answer(cq.id);
+    try {
+      const rules = await loadTariffRules(p);
+      const rule = rules.find((r) => r.id === ruleId);
+      const label = rule
+        ? `${rule.name}${rule.percent != null ? ` · ${rule.percent}%` : ""}`
+        : `work_rule ${ruleId.slice(0, 8)}`;
+      const [text, kb] = await staffTariffDriversPage(sb, p.id, ruleId, label, page);
+      return edit(chat, msgId, text, kb);
+    } catch (e) {
+      console.error("tariff drivers page:", e);
+      return send(chat, `❌ Список тарифа: ${esc(String(e).slice(0, 280))}`);
+    }
+  }
   if (data === "SB") {
     await answer(cq.id);
     let counts: Map<number, number>;
@@ -2998,6 +3054,7 @@ async function onCallback(cq: any) {
       data === "SHRF" || data.startsWith("SW") ||
       data === "SP" || data.startsWith("SPE") || data.startsWith("SA") || data.startsWith("SD") ||
       data === "SSY" || data === "SIS" || data === "SISY" ||
+      data === "SF" || data.startsWith("SF|") || data.startsWith("SF0|") ||
       data === "SB" || data.startsWith("SB%") || data.startsWith("SBL|") ||
       data.startsWith("SBA|") || data === "SBY" || data === "SBN" ||
       data === "ST" || data.startsWith("STA") || data.startsWith("STR")) {
