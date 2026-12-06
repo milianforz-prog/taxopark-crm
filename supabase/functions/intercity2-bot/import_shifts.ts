@@ -122,9 +122,15 @@ export function inferStartedAtFromTransactions(
 
   const isShiftLike = (t: typeof debits[number]) => {
     const text = `${t.description || ""} ${t.category_name || ""}`;
+    // аренда / перевод на карту — не старт смены, даже если сумма = цене класса
+    if (/аренда|на карту|перевод от партн/i.test(text) && !/смен/i.test(text)) {
+      return false;
+    }
     if (/смен/i.test(text)) return true;
     if (/интерсити\s*2/i.test(text) && /день\s*\d/i.test(text)) return true;
-    if (knownPrices.has(t.abs)) return true;
+    // диспетчерские ежедневные «Списание №211» по цене класса
+    if (/списание\s*№?\s*\d+/i.test(text) && knownPrices.has(t.abs)) return true;
+    if (knownPrices.has(t.abs) && /ручн/i.test(String(t.category_name || ""))) return true;
     return false;
   };
 
@@ -269,11 +275,10 @@ export async function importActiveFleetShifts(deps: ImportDeps): Promise<ImportR
     phone: string | null;
     work_rule_id: string | null;
     park_percent: number | null;
-    car_class: string | null;
   }> = [];
   for (let from = 0; ; from += 1000) {
     const { data, error } = await sb.from("drivers")
-      .select("id, last_name, first_name, middle_name, phone, work_rule_id, park_percent, car_class, work_status")
+      .select("id, last_name, first_name, middle_name, phone, work_rule_id, park_percent, work_status, car, car_number")
       .eq("park_id", park.id)
       .eq("work_rule_id", rule.id)
       .neq("work_status", "fired")

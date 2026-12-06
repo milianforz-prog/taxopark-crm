@@ -1276,6 +1276,47 @@ async function refreshOnlineFromFleet(p: Park): Promise<OnlineLiveMeta> {
   };
 }
 
+/** Только work_rule_id / park_percent — update существующих строк (без upsert car_*). */
+async function syncDriverWorkRulesFromFleet(p: Park): Promise<{ count: number; ruleName: string }> {
+  const rule = await resolveWorkRuleByPercent(p, SHIFT_ON_PARK_PERCENT, { preferShift: true });
+  const rules = await listWorkRules(p);
+  const percentByRule = new Map<string, number | null>();
+  for (const r of rules) {
+    if (r.id) percentByRule.set(r.id, parseWorkRulePercent(String(r.name || "")));
+  }
+  let offset = 0;
+  let count = 0;
+  while (true) {
+    const resp = await fleet(p, "/v1/parks/driver-profiles/list", {
+      query: { park: { id: p.fleet_park_id } },
+      fields: {
+        driver_profile: ["id", "work_status", "work_rule_id"],
+      },
+      limit: 1000,
+      offset,
+    });
+    const page = resp.driver_profiles ?? [];
+    for (const item of page) {
+      const dp = item.driver_profile ?? {};
+      if (!dp.id) continue;
+      const workRuleId = dp.work_rule_id ? String(dp.work_rule_id) : null;
+      const { error } = await sb.from("drivers").update({
+        work_rule_id: workRuleId,
+        park_percent: workRuleId && percentByRule.has(workRuleId)
+          ? percentByRule.get(workRuleId) ?? null
+          : null,
+        work_status: dp.work_status ?? null,
+        updated_at: new Date().toISOString(),
+      }).eq("id", dp.id);
+      if (error) throw new Error(`drivers work_rule update: ${error.message}`);
+      count++;
+    }
+    offset += page.length;
+    if (!page.length || offset >= (resp.total ?? 0)) break;
+  }
+  return { count, ruleName: rule.name };
+}
+
 /** Подтянуть всех водителей парка из Fleet в CRM `drivers` (как sync). */
 async function syncParkDriversFromFleet(p: Park): Promise<{
   count: number;
@@ -2806,8 +2847,11 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
     const apply = data === "SISY";
     await answer(cq.id, apply ? "Импортирую…" : "Считаю dry-run…");
     try {
-      // свежий work_rule_id из Fleet перед импортом
-      await syncParkDriversFromFleet(p);
+      try {
+        await syncDriverWorkRulesFromFleet(p);
+      } catch (e) {
+        console.error("import pre-sync work rules:", e);
+      }
       const result = await processImportActiveShifts(p, !apply);
       const kb: Btn[][] = [];
       if (!apply && result.create > 0) {
@@ -3929,24 +3973,30 @@ async function processImportActiveShifts(p: Park, dryRun: boolean): Promise<Impo
     helpers: { nextMoscowMidnight, moscowDateKey },
     fleetPost: fleet,
     resolveClassPrice: async (driverId) => {
-      const offer = await resolveShiftOffer(p, driverId);
-      if (offer.price && offer.carClass) {
+      try {
+        const offer = await resolveShiftOffer(p, driverId);
+        if (offer.price && offer.carClass) {
+          return { price: offer.price, carClass: offer.carClass, label: offer.label };
+        }
+        // fallback: разбор CRM car «Brand Model» через каталог (без колонки car_class)
+        const { data: d } = await sb.from("drivers")
+          .select("car")
+          .eq("id", driverId)
+          .maybeSingle();
+        const resolved = resolveClassFromCar(null, null, undefined, undefined, d?.car || "");
+        if (resolved.carClass) {
+          const price = await classShiftPrice(resolved.carClass);
+          return {
+            price,
+            carClass: resolved.carClass,
+            label: CAR_CLASS_LABEL[resolved.carClass],
+          };
+        }
         return { price: offer.price, carClass: offer.carClass, label: offer.label };
+      } catch (e) {
+        console.error("resolveClassPrice import:", driverId, e);
+        return { price: null, carClass: null, label: "—" };
       }
-      const { data: d } = await sb.from("drivers")
-        .select("car_class, car_brand, car_model, car")
-        .eq("id", driverId)
-        .maybeSingle();
-      const carClass = (d?.car_class || null) as CarClass | null;
-      if (carClass && CAR_CLASSES.includes(carClass)) {
-        const price = await classShiftPrice(carClass);
-        return {
-          price,
-          carClass,
-          label: CAR_CLASS_LABEL[carClass],
-        };
-      }
-      return { price: offer.price, carClass: offer.carClass, label: offer.label };
     },
     dryRun,
     sampleLimit: 20,
@@ -4115,8 +4165,12 @@ Deno.serve(async (req) => {
         const p = await park();
         if (!p) return new Response("no park", { status: 500 });
         const dryRun = url.searchParams.get("dry_run") !== "0";
-        // перед импортом синк work_rule_id
-        await syncParkDriversFromFleet(p);
+        // Лёгкий синк work_rule_id/% (без car_* — на проде колонок каталога может не быть).
+        try {
+          await syncDriverWorkRulesFromFleet(p);
+        } catch (e) {
+          console.error("import pre-sync work rules:", e);
+        }
         const result = await processImportActiveShifts(p, dryRun);
         return new Response(JSON.stringify(result), {
           headers: { "Content-Type": "application/json" },
