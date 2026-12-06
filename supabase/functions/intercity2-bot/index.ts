@@ -2847,11 +2847,7 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
     const apply = data === "SISY";
     await answer(cq.id, apply ? "Импортирую…" : "Считаю dry-run…");
     try {
-      try {
-        await syncDriverWorkRulesFromFleet(p);
-      } catch (e) {
-        console.error("import pre-sync work rules:", e);
-      }
+      // CRM work_rule_id уже после «Синк водителей»; полный re-sync здесь не делаем.
       const result = await processImportActiveShifts(p, !apply);
       const kb: Btn[][] = [];
       if (!apply && result.create > 0) {
@@ -4165,11 +4161,13 @@ Deno.serve(async (req) => {
         const p = await park();
         if (!p) return new Response("no park", { status: 500 });
         const dryRun = url.searchParams.get("dry_run") !== "0";
-        // Лёгкий синк work_rule_id/% (без car_* — на проде колонок каталога может не быть).
-        try {
-          await syncDriverWorkRulesFromFleet(p);
-        } catch (e) {
-          console.error("import pre-sync work rules:", e);
+        // sync=1 — точечно обновить work_rule_id/% (медленно на всём парке).
+        if (url.searchParams.get("sync") === "1") {
+          try {
+            await syncDriverWorkRulesFromFleet(p);
+          } catch (e) {
+            console.error("import pre-sync work rules:", e);
+          }
         }
         const result = await processImportActiveShifts(p, dryRun);
         return new Response(JSON.stringify(result), {
