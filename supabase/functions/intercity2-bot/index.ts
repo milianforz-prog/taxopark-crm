@@ -967,7 +967,22 @@ async function chargeDriver(p: Park, d: Driver, amount: number, description: str
     amount: (-amount).toFixed(2),
     category_id: "partner_service_manual",
     description,
-  }, { "X-Idempotency-Token": idempotency.replace(/-/g, "").slice(0, 32) });
+  }, { "X-Idempotency-Token": fleetIdempotencyToken(idempotency) });
+}
+
+/**
+ * Fleet X-Idempotency-Token max 32 chars.
+ * IMPORTANT: put the varying part (date / day key) FIRST — a UUID without dashes is
+ * already 32 chars, so `${uuid}${date}`.slice(0,32) dropped the date and made every
+ * daily shift charge collide with day 1 (Fleet no-op, charge_count still ++).
+ */
+function fleetIdempotencyToken(raw: string): string {
+  return String(raw || "").replace(/[^a-zA-Z0-9]/g, "").slice(0, 32);
+}
+
+/** Idempotency for shift debits: `sYYYYMMDD` + truncated shift id. */
+function shiftChargeIdempotency(shiftId: string, when = new Date()): string {
+  return fleetIdempotencyToken(`s${moscowDateKey(when)}${shiftId}`);
 }
 
 /**
@@ -1355,7 +1370,8 @@ async function processVpnBilling(p: Park) {
       }
       continue;
     }
-    const idem = `${row.id}${String(row.next_charge_at || "").slice(0, 10)}`.replace(/-/g, "").slice(0, 32);
+    const vpnDay = String(row.next_charge_at || now).slice(0, 10);
+    const idem = fleetIdempotencyToken(`v${vpnDay}${row.id}`);
     try {
       await chargeDriver(p, d, price, `VPN Интерсити 2 (ежемесячно), ${fmt(now)}`, idem);
     } catch (e) {
@@ -3154,7 +3170,7 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
     await chargeDriver(
       p, d, price,
       `Смена Интерсити 2 (${label}), день 1/${MIN_DAYS}, ${fmt(now.toISOString())}`,
-      `${shift.id}${moscowDateKey(now)}`.replace(/-/g, "").slice(0, 32),
+      shiftChargeIdempotency(shift.id, now),
     );
   } catch (e) {
     console.error("списание смены:", e);
@@ -3304,7 +3320,7 @@ async function processShiftBilling(p: Park): Promise<{ charged: number; ended: n
       continue;
     }
 
-    const idem = `${row.id}d${moscowDateKey(now)}`.replace(/-/g, "").slice(0, 32);
+    const idem = shiftChargeIdempotency(String(row.id), now);
     try {
       try {
         await ensureShiftBalanceLimit(p, d.id);
