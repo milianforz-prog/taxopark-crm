@@ -75,9 +75,26 @@ import {
   formatCatalogClass,
   listCatalogBrands,
   listModelsForBrand,
+  normalizeCarToken,
   resolveClassFromCar,
   seedCarCatalog,
 } from "./car_catalog.ts";
+import {
+  CAR_COLORS,
+  createCarInFleet,
+  FUEL_TYPES,
+  fuelLabel,
+  isValidSts,
+  isValidVin,
+  normalizePlate,
+  normalizeSts,
+  normalizeVin,
+  parseCarYear,
+  TRANSMISSIONS,
+  transmissionLabel,
+  type FuelType,
+  type Transmission,
+} from "./car_create.ts";
 
 const FLEET = "https://fleet-api.taxi.yandex.net";
 const MIN_DAYS = 6;
@@ -417,6 +434,193 @@ async function bindCarToDriver(p: Park, driverId: string, carId: string) {
     driver_profile_id: driverId,
     car_id: carId,
   });
+}
+
+/** Записать привязанное Fleet-авто + класс из каталога СПб в CRM `drivers`. */
+async function persistDriverCarFromFleet(
+  driverId: string,
+  car: FleetCar,
+  carClass: CarClass | null,
+): Promise<void> {
+  const brand = car.brand || null;
+  const model = car.model || null;
+  const patch: Record<string, unknown> = {
+    car_brand: brand,
+    car_model: model,
+    car: [brand, model].filter(Boolean).join(" ") || null,
+    car_number: car.number || null,
+    updated_at: new Date().toISOString(),
+  };
+  if (carClass && CAR_CLASSES.includes(carClass)) {
+    patch.car_class = carClass;
+    patch.car_class_source = "catalog";
+  }
+  const { error } = await sb.from("drivers").update(patch).eq("id", driverId);
+  if (error) throw new Error(`drivers car update: ${error.message}`);
+}
+
+function plateSearchPrompt(): string {
+  return (
+    "🚗 Введите <b>госномер</b> авто (как в Яндекс Про), например <code>А123ВС777</code> " +
+    "или фрагмент <code>А123ВС</code>.\n\n" +
+    "Если авто уже в парке — привяжем и назначим класс из каталога Яндекс Про (СПб).\n" +
+    "Если нет — заведём новое: марка/модель, год, цвет, VIN, СТС, КПП, топливо."
+  );
+}
+
+function plateNotFoundKb(plate: string, purpose: "add" | "shift"): Btn[][] {
+  return [
+    [btn("🆕 Завести новое авто", `CCN|${purpose}`)],
+    [btn("🔍 Другой номер", purpose === "add" ? "CA" : "BS")],
+    [btn("⬅️ Назад", purpose === "add" ? "R" : "B")],
+  ];
+}
+
+async function plateSearchResultsKb(
+  plate: string,
+  cars: FleetCar[],
+  selectPrefix: "BC" | "AC",
+  againData: string,
+  backData: string,
+): Promise<[string, Btn[][]]> {
+  const kb: Btn[][] = cars.map((c) => {
+    const offerClass = resolveClassFromCar(
+      c.brand, c.model, undefined, undefined, carLabel(c),
+    ).carClass;
+    const label = offerClass ? CAR_CLASS_LABEL[offerClass] : "?";
+    return [btn(`${carLabel(c).slice(0, 48)} · ${label}`, `${selectPrefix}|${c.id}`)];
+  });
+  kb.push([btn("🔍 Другой номер", againData)], [btn("⬅️ Назад", backData)]);
+  return [
+    `🔍 Найдено по «${esc(plate)}» — выберите авто:`,
+    kb,
+  ];
+}
+
+async function addCarConfirmScreen(car: FleetCar): Promise<[string, Btn[][]] | { error: string }> {
+  const resolved = resolveClassFromCar(
+    car.brand,
+    car.model,
+    undefined,
+    undefined,
+    carLabel(car),
+  );
+  if (!resolved.carClass) {
+    return {
+      error:
+        "Марка/модель найдены в парке, но класс по каталогу СПб не определён. " +
+        "Спросите диспетчера или выберите другую машину.",
+    };
+  }
+  const text =
+    `🚗 <b>Добавить это авто?</b>\n\n` +
+    `Номер: <b>${esc(car.number || "—")}</b>\n` +
+    `Марка/модель: <b>${esc([car.brand, car.model].filter(Boolean).join(" ") || "—")}</b>\n` +
+    `Класс (каталог Яндекс Про): <b>${esc(CAR_CLASS_LABEL[resolved.carClass])}</b>\n\n` +
+    `Авто будет привязано к вашему профилю в Яндекс Про и сохранено в кабинете.`;
+  return [text, [[btn("✅ Добавить", "ACY"), btn("❌ Отмена", "R")]]];
+}
+
+/** Мастер создания авто в Fleet: буква марки. */
+async function askCreateCarLetter(chat: number, plate: string) {
+  const letters = catalogBrandLetters();
+  const lines = [
+    `🆕 Авто <b>${esc(plate)}</b> ещё нет в парке — заведём в Яндекс Про.`,
+    "",
+    "Выберите <b>марку</b> из классификатора Яндекс Про (СПб).",
+    "Сначала буква марки:",
+  ];
+  const kb: Btn[][] = [];
+  for (let i = 0; i < letters.length; i += 6) {
+    kb.push(letters.slice(i, i + 6).map((L) => btn(L, `CCLT|${L}`)));
+  }
+  kb.push([btn("❌ Отмена", "R")]);
+  await send(chat, lines.join("\n"), { inline_keyboard: kb });
+}
+
+async function askCreateCarBrand(chat: number, letter: string, page = 0) {
+  const brands = brandsForLetter(letter);
+  const from = page * BRAND_PAGE;
+  const slice = brands.slice(from, from + BRAND_PAGE);
+  const totalPages = Math.max(1, Math.ceil(brands.length / BRAND_PAGE) || 1);
+  const kb: Btn[][] = [];
+  for (let i = 0; i < slice.length; i++) {
+    kb.push([btn(slice[i].slice(0, 64), `CCB|${letter}|${from + i}`)]);
+  }
+  const nav: Btn[] = [];
+  if (page > 0) nav.push(btn("⬅️", `CCBL|${letter}|${page - 1}`));
+  if (from + BRAND_PAGE < brands.length) nav.push(btn("➡️", `CCBL|${letter}|${page + 1}`));
+  if (nav.length) kb.push(nav);
+  kb.push([btn("↩️ К буквам", "CCBR")], [btn("❌ Отмена", "R")]);
+  await send(chat,
+    `🚗 Марки на «<b>${esc(letter)}</b>» · стр. ${page + 1}/${totalPages}`,
+    { inline_keyboard: kb });
+}
+
+async function askCreateCarModel(chat: number, brand: string, page = 0) {
+  const models = listModelsForBrand(brand);
+  const from = page * MODEL_PAGE;
+  const slice = models.slice(from, from + MODEL_PAGE);
+  const totalPages = Math.max(1, Math.ceil(models.length / MODEL_PAGE) || 1);
+  const kb: Btn[][] = [];
+  slice.forEach((m, i) => {
+    const label = `${m.model} · ${formatCatalogClass(m.default_class)}`;
+    kb.push([btn(label.slice(0, 64), `CCM|${from + i}`)]);
+  });
+  const nav: Btn[] = [];
+  if (page > 0) nav.push(btn("⬅️", `CCML|${page - 1}`));
+  if (from + MODEL_PAGE < models.length) nav.push(btn("➡️", `CCML|${page + 1}`));
+  if (nav.length) kb.push(nav);
+  kb.push([btn("↩️ К маркам", "CCBR")], [btn("❌ Отмена", "R")]);
+  await send(chat,
+    `🚗 Марка: <b>${esc(brand)}</b> · стр. ${page + 1}/${totalPages}\nВыберите модель:`,
+    { inline_keyboard: kb });
+}
+
+async function askCreateCarColor(chat: number) {
+  const kb: Btn[][] = [];
+  for (let i = 0; i < CAR_COLORS.length; i += 2) {
+    const row: Btn[] = [btn(CAR_COLORS[i], `CCCOL|${i}`)];
+    if (CAR_COLORS[i + 1]) row.push(btn(CAR_COLORS[i + 1], `CCCOL|${i + 1}`));
+    kb.push(row);
+  }
+  kb.push([btn("❌ Отмена", "R")]);
+  await send(chat, "🎨 Выберите <b>цвет</b> авто (как в СТС / справочнике Яндекс):", {
+    inline_keyboard: kb,
+  });
+}
+
+async function askCreateCarTransmission(chat: number) {
+  const kb: Btn[][] = TRANSMISSIONS.map((t) => [btn(t.label, `CCTR|${t.code}`)]);
+  kb.push([btn("❌ Отмена", "R")]);
+  await send(chat, "⚙️ Выберите <b>коробку передач</b>:", { inline_keyboard: kb });
+}
+
+async function askCreateCarFuel(chat: number) {
+  const kb: Btn[][] = FUEL_TYPES.map((t) => [btn(t.label, `CCFU|${t.code}`)]);
+  kb.push([btn("❌ Отмена", "R")]);
+  await send(chat, "⛽ Выберите <b>тип топлива</b>:", { inline_keyboard: kb });
+}
+
+function createCarSummary(payload: Record<string, unknown>): string {
+  const cls = payload.car_class && CAR_CLASSES.includes(payload.car_class as CarClass)
+    ? CAR_CLASS_LABEL[payload.car_class as CarClass]
+    : "—";
+  return [
+    "🆕 <b>Создать авто в Яндекс Про?</b>",
+    "",
+    `Номер: <b>${esc(String(payload.plate || ""))}</b>`,
+    `Марка/модель: <b>${esc(String(payload.car_brand || ""))} ${esc(String(payload.car_model || ""))}</b>`,
+    `Класс: <b>${esc(cls)}</b>`,
+    `Год: <b>${esc(String(payload.year || ""))}</b>`,
+    `Цвет: <b>${esc(String(payload.color || ""))}</b>`,
+    `VIN: <b>${esc(String(payload.vin || ""))}</b>`,
+    `СТС: <b>${esc(String(payload.sts || ""))}</b>`,
+    `КПП: <b>${esc(transmissionLabel(String(payload.transmission || "")))}</b>`,
+    `Топливо: <b>${esc(fuelLabel(String(payload.fuel_type || "")))}</b>`,
+    "",
+    "После создания авто привяжется к вашему профилю.",
+  ].join("\n");
 }
 
 async function getContract(driverId: string): Promise<Contract | null> {
@@ -803,6 +1007,7 @@ async function cabinet(p: Park, d: Driver, link: Link): Promise<[string, Btn[][]
     }
     kb.push([btn("🛒 Включить смену", "B")]);
   }
+  kb.push([btn(display.car ? "🚗 Сменить авто по номеру" : "🚗 Добавить авто по номеру", "CA")]);
   lines.push("");
   if (vpn?.status === "active") {
     lines.push(`🔐 VPN активен · ${money(vpn.price)}/мес`);
@@ -2121,36 +2326,88 @@ async function onMessage(msg: any) {
         ],
       });
   }
-  if (linked && dialog?.step === "shift_car_search" && msg.text && !msg.text.startsWith("/")) {
+  if (
+    linked &&
+    (dialog?.step === "shift_car_search" || dialog?.step === "add_car_plate") &&
+    msg.text && !msg.text.startsWith("/")
+  ) {
     const pOk = await park();
     if (!pOk) {
       await clearDialog(tgId);
       return send(chat, "Парк недоступен.", driverKb(!!staff));
     }
-    const plate = String(msg.text).trim();
+    const plate = normalizePlate(String(msg.text).trim());
+    const forAdd = dialog!.step === "add_car_plate";
+    const purpose: "add" | "shift" = forAdd ? "add" : "shift";
+    if (plate.length < 3) {
+      return send(chat, "Госномер слишком короткий. Пример: <code>А123ВС777</code>", driverKb(!!staff));
+    }
     try {
       const cars = await findCarsByPlate(pOk, plate);
       if (!cars.length) {
+        await setDialog(tgId, "add_car_create", { plate, purpose });
         return send(chat,
-          `Ничего не найдено по «${esc(plate)}». Введите госномер ещё раз или /start.`,
-          driverKb(!!staff));
+          `По «${esc(plate)}» в парке ничего не найдено.\n\n` +
+          "Можно <b>завести новое авто</b> в Яндекс Про — бот спросит марку, год, цвет, VIN, СТС, КПП и топливо, " +
+          "создаст машину, привяжет к вам и назначит класс из каталога.",
+          { inline_keyboard: plateNotFoundKb(plate, purpose) });
       }
       await clearDialog(tgId);
-      const kb: Btn[][] = cars.map((c) => {
-        const offerClass = resolveClassFromCar(
-          c.brand, c.model, undefined, undefined, carLabel(c),
-        ).carClass;
-        const label = offerClass ? CAR_CLASS_LABEL[offerClass] : "?";
-        return [btn(`${carLabel(c).slice(0, 48)} · ${label}`, `BC|${c.id}`)];
-      });
-      kb.push([btn("🔍 Другой номер", "BS")], [btn("⬅️ Назад", "R")]);
-      return send(chat,
-        `🔍 Найдено по «${esc(plate)}» — выберите авто:`,
-        { inline_keyboard: kb });
+      const [text, kb] = await plateSearchResultsKb(
+        plate,
+        cars,
+        forAdd ? "AC" : "BC",
+        forAdd ? "CA" : "BS",
+        forAdd ? "R" : "B",
+      );
+      return send(chat, text, { inline_keyboard: kb });
     } catch (e) {
       console.error("car search:", e);
       return send(chat, `❌ Поиск не удался: ${esc(String(e).slice(0, 200))}`, driverKb(!!staff));
     }
+  }
+  if (
+    linked &&
+    (dialog?.step === "add_car_year" || dialog?.step === "add_car_vin" || dialog?.step === "add_car_sts") &&
+    msg.text && !msg.text.startsWith("/")
+  ) {
+    const payload = { ...(dialog!.payload || {}) };
+    if (dialog!.step === "add_car_year") {
+      const year = parseCarYear(String(msg.text));
+      if (!year) {
+        return send(chat, "Введите <b>год выпуска</b> числом, например <code>2018</code> (1985–текущий+1):");
+      }
+      payload.year = year;
+      // класс с учётом года из каталога
+      if (payload.car_brand && payload.car_model) {
+        const models = listModelsForBrand(String(payload.car_brand));
+        const want = normalizeCarToken(String(payload.car_model));
+        const row = models.find((m) => m.model === payload.car_model) ||
+          models.find((m) => normalizeCarToken(m.model) === want);
+        if (row) payload.car_class = classForYear(row, year);
+      }
+      await setDialog(tgId, "add_car_color", payload);
+      return askCreateCarColor(chat);
+    }
+    if (dialog!.step === "add_car_vin") {
+      const vin = normalizeVin(String(msg.text));
+      if (!isValidVin(vin)) {
+        return send(chat,
+          "VIN: 11–17 символов (латиница/цифры, без I/O/Q). Пример: <code>XW8ZZZ61ZHG012345</code>");
+      }
+      payload.vin = vin;
+      await setDialog(tgId, "add_car_sts", payload);
+      return send(chat,
+        "📄 Введите номер <b>СТС</b> (свидетельство о регистрации, без пробелов), например <code>77АА123456</code>:");
+    }
+    // add_car_sts
+    const sts = normalizeSts(String(msg.text));
+    if (!isValidSts(sts)) {
+      return send(chat, "СТС: 8–15 символов (серия и номер без пробелов). Попробуйте ещё раз:");
+    }
+    payload.sts = sts;
+    await setDialog(tgId, "add_car_transmission", payload);
+    return askCreateCarTransmission(chat);
   }
   if (staff && dialog?.step === "staff_driver_search" && msg.text && !msg.text.startsWith("/")) {
     const pOk = await park();
@@ -2972,9 +3229,21 @@ async function onCallback(cq: any) {
   if (data === "BS") {
     await answer(cq.id);
     await setDialog(cq.from.id, "shift_car_search", {});
-    return send(chat,
-      "🔍 Введите <b>госномер</b> авто (фрагмент, как в Яндекс Про), например <code>А123ВС</code>:",
-      driverKb(!!staff));
+    return send(chat, plateSearchPrompt(), driverKb(!!staff));
+  }
+
+  if (data === "CA") {
+    await answer(cq.id);
+    await setDialog(cq.from.id, "add_car_plate", {});
+    return send(chat, plateSearchPrompt(), driverKb(!!staff));
+  }
+
+  // --- создание авто в Fleet (если номера нет в парке) ---
+  if (data.startsWith("CCN|") || data === "CCBR" || data.startsWith("CCLT|") ||
+      data.startsWith("CCBL|") || data.startsWith("CCB|") || data.startsWith("CCML|") ||
+      data.startsWith("CCM|") || data.startsWith("CCCOL|") || data.startsWith("CCTR|") ||
+      data.startsWith("CCFU|") || data === "CCY") {
+    return onCreateCarCallback(cq, p, d, link, staff);
   }
 
   if (data.startsWith("BC|")) {
@@ -3011,6 +3280,91 @@ async function onCallback(cq: any) {
     });
     const [text, kb] = screen;
     return edit(chat, msgId, text, kb);
+  }
+
+  if (data.startsWith("AC|")) {
+    const carId = data.slice(3);
+    await answer(cq.id);
+    let car: FleetCar | null = null;
+    try {
+      car = await getCarById(p, carId);
+    } catch (e) {
+      console.error("get car for add:", e);
+    }
+    if (!car) {
+      return edit(chat, msgId, "❌ Авто не найдено. Выберите снова.", [[btn("⬅️ Назад", "CA")]]);
+    }
+    const screen = await addCarConfirmScreen(car);
+    if ("error" in screen) {
+      return edit(chat, msgId, `❌ ${esc(screen.error)}`, [
+        [btn("🔍 Другой номер", "CA")],
+        [btn("⬅️ В кабинет", "R")],
+      ]);
+    }
+    const resolved = resolveClassFromCar(
+      car.brand, car.model, undefined, undefined, carLabel(car),
+    );
+    await setDialog(cq.from.id, "add_car_confirm", {
+      car_id: car.id,
+      car_class: resolved.carClass,
+      car_label: carLabel(car),
+    });
+    const [text, kb] = screen;
+    return edit(chat, msgId, text, kb);
+  }
+
+  if (data === "ACY") {
+    const dialog = await getDialog(cq.from.id);
+    if (!dialog || dialog.step !== "add_car_confirm") {
+      return answer(cq.id, "Сначала найдите авто по номеру", true);
+    }
+    const carId = String(dialog.payload.car_id || "");
+    const carClass = dialog.payload.car_class as CarClass | undefined;
+    if (!carId || !carClass || !CAR_CLASSES.includes(carClass)) {
+      await clearDialog(cq.from.id);
+      return answer(cq.id, "Данные устарели — найдите авто снова", true);
+    }
+    await answer(cq.id, "⏳ Привязываю авто…");
+    let car: FleetCar | null = null;
+    try {
+      car = await getCarById(p, carId);
+    } catch (e) {
+      console.error("get car before add:", e);
+    }
+    if (!car) {
+      await clearDialog(cq.from.id);
+      return edit(chat, msgId, "❌ Авто не найдено в парке.", [[btn("⬅️ В кабинет", "R")]]);
+    }
+    try {
+      await bindCarToDriver(p, d.id, carId);
+    } catch (e) {
+      console.error("bind car add:", e);
+      const bound = await driverBoundCar(p, d.id);
+      if (!bound || bound.id !== carId) {
+        await clearDialog(cq.from.id);
+        return edit(
+          chat,
+          msgId,
+          `❌ Не удалось привязать авто: ${esc(String(e).slice(0, 180))}`,
+          [[btn("🔍 Другой номер", "CA")], [btn("⬅️ В кабинет", "R")]],
+        );
+      }
+    }
+    try {
+      await persistDriverCarFromFleet(d.id, car, carClass);
+    } catch (e) {
+      console.error("persist car add:", e);
+    }
+    await clearDialog(cq.from.id);
+    d = await refresh(p, d);
+    const [text, kb] = await cabinet(p, d, link);
+    return edit(
+      chat,
+      msgId,
+      `✅ Авто добавлено: <b>${esc(carLabel(car))}</b> · класс <b>${esc(CAR_CLASS_LABEL[carClass])}</b>\n\n` +
+        text,
+      kb,
+    );
   }
 
   if (data === "Y") return buyShift(cq, p, d, link);
@@ -3061,6 +3415,257 @@ async function onCallback(cq: any) {
   }
 
   await answer(cq.id);
+}
+
+async function onCreateCarCallback(
+  cq: any,
+  p: Park,
+  d: Driver,
+  link: Link,
+  staff: Staff | null,
+) {
+  const chat = cq.message.chat.id as number;
+  const msgId = cq.message.message_id as number;
+  const data = String(cq.data || "");
+  const dialog = await getDialog(cq.from.id);
+  const payload = { ...(dialog?.payload || {}) } as Record<string, unknown>;
+
+  if (data.startsWith("CCN|")) {
+    const purpose = data.slice(4) === "shift" ? "shift" : "add";
+    const plate = normalizePlate(String(payload.plate || ""));
+    if (!plate) {
+      await answer(cq.id, "Сначала введите госномер", true);
+      await setDialog(cq.from.id, purpose === "shift" ? "shift_car_search" : "add_car_plate", {});
+      return send(chat, plateSearchPrompt(), driverKb(!!staff));
+    }
+    payload.purpose = purpose;
+    payload.plate = plate;
+    await answer(cq.id);
+    await setDialog(cq.from.id, "add_car_create_letter", payload);
+    return askCreateCarLetter(chat, plate);
+  }
+
+  if (!dialog || !String(dialog.step || "").startsWith("add_car")) {
+    return answer(cq.id, "Начните с поиска по номеру", true);
+  }
+
+  if (data === "CCBR") {
+    await answer(cq.id);
+    delete payload.car_brand;
+    delete payload.car_model;
+    delete payload.car_class;
+    delete payload.brand_letter;
+    await setDialog(cq.from.id, "add_car_create_letter", payload);
+    return askCreateCarLetter(chat, String(payload.plate || ""));
+  }
+
+  if (data.startsWith("CCLT|")) {
+    const letter = data.slice(5);
+    await answer(cq.id);
+    payload.brand_letter = letter;
+    await setDialog(cq.from.id, "add_car_create_brand", payload);
+    return askCreateCarBrand(chat, letter, 0);
+  }
+
+  if (data.startsWith("CCBL|")) {
+    const parts = data.split("|");
+    const letter = parts[1] || String(payload.brand_letter || "");
+    const page = Number(parts[2] || 0) || 0;
+    await answer(cq.id);
+    await setDialog(cq.from.id, "add_car_create_brand", { ...payload, brand_letter: letter });
+    return askCreateCarBrand(chat, letter, page);
+  }
+
+  if (data.startsWith("CCB|")) {
+    const parts = data.split("|");
+    const letter = parts[1] || "";
+    const idx = Number(parts[2]);
+    const brands = brandsForLetter(letter);
+    const brand = brands[idx];
+    if (!brand) return answer(cq.id, "Марка не найдена", true);
+    await answer(cq.id, brand);
+    payload.brand_letter = letter;
+    payload.car_brand = brand;
+    delete payload.car_model;
+    delete payload.car_class;
+    await setDialog(cq.from.id, "add_car_create_model", payload);
+    return askCreateCarModel(chat, brand, 0);
+  }
+
+  if (data.startsWith("CCML|")) {
+    const page = Number(data.slice(5)) || 0;
+    const brand = String(payload.car_brand || "");
+    if (!brand) return answer(cq.id, "Сначала марка", true);
+    await answer(cq.id);
+    return askCreateCarModel(chat, brand, page);
+  }
+
+  if (data.startsWith("CCM|")) {
+    const idx = Number(data.slice(4));
+    const brand = String(payload.car_brand || "");
+    const models = listModelsForBrand(brand);
+    const row = models[idx];
+    if (!row) return answer(cq.id, "Модель не найдена", true);
+    await answer(cq.id, row.model);
+    payload.car_brand = row.brand;
+    payload.car_model = row.model;
+    payload.car_class = row.default_class;
+    await setDialog(cq.from.id, "add_car_year", payload);
+    return send(chat,
+      `✅ ${esc(row.brand)} ${esc(row.model)} · ${esc(formatCatalogClass(row.default_class))}\n\n` +
+      "📅 Введите <b>год выпуска</b> (как в СТС), например <code>2018</code>:");
+  }
+
+  if (data.startsWith("CCCOL|")) {
+    const idx = Number(data.slice(6));
+    const color = CAR_COLORS[idx];
+    if (!color) return answer(cq.id, "Цвет не найден", true);
+    await answer(cq.id, color);
+    payload.color = color;
+    await setDialog(cq.from.id, "add_car_vin", payload);
+    return send(chat,
+      "🔢 Введите <b>VIN</b> (11–17 символов, латиница/цифры):\n" +
+      "Пример: <code>XW8ZZZ61ZHG012345</code>");
+  }
+
+  if (data.startsWith("CCTR|")) {
+    const code = data.slice(5) as Transmission;
+    if (!TRANSMISSIONS.some((t) => t.code === code)) {
+      return answer(cq.id, "Неизвестная КПП", true);
+    }
+    await answer(cq.id, transmissionLabel(code));
+    payload.transmission = code;
+    await setDialog(cq.from.id, "add_car_fuel", payload);
+    return askCreateCarFuel(chat);
+  }
+
+  if (data.startsWith("CCFU|")) {
+    const code = data.slice(5) as FuelType;
+    if (!FUEL_TYPES.some((t) => t.code === code)) {
+      return answer(cq.id, "Неизвестное топливо", true);
+    }
+    await answer(cq.id, fuelLabel(code));
+    payload.fuel_type = code;
+    await setDialog(cq.from.id, "add_car_create_confirm", payload);
+    return edit(chat, msgId, createCarSummary(payload), [
+      [btn("✅ Создать и привязать", "CCY"), btn("❌ Отмена", "R")],
+    ]);
+  }
+
+  if (data === "CCY") {
+    if (!dialog || dialog.step !== "add_car_create_confirm") {
+      return answer(cq.id, "Сначала заполните данные авто", true);
+    }
+    const plate = normalizePlate(String(payload.plate || ""));
+    const brand = String(payload.car_brand || "");
+    const model = String(payload.car_model || "");
+    const color = String(payload.color || "");
+    const year = Number(payload.year);
+    const vin = normalizeVin(String(payload.vin || ""));
+    const sts = normalizeSts(String(payload.sts || ""));
+    const transmission = String(payload.transmission || "") as Transmission;
+    const fuelType = String(payload.fuel_type || "") as FuelType;
+    const carClass = payload.car_class as CarClass | undefined;
+    if (
+      !plate || !brand || !model || !color || !year || !vin || !sts ||
+      !TRANSMISSIONS.some((t) => t.code === transmission) ||
+      !FUEL_TYPES.some((t) => t.code === fuelType) ||
+      !carClass || !CAR_CLASSES.includes(carClass)
+    ) {
+      await clearDialog(cq.from.id);
+      return answer(cq.id, "Данные неполные — начните снова", true);
+    }
+    await answer(cq.id, "⏳ Создаю авто в Яндекс Про…");
+    let vehicleId = "";
+    try {
+      // если успели завести вручную — переиспользуем
+      const existing = await findCarsByPlate(p, plate);
+      const exact = existing.find((c) => normalizePlate(c.number || "") === plate) || existing[0];
+      if (exact) {
+        vehicleId = exact.id;
+      } else {
+        const created = await createCarInFleet(p, {
+          plate,
+          brand,
+          model,
+          color,
+          year,
+          vin,
+          registrationCertificate: sts,
+          transmission,
+          fuelType,
+          carClass,
+        });
+        vehicleId = created.vehicle_id;
+      }
+    } catch (e) {
+      console.error("create car:", e);
+      return edit(chat, msgId,
+        `❌ Не удалось создать авто в Fleet: ${esc(String(e).slice(0, 280))}\n\n` +
+        "Проверьте VIN/СТС/цвет или обратитесь к диспетчеру.",
+        [[btn("🔍 Другой номер", "CA")], [btn("⬅️ В кабинет", "R")]]);
+    }
+
+    try {
+      await bindCarToDriver(p, d.id, vehicleId);
+    } catch (e) {
+      console.error("bind after create:", e);
+      const bound = await driverBoundCar(p, d.id);
+      if (!bound || bound.id !== vehicleId) {
+        await clearDialog(cq.from.id);
+        return edit(chat, msgId,
+          `Авто создано, но привязка не удалась: ${esc(String(e).slice(0, 180))}`,
+          [[btn("⬅️ В кабинет", "R")]]);
+      }
+    }
+
+    const car: FleetCar = {
+      id: vehicleId,
+      brand,
+      model,
+      number: plate,
+      category: [carClass],
+    };
+    try {
+      await persistDriverCarFromFleet(d.id, car, carClass);
+    } catch (e) {
+      console.error("persist after create:", e);
+    }
+    await clearDialog(cq.from.id);
+
+    const purpose = String(payload.purpose || "add");
+    if (purpose === "shift") {
+      const screen = await shiftConfirmScreen(p, d, car);
+      if ("error" in screen) {
+        d = await refresh(p, d);
+        const [text, kb] = await cabinet(p, d, link);
+        return edit(chat, msgId,
+          `✅ Авто создано и привязано: <b>${esc(carLabel(car))}</b> · ${esc(CAR_CLASS_LABEL[carClass])}\n` +
+          `⚠️ Смена: ${esc(screen.error)}\n\n` + text,
+          kb);
+      }
+      const offer = await resolveShiftOfferForCar(car);
+      await setDialog(cq.from.id, "shift_confirm", {
+        car_id: car.id,
+        car_class: offer.carClass,
+        price: offer.price,
+        car_label: carLabel(car),
+      });
+      const [text, kb] = screen;
+      return edit(chat, msgId,
+        `✅ Авто создано и привязано.\n\n` + text,
+        kb);
+    }
+
+    d = await refresh(p, d);
+    const [text, kb] = await cabinet(p, d, link);
+    return edit(chat, msgId,
+      `✅ Авто создано в парке и привязано: <b>${esc(carLabel(car))}</b> · класс <b>${esc(CAR_CLASS_LABEL[carClass])}</b>\n\n` +
+      text,
+      kb);
+  }
+
+  return answer(cq.id);
 }
 
 async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
@@ -3159,6 +3764,12 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
         "❌ Не удалось привязать авто к профилю. Выберите другое или обратитесь к диспетчеру.",
         [[btn("⬅️ Выбрать авто", "B")]]);
     }
+  }
+  try {
+    const boundCar = await getCarById(p, carId);
+    if (boundCar) await persistDriverCarFromFleet(d.id, boundCar, carClass);
+  } catch (e) {
+    console.error("persist car on shift buy:", e);
   }
 
   try {
