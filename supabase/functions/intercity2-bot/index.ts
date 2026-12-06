@@ -62,6 +62,15 @@ import {
   verifyOtp,
   type OtpPurpose,
 } from "./sms_otp.ts";
+import {
+  catalogMeta,
+  classForYear,
+  formatCatalogClass,
+  listCatalogBrands,
+  listModelsForBrand,
+  resolveClassFromCar,
+  seedCarCatalog,
+} from "./car_catalog.ts";
 
 const FLEET = "https://fleet-api.taxi.yandex.net";
 const MIN_DAYS = 6;
@@ -89,7 +98,26 @@ type Driver = {
   id: string; park_id: string; last_name: string | null; first_name: string | null; middle_name: string | null;
   phone: string | null; work_status: string | null; current_status: string | null; balance: number;
   car: string | null; car_number: string | null; hire_date: string | null;
+  car_brand?: string | null; car_model?: string | null;
+  car_class?: string | null; car_class_source?: string | null;
 };
+
+const BRAND_PAGE = 10;
+const MODEL_PAGE = 8;
+
+function catalogBrandLetters(): string[] {
+  const set = new Set<string>();
+  for (const b of listCatalogBrands()) {
+    const ch = String(b || "").trim().charAt(0).toUpperCase();
+    if (ch) set.add(ch);
+  }
+  return [...set].sort((a, b) => a.localeCompare(b, "en"));
+}
+
+function brandsForLetter(letter: string): string[] {
+  const L = String(letter || "").toUpperCase();
+  return listCatalogBrands().filter((b) => b.charAt(0).toUpperCase() === L);
+}
 type Shift = {
   id: string; price: number; status: string; started_at: string; min_end_at: string;
   last_charged_at: string | null; next_charge_at: string | null; charge_count: number;
@@ -412,36 +440,194 @@ async function classShiftPrice(carClass: CarClass): Promise<number | null> {
   return data ? Number(data.price) : null;
 }
 
-async function resolveShiftOffer(p: Park, driverId: string): Promise<{
+async function resolveShiftOffer(p: Park, driverId: string, driver?: Driver | null): Promise<{
   carClass: CarClass | null; price: number | null; label: string; car: FleetCar | null;
 }> {
   const car = await driverBoundCar(p, driverId);
   if (!car) return { carClass: null, price: null, label: "авто не привязано", car: null };
-  const carClass = pickCarClass(car.category);
-  if (!carClass) return { carClass: null, price: null, label: "класс авто не определён", car };
-  const price = await classShiftPrice(carClass);
-  return { carClass, price, label: CAR_CLASS_LABEL[carClass], car };
+  return resolveShiftOfferForCar(car, driver);
 }
 
-async function resolveShiftOfferForCar(car: FleetCar): Promise<{
-  carClass: CarClass | null; price: number | null; label: string; car: FleetCar;
+/**
+ * Класс смены: 1) залоченный catalog у водителя, 2) каталог по марке/модели авто.
+ * Fleet category не используется.
+ */
+async function resolveShiftOfferForCar(
+  car: FleetCar,
+  driver?: Driver | null,
+): Promise<{
+  carClass: CarClass | null; price: number | null; label: string; car: FleetCar; source: string | null;
 }> {
-  const carClass = pickCarClass(car.category);
-  if (!carClass) return { carClass: null, price: null, label: "класс авто не определён", car };
-  const price = await classShiftPrice(carClass);
-  return { carClass, price, label: CAR_CLASS_LABEL[carClass], car };
+  if (driver && isCatalogLocked(driver)) {
+    const carClass = driver.car_class as CarClass;
+    const price = await classShiftPrice(carClass);
+    return {
+      carClass,
+      price,
+      label: CAR_CLASS_LABEL[carClass],
+      car,
+      source: "catalog",
+    };
+  }
+  const resolved = resolveClassFromCar(
+    car.brand,
+    car.model,
+    undefined,
+    undefined,
+    [car.brand, car.model].filter(Boolean).join(" "),
+  );
+  if (!resolved.carClass) {
+    return { carClass: null, price: null, label: "класс авто не определён", car, source: null };
+  }
+  const price = await classShiftPrice(resolved.carClass);
+  return {
+    carClass: resolved.carClass,
+    price,
+    label: CAR_CLASS_LABEL[resolved.carClass],
+    car,
+    source: resolved.source,
+  };
+}
+
+/** Починить незалоченные/fleet классы из каталога (Kia Rio → econom). Catalog lock не трогаем. */
+async function repairUnlockedCatalogClasses(parkId: string): Promise<number> {
+  const { data, error } = await sb.from("drivers")
+    .select("id, car_brand, car_model, car, car_class, car_class_source")
+    .eq("park_id", parkId);
+  if (error) {
+    console.error("repair catalog classes:", error.message);
+    return 0;
+  }
+  let fixed = 0;
+  for (const row of data || []) {
+    if (row.car_class_source === "catalog" && row.car_class &&
+      CAR_CLASSES.includes(row.car_class as CarClass)) {
+      continue; // lock
+    }
+    const resolved = resolveClassFromCar(
+      row.car_brand ? String(row.car_brand) : null,
+      row.car_model ? String(row.car_model) : null,
+      undefined,
+      undefined,
+      row.car ? String(row.car) : null,
+    );
+    if (!resolved.carClass) continue;
+    await persistCatalogClass(String(row.id), {
+      carClass: resolved.carClass,
+      brand: resolved.row?.brand || row.car_brand,
+      model: resolved.row?.model || row.car_model,
+    });
+    fixed += 1;
+  }
+  return fixed;
+}
+
+function isCatalogLocked(d: Driver): d is Driver & { car_class: CarClass } {
+  return !!(d.car_class && d.car_class_source === "catalog" &&
+    CAR_CLASSES.includes(d.car_class as CarClass));
+}
+
+/** Записать класс ТОЛЬКО из каталога; Fleet sync это поле не трогает. */
+async function persistCatalogClass(
+  driverId: string,
+  patch: {
+    carClass: CarClass;
+    brand?: string | null;
+    model?: string | null;
+    car?: string | null;
+    carNumber?: string | null;
+  },
+) {
+  const row: Record<string, unknown> = {
+    car_class: patch.carClass,
+    car_class_source: "catalog",
+    updated_at: new Date().toISOString(),
+  };
+  if (patch.brand != null) row.car_brand = patch.brand;
+  if (patch.model != null) row.car_model = patch.model;
+  if (patch.car != null) row.car = patch.car;
+  if (patch.carNumber != null) row.car_number = patch.carNumber;
+  const { error } = await sb.from("drivers").update(row).eq("id", driverId);
+  if (error) console.error("persistCatalogClass:", error.message);
+}
+
+/**
+ * Класс кабинета: залоченный catalog в CRM — источник истины.
+ * Fleet category никогда не пишет car_class. Sync тоже не трогает.
+ */
+async function resolveDriverDisplayClass(
+  p: Park,
+  d: Driver,
+): Promise<{
+  carClass: CarClass | null;
+  label: string;
+  car: FleetCar | null;
+  source: string | null;
+}> {
+  const bound = await driverBoundCar(p, d.id).catch(() => null);
+
+  // 1) Уже назначен каталогом (регистрация) — не даём Fleet/sync перебить
+  if (isCatalogLocked(d)) {
+    return {
+      carClass: d.car_class as CarClass,
+      label: CAR_CLASS_LABEL[d.car_class as CarClass],
+      car: bound,
+      source: "catalog",
+    };
+  }
+
+  // 2) Иначе пробуем каталог по привязанному авто / CRM полям и ЛОЧИМ
+  if (bound) {
+    const offer = await resolveShiftOfferForCar(bound);
+    if (offer.carClass) {
+      await persistCatalogClass(d.id, {
+        carClass: offer.carClass,
+        brand: bound.brand,
+        model: bound.model,
+        car: [bound.brand, bound.model].filter(Boolean).join(" ") || null,
+        carNumber: bound.number,
+      });
+      return {
+        carClass: offer.carClass,
+        label: offer.label,
+        car: bound,
+        source: "catalog",
+      };
+    }
+  }
+  const fromCrm = resolveClassFromCar(
+    d.car_brand,
+    d.car_model,
+    undefined,
+    undefined,
+    d.car,
+  );
+  if (fromCrm.carClass) {
+    await persistCatalogClass(d.id, {
+      carClass: fromCrm.carClass,
+      brand: fromCrm.row?.brand || d.car_brand,
+      model: fromCrm.row?.model || d.car_model,
+    });
+    return {
+      carClass: fromCrm.carClass,
+      label: CAR_CLASS_LABEL[fromCrm.carClass],
+      car: bound,
+      source: "catalog",
+    };
+  }
+  return { carClass: null, label: "класс авто не определён", car: bound, source: null };
 }
 
 async function shiftCarPickScreen(p: Park, d: Driver): Promise<[string, Btn[][]]> {
   const bound = await driverBoundCar(p, d.id);
   const lines = [
     "🛒 <b>Включить смену</b>",
-    "Выберите авто — цена подставится по классу.",
+    "Выберите авто — цена по классу из каталога (зафиксирован при регистрации).",
     "",
   ];
   const kb: Btn[][] = [];
   if (bound) {
-    const offer = await resolveShiftOfferForCar(bound);
+    const offer = await resolveShiftOfferForCar(bound, d);
     const pricePart = offer.price
       ? ` · ${offer.label} · ${money(offer.price)}`
       : offer.carClass
@@ -463,7 +649,7 @@ async function shiftConfirmScreen(
   d: Driver,
   car: FleetCar,
 ): Promise<[string, Btn[][]] | { error: string }> {
-  const offer = await resolveShiftOfferForCar(car);
+  const offer = await resolveShiftOfferForCar(car, d);
   if (!offer.carClass) {
     return { error: "Класс авто не определён — спросите диспетчера" };
   }
@@ -535,17 +721,33 @@ async function getDialog(tgId: number): Promise<{ step: string; payload: Record<
 // ---------- экраны ----------
 
 async function cabinet(p: Park, d: Driver, link: Link): Promise<[string, Btn[][]]> {
-  const [shift, offer, contract, vpn] = await Promise.all([
-    activeShift(d.id), resolveShiftOffer(p, d.id), getContract(d.id), getVpn(d.id),
+  const [shift, display, contract, vpn] = await Promise.all([
+    activeShift(d.id), resolveDriverDisplayClass(p, d), getContract(d.id), getVpn(d.id),
   ]);
+  // цена смены — тем же каталожным классом, что и в шапке кабинета
+  const offer = display.car
+    ? await resolveShiftOfferForCar(display.car, d)
+    : {
+      carClass: display.carClass,
+      price: display.carClass ? await classShiftPrice(display.carClass) : null,
+      label: display.label,
+      car: null as FleetCar | null,
+      source: display.source,
+    };
   const ok = unlocked(link, contract);
+  const carTitle = display.car
+    ? carLabel(display.car)
+    : [[d.car_brand, d.car_model].filter(Boolean).join(" ") || d.car, d.car_number]
+      .filter(Boolean).join(" · ") || "—";
   const lines = [
     `🚕 <b>Интерсити 2</b>`,
     `👤 <b>${esc(fullName(d))}</b>`,
     "",
     `${d.balance < 0 ? "🔴" : "🟢"} Баланс: <b>${money(d.balance)}</b>`,
-    `🚗 ${esc([d.car, d.car_number].filter(Boolean).join(" · ") || "—")}`,
-    offer.carClass ? `🏷 Класс: <b>${esc(offer.label)}</b>` : "🏷 Класс авто: не определён",
+    `🚗 ${esc(carTitle)}`,
+    display.carClass
+      ? `🏷 Класс: <b>${esc(display.label)}</b>`
+      : "🏷 Класс авто: не определён",
     `📍 Сейчас: ${STATUS[d.current_status || "offline"] || STATUS.offline}`,
     "",
     `📄 Договор: <b>${
@@ -767,7 +969,7 @@ async function refreshOnlineFromFleet(p: Park): Promise<OnlineLiveMeta> {
       fields: {
         driver_profile: ["id", "first_name", "last_name", "middle_name", "phones", "work_status"],
         current_status: ["status", "status_updated_at"],
-        car: ["brand", "model", "number"],
+        car: ["brand", "model", "number", "category"],
         account: ["balance"],
       },
       limit: 1000,
@@ -781,6 +983,8 @@ async function refreshOnlineFromFleet(p: Park): Promise<OnlineLiveMeta> {
       if (!dp.id) continue;
       scanned += 1;
       const status = (st.status ?? null) as string | null;
+      const carBrand = car.brand ? String(car.brand) : null;
+      const carModel = car.model ? String(car.model) : null;
       const row: OnlineDriverRow = {
         id: String(dp.id),
         last_name: dp.last_name ?? null,
@@ -789,9 +993,10 @@ async function refreshOnlineFromFleet(p: Park): Promise<OnlineLiveMeta> {
         phone: dp.phones?.[0] ?? null,
         current_status: status,
         balance: Number(item.accounts?.[0]?.balance ?? 0),
-        car: [car.brand, car.model].filter(Boolean).join(" ") || null,
+        car: [carBrand, carModel].filter(Boolean).join(" ") || null,
         car_number: car.number ?? null,
       };
+      // car_class / car_class_source НЕ пишем — catalog lock, Fleet не перетирает
       statusRows.push({
         id: row.id,
         park_id: p.id,
@@ -805,6 +1010,8 @@ async function refreshOnlineFromFleet(p: Park): Promise<OnlineLiveMeta> {
         balance: row.balance,
         car: row.car,
         car_number: row.car_number,
+        car_brand: carBrand,
+        car_model: carModel,
         updated_at: new Date().toISOString(),
       });
       if (isFleetOnline(status)) online.push(row);
@@ -850,7 +1057,7 @@ async function syncParkDriversFromFleet(p: Park): Promise<{
           "work_status", "hire_date", "work_rule_id",
         ],
         current_status: ["status", "status_updated_at"],
-        car: ["brand", "model", "number"],
+        car: ["brand", "model", "number", "category"],
       },
       limit: 1000,
       offset,
@@ -867,6 +1074,9 @@ async function syncParkDriversFromFleet(p: Park): Promise<{
         ? percentByRule.get(workRuleId) ?? null
         : null;
       const status = (st.status ?? null) as string | null;
+      const carBrand = car.brand ? String(car.brand) : null;
+      const carModel = car.model ? String(car.model) : null;
+      // car_class НЕ трогаем в синке — иначе затирает catalog (Kia Rio→econom → business/null)
       rows.push({
         id: dp.id,
         park_id: p.id,
@@ -880,8 +1090,10 @@ async function syncParkDriversFromFleet(p: Park): Promise<{
         balance: Number(acc.balance ?? 0),
         last_transaction_at: acc.last_transaction_date ?? null,
         hire_date: dp.hire_date ? String(dp.hire_date).slice(0, 10) : null,
-        car: [car.brand, car.model].filter(Boolean).join(" ") || null,
+        car: [carBrand, carModel].filter(Boolean).join(" ") || null,
         car_number: car.number ?? null,
+        car_brand: carBrand,
+        car_model: carModel,
         work_rule_id: workRuleId,
         park_percent: parkPercent,
         updated_at: new Date().toISOString(),
@@ -1192,6 +1404,9 @@ async function notifyStaffNewApplication(
   emp: string,
   city?: string | null,
   parkPercent?: number | null,
+  carBrand?: string | null,
+  carModel?: string | null,
+  carClass?: string | null,
 ) {
   const ids = await listStaffTelegramIds(sb);
   const empLabel = EMP_LABEL[emp] || emp;
@@ -1199,10 +1414,15 @@ async function notifyStaffNewApplication(
     ? CITY_LABEL[city as keyof typeof CITY_LABEL]
     : city || "";
   const pct = parkPercent != null ? `${parkPercent}%` : "";
+  const car = [carBrand, carModel].filter(Boolean).join(" ");
+  const cls = carClass && CAR_CLASSES.includes(carClass as CarClass)
+    ? formatCatalogClass(carClass as CarClass)
+    : "";
   const text =
     `🆕 <b>Новая заявка в парк</b>\n` +
     `${esc(fullName)} · ${esc(phone)} · ${empLabel}` +
     (cityLabel || pct ? `\n${esc([cityLabel, pct].filter(Boolean).join(" · "))}` : "") +
+    (car ? `\n🚗 ${esc(car)}${cls ? ` · ${esc(cls)}` : ""}` : "") +
     `\nОткройте «🆕 Заявки в парк» в админ-кабинете.`;
   for (const id of ids) {
     try {
@@ -1396,10 +1616,84 @@ async function completeYandexPhoneAfterOtp(
     await send(chat, text, { inline_keyboard: kb });
     return;
   }
-  await setDialog(tgId, "new_vu", payload);
-  await send(chat, "✅ Телефон Яндекс Про подтверждён.\n\nВведите <b>номер водительского удостоверения</b>:", {
-    remove_keyboard: true,
+  await setDialog(tgId, "new_car_letter", payload);
+  return askCarLetter(chat);
+}
+
+/** Шаг 1: буква марки из полного каталога СПб (без текстового ввода). */
+async function askCarLetter(chat: number) {
+  const meta = catalogMeta();
+  const letters = catalogBrandLetters();
+  const lines = [
+    "✅ Телефон Яндекс Про подтверждён.",
+    "",
+    "🚗 Выберите <b>марку</b> из классификатора Яндекс Про (СПб).",
+    `Каталог: <b>${meta.brands}</b> марок · <b>${meta.models}</b> моделей` +
+      (meta.pageUpdated ? ` · обновлён ${esc(meta.pageUpdated)}` : "") + ".",
+    "",
+    "Сначала буква марки:",
+  ];
+  const kb: Btn[][] = [];
+  for (let i = 0; i < letters.length; i += 6) {
+    kb.push(letters.slice(i, i + 6).map((L) => btn(L, `NCLT|${L}`)));
+  }
+  await send(chat, lines.join("\n"), { inline_keyboard: kb, remove_keyboard: true });
+}
+
+/** Шаг 2: марки на выбранную букву, пагинация. */
+async function askCarBrand(chat: number, letter: string, page = 0) {
+  const brands = brandsForLetter(letter);
+  const from = page * BRAND_PAGE;
+  const slice = brands.slice(from, from + BRAND_PAGE);
+  const totalPages = Math.max(1, Math.ceil(brands.length / BRAND_PAGE) || 1);
+  const lines = [
+    `🚗 Марки на «<b>${esc(letter)}</b>» · стр. ${page + 1}/${totalPages} · ${brands.length} шт.`,
+    "Выберите марку кнопкой (текст не нужен):",
+  ];
+  const kb: Btn[][] = [];
+  for (let i = 0; i < slice.length; i++) {
+    kb.push([btn(slice[i].slice(0, 64), `NCB|${letter}|${from + i}`)]);
+  }
+  const nav: Btn[] = [];
+  if (page > 0) nav.push(btn("⬅️", `NCBL|${letter}|${page - 1}`));
+  if (from + BRAND_PAGE < brands.length) nav.push(btn("➡️", `NCBL|${letter}|${page + 1}`));
+  if (nav.length) kb.push(nav);
+  kb.push([btn("↩️ К буквам", "NCBR")]);
+  await send(chat, lines.join("\n"), { inline_keyboard: kb });
+}
+
+/** Шаг 3: все модели марки, пагинация + класс на кнопке. */
+async function askCarModel(chat: number, brand: string, page = 0) {
+  const models = listModelsForBrand(brand);
+  const from = page * MODEL_PAGE;
+  const slice = models.slice(from, from + MODEL_PAGE);
+  const totalPages = Math.max(1, Math.ceil(models.length / MODEL_PAGE));
+  const lines = [
+    `🚗 Марка: <b>${esc(brand)}</b> · стр. ${page + 1}/${totalPages} · ${models.length} моделей`,
+    "Выберите <b>модель</b> кнопкой (класс из классификатора):",
+  ];
+  const kb: Btn[][] = [];
+  slice.forEach((m, i) => {
+    const idx = from + i;
+    const label = `${m.model} · ${formatCatalogClass(m.default_class)}`;
+    kb.push([btn(label.slice(0, 64), `NCM|${idx}`)]);
   });
+  const nav: Btn[] = [];
+  if (page > 0) nav.push(btn("⬅️", `NCML|${page - 1}`));
+  if (from + MODEL_PAGE < models.length) nav.push(btn("➡️", `NCML|${page + 1}`));
+  if (nav.length) kb.push(nav);
+  kb.push([btn("↩️ К маркам", "NCBR")]);
+  await send(chat, lines.join("\n"), { inline_keyboard: kb });
+}
+
+async function beginVuAfterCar(chat: number, tgId: number, payload: Record<string, unknown>) {
+  await setDialog(tgId, "new_vu", payload);
+  const cls = payload.car_class ? formatCatalogClass(payload.car_class as CarClass) : "—";
+  await send(chat,
+    `✅ Авто: <b>${esc(String(payload.car_brand || ""))} ${esc(String(payload.car_model || ""))}</b>\n` +
+    `Класс/тариф: <b>${esc(cls)}</b>\n\n` +
+    "Введите <b>номер водительского удостоверения</b>:",
+    { remove_keyboard: true });
 }
 
 async function handleOtpCodeInput(
@@ -1606,6 +1900,27 @@ async function onMessage(msg: any) {
     if (dialog.step === "new_otp_code") {
       return handleOtpCodeInput(chat, tgId, String(msg.text), false, staff, p);
     }
+    if (dialog.step === "new_car_letter") {
+      await send(chat, "Выберите букву марки <b>кнопкой</b> ниже (ввод текстом отключён).");
+      await setDialog(tgId, "new_car_letter", payload);
+      return askCarLetter(chat);
+    }
+    if (dialog.step === "new_car_brand") {
+      const letter = String(payload.car_letter || "A");
+      await send(chat, "Выберите марку <b>кнопкой</b> из списка (текст не принимается).");
+      await setDialog(tgId, "new_car_brand", payload);
+      return askCarBrand(chat, letter, Number(payload.brand_page) || 0);
+    }
+    if (dialog.step === "new_car_model") {
+      const brand = String(payload.car_brand || "");
+      if (!brand) {
+        await setDialog(tgId, "new_car_letter", payload);
+        return askCarLetter(chat);
+      }
+      await send(chat, "Выберите модель <b>кнопкой</b> из списка (текст не принимается).");
+      await setDialog(tgId, "new_car_model", payload);
+      return askCarModel(chat, brand, Number(payload.model_page) || 0);
+    }
     if (dialog.step === "new_vu") {
       payload.license_number = String(msg.text).trim();
       if (String(payload.license_number).replace(/\s/g, "").length < 5) {
@@ -1641,6 +1956,11 @@ async function onMessage(msg: any) {
         ? payload.city
         : "spb";
       const parkPercent = Number(payload.park_percent) || parkPercentForCity(city);
+      const carBrand = payload.car_brand ? String(payload.car_brand) : null;
+      const carModel = payload.car_model ? String(payload.car_model) : null;
+      const carClass = payload.car_class && CAR_CLASSES.includes(payload.car_class as CarClass)
+        ? String(payload.car_class)
+        : null;
       const { data: app, error } = await sb.from("i2_park_applications").insert({
         telegram_id: tgId,
         status: "pending",
@@ -1657,6 +1977,9 @@ async function onMessage(msg: any) {
         license_expiry: iso,
         city,
         park_percent: parkPercent,
+        car_brand: carBrand,
+        car_model: carModel,
+        car_class: carClass,
         payload,
       }).select("id").single();
       if (error || !app) {
@@ -1667,9 +1990,14 @@ async function onMessage(msg: any) {
       await clearDialog(tgId);
       await notifyStaffNewApplication(
         app.id, String(payload.full_name || ""), yandexPhone, emp, city, parkPercent,
+        carBrand, carModel, carClass,
       );
+      const carLine = carBrand || carModel
+        ? `\nАвто: <b>${esc([carBrand, carModel].filter(Boolean).join(" "))}</b>` +
+          (carClass ? ` · ${esc(formatCatalogClass(carClass as CarClass))}` : "")
+        : "";
       return send(chat,
-        "✅ <b>Заявка отправлена</b> сотрудникам парка.\n\n" +
+        "✅ <b>Заявка отправлена</b> сотрудникам парка." + carLine + "\n\n" +
         "Когда админ или сотрудник подтвердит — вас добавят в «Интерсити 2» и откроется кабинет.\n" +
         "Пока ждёте, можно написать /start.",
         { remove_keyboard: true });
@@ -1780,7 +2108,9 @@ async function onMessage(msg: any) {
       }
       await clearDialog(tgId);
       const kb: Btn[][] = cars.map((c) => {
-        const offerClass = pickCarClass(c.category);
+        const offerClass = resolveClassFromCar(
+          c.brand, c.model, undefined, undefined, carLabel(c),
+        ).carClass;
         const label = offerClass ? CAR_CLASS_LABEL[offerClass] : "?";
         return [btn(`${carLabel(c).slice(0, 48)} · ${label}`, `BC|${c.id}`)];
       });
@@ -1956,6 +2286,10 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
         valueAddedTax: typeof app.value_added_tax === "boolean" ? app.value_added_tax : undefined,
         city,
         parkPercent,
+        carBrand: app.car_brand ? String(app.car_brand) : undefined,
+        carModel: app.car_model ? String(app.car_model) : undefined,
+        carClass: app.car_class ? String(app.car_class) : undefined,
+        carClassSource: app.car_class ? "catalog" : undefined,
       });
       await sb.from("i2_park_applications").update({
         status: "approved",
@@ -2116,12 +2450,25 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
   if (data === "SSY") {
     await answer(cq.id, "Синхронизирую…");
     try {
+      let catalogRows = 0;
+      try {
+        catalogRows = (await seedCarCatalog(sb)).rows;
+      } catch (e) {
+        console.error("catalog seed:", e);
+      }
       const result = await syncParkDriversFromFleet(p);
+      // sync не пишет car_class; чиним только незалоченные (fleet/business → catalog)
+      const repaired = await repairUnlockedCatalogClasses(p.id);
       const [text, kb] = await staffHome(sb, p.id, staff);
+      const catMeta = catalogMeta();
       return edit(chat, msgId,
         `🔄 Синк из Fleet: загружено <b>${result.count}</b> (это «всего» в CRM, включая уволенных).\n` +
         `🟢 На линии: <b>${result.online}</b> ` +
         `(своб. ${result.byStatus.free} · занят ${result.byStatus.busy} · заказ ${result.byStatus.in_order}).\n` +
+        `🏷 Класс: catalog lock — sync <b>не перезаписывает</b> car_class.\n` +
+        `🔧 Починено незалоченных: <b>${repaired}</b> (Kia Rio → эконом и т.п.).\n` +
+        `📚 Классификатор СПб: ${catMeta.models} моделей` +
+        (catalogRows ? ` · seed ${catalogRows} строк` : " · уже в БД") + ".\n" +
         `Списание идёт только с <b>активных</b> (не fired).\n` +
         `(TG-привязки не трогаем — они при /start.)\n\n` + text,
         kb);
@@ -2297,6 +2644,109 @@ async function onCallback(cq: any) {
     });
     await answer(cq.id, "Код отправлен");
     return askOtpCode(chat, issued.phone, purpose);
+  }
+
+  // выбор авто из каталога: буква → марка → модель (только кнопки)
+  if (data === "NCBR") {
+    const dialog = await getDialog(cq.from.id);
+    if (!dialog || !String(dialog.step || "").startsWith("new_car")) {
+      return answer(cq.id, "Начните с /start", true);
+    }
+    await answer(cq.id);
+    const payload = { ...dialog.payload };
+    delete payload.car_brand;
+    delete payload.car_model;
+    delete payload.car_class;
+    delete payload.car_letter;
+    delete payload.brand_page;
+    delete payload.model_page;
+    delete payload.model_choices;
+    delete payload.brand_choices;
+    await setDialog(cq.from.id, "new_car_letter", payload);
+    return askCarLetter(chat);
+  }
+  if (data.startsWith("NCLT|")) {
+    const dialog = await getDialog(cq.from.id);
+    if (!dialog || (dialog.step !== "new_car_letter" && dialog.step !== "new_car_brand")) {
+      return answer(cq.id, "Начните с /start", true);
+    }
+    const letter = data.slice(5).slice(0, 1).toUpperCase();
+    if (!letter) return answer(cq.id, "Буква?", true);
+    await answer(cq.id, letter);
+    const payload = { ...dialog.payload, car_letter: letter, brand_page: 0 };
+    await setDialog(cq.from.id, "new_car_brand", payload);
+    return askCarBrand(chat, letter, 0);
+  }
+  if (data.startsWith("NCBL|")) {
+    const dialog = await getDialog(cq.from.id);
+    if (!dialog || dialog.step !== "new_car_brand") {
+      return answer(cq.id, "Начните с /start", true);
+    }
+    const parts = data.split("|");
+    const letter = String(parts[1] || dialog.payload.car_letter || "A").toUpperCase();
+    const page = Math.max(0, Number(parts[2]) || 0);
+    await answer(cq.id);
+    const payload = { ...dialog.payload, car_letter: letter, brand_page: page };
+    await setDialog(cq.from.id, "new_car_brand", payload);
+    return askCarBrand(chat, letter, page);
+  }
+  if (data.startsWith("NCB|")) {
+    const dialog = await getDialog(cq.from.id);
+    if (!dialog || dialog.step !== "new_car_brand") {
+      return answer(cq.id, "Начните с /start", true);
+    }
+    const parts = data.split("|");
+    const letter = String(parts[1] || dialog.payload.car_letter || "").toUpperCase();
+    const idx = Number(parts[2]);
+    const brands = brandsForLetter(letter);
+    const brand = brands[idx];
+    if (!brand) return answer(cq.id, "Марка не найдена", true);
+    await answer(cq.id, brand);
+    const payload = {
+      ...dialog.payload,
+      car_letter: letter,
+      car_brand: brand,
+      model_page: 0,
+      model_choices: listModelsForBrand(brand),
+    };
+    await setDialog(cq.from.id, "new_car_model", payload);
+    return askCarModel(chat, brand, 0);
+  }
+  if (data.startsWith("NCML|")) {
+    const dialog = await getDialog(cq.from.id);
+    if (!dialog || dialog.step !== "new_car_model") {
+      return answer(cq.id, "Начните с /start", true);
+    }
+    const brand = String(dialog.payload.car_brand || "");
+    if (!brand) return answer(cq.id, "Сначала марка", true);
+    const page = Math.max(0, Number(data.slice(5)) || 0);
+    await answer(cq.id);
+    const payload = {
+      ...dialog.payload,
+      model_page: page,
+      model_choices: listModelsForBrand(brand),
+    };
+    await setDialog(cq.from.id, "new_car_model", payload);
+    return askCarModel(chat, brand, page);
+  }
+  if (data.startsWith("NCM|")) {
+    const dialog = await getDialog(cq.from.id);
+    if (!dialog || dialog.step !== "new_car_model") {
+      return answer(cq.id, "Начните с /start", true);
+    }
+    const brand = String(dialog.payload.car_brand || "");
+    const idx = Number(data.slice(4));
+    const choices = listModelsForBrand(brand);
+    const row = choices[idx];
+    if (!row) return answer(cq.id, "Модель не найдена", true);
+    await answer(cq.id, `${row.brand} ${row.model}`);
+    const payload = {
+      ...dialog.payload,
+      car_brand: row.brand,
+      car_model: row.model,
+      car_class: classForYear(row),
+    };
+    return beginVuAfterCar(chat, cq.from.id, payload);
   }
 
   // город регистрации нового водителя
@@ -2501,7 +2951,16 @@ async function onCallback(cq: any) {
     if ("error" in screen) {
       return edit(chat, msgId, `💳 ${esc(screen.error)}`, [[btn("⬅️ Назад", "B")]]);
     }
-    const offer = await resolveShiftOfferForCar(car);
+    const offer = await resolveShiftOfferForCar(car, d);
+    if (offer.carClass) {
+      await persistCatalogClass(d.id, {
+        carClass: offer.carClass,
+        brand: car.brand || d.car_brand,
+        model: car.model || d.car_model,
+        car: [car.brand, car.model].filter(Boolean).join(" ") || d.car,
+        carNumber: car.number || d.car_number,
+      });
+    }
     await setDialog(cq.from.id, "shift_confirm", {
       car_id: car.id,
       car_class: offer.carClass,
@@ -2636,6 +3095,13 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
   if (carMeta) {
     driverPatch.car = [carMeta.brand, carMeta.model].filter(Boolean).join(" ") || null;
     driverPatch.car_number = carMeta.number ?? null;
+    driverPatch.car_brand = carMeta.brand ?? d.car_brand ?? null;
+    driverPatch.car_model = carMeta.model ?? d.car_model ?? null;
+  }
+  // класс смены из dialog (catalog) — фиксируем, sync не сможет перебить
+  if (carClass && CAR_CLASSES.includes(carClass)) {
+    driverPatch.car_class = carClass;
+    driverPatch.car_class_source = "catalog";
   }
   await sb.from("drivers").update(driverPatch).eq("id", d.id);
   await clearDialog(cq.from.id);
