@@ -1,18 +1,18 @@
 /**
- * Импорт активных смен из Fleet («6 смена») в CRM `shifts`
+ * Импорт активных смен из Fleet (все условия со «смена»: 6%/8%/…) в CRM `shifts`
  * без повторного списания дня 1 и без сброса started_at.
  */
 import type { SupabaseClient } from "jsr:@supabase/supabase-js@2";
 import {
+  listWorkRules,
   parseWorkRulePercent,
-  resolveWorkRuleByPercent,
-  SHIFT_ON_PARK_PERCENT,
   type Park,
 } from "./park_add.ts";
 
 export const MIN_SHIFT_DAYS = 6;
 const TZ = "Europe/Moscow";
-const LOOKBACK_DAYS = 14;
+/** Окно поиска стартовой проводки (диспетчерские ежедневные списания). */
+const LOOKBACK_DAYS = 45;
 
 export type ImportBucket =
   | "create"
@@ -26,6 +26,7 @@ export type ImportSample = {
   driver_id: string;
   name: string;
   phone: string | null;
+  rule_name?: string | null;
   started_at: string | null;
   min_end_at: string | null;
   price: number | null;
@@ -35,9 +36,19 @@ export type ImportSample = {
   note?: string;
 };
 
+export type RuleCount = {
+  id: string;
+  name: string;
+  percent: number | null;
+  fleet_not_fired: number;
+  candidates: number;
+};
+
 export type ImportResult = {
   ok: true;
   dry_run: boolean;
+  /** Все shift-правила (имя содержит «смена»). */
+  rules: RuleCount[];
   rule_id: string;
   rule_name: string;
   on_shift: number;
@@ -47,6 +58,7 @@ export type ImportResult = {
   needs_started_at: number;
   no_price: number;
   ambiguous: number;
+  crm_upserted: number;
   samples: ImportSample[];
 };
 
@@ -122,13 +134,11 @@ export function inferStartedAtFromTransactions(
 
   const isShiftLike = (t: typeof debits[number]) => {
     const text = `${t.description || ""} ${t.category_name || ""}`;
-    // аренда / перевод на карту — не старт смены, даже если сумма = цене класса
     if (/аренда|на карту|перевод от партн/i.test(text) && !/смен/i.test(text)) {
       return false;
     }
     if (/смен/i.test(text)) return true;
     if (/интерсити\s*2/i.test(text) && /день\s*\d/i.test(text)) return true;
-    // диспетчерские ежедневные «Списание №211» по цене класса
     if (/списание\s*№?\s*\d+/i.test(text) && knownPrices.has(t.abs)) return true;
     if (knownPrices.has(t.abs) && /ручн/i.test(String(t.category_name || ""))) return true;
     return false;
@@ -137,19 +147,18 @@ export function inferStartedAtFromTransactions(
   const hits = debits.filter(isShiftLike);
   if (!hits.length) return null;
 
-  // Берём самую раннюю в окне lookback; если есть непрерывная серия с одним amount —
-  // старт = первая в серии, заканчивающейся на последней.
   const last = hits[hits.length - 1];
   let first = last;
   for (let i = hits.length - 2; i >= 0; i--) {
     const prev = hits[i];
     const gapMs = first.at.getTime() - prev.at.getTime();
-    // разрыв > 36ч — другая серия
     if (gapMs > 36 * 3600_000) break;
     first = prev;
   }
 
-  const priceFromTx = knownPrices.has(first.abs) ? first.abs : (knownPrices.has(last.abs) ? last.abs : first.abs);
+  const priceFromTx = knownPrices.has(first.abs)
+    ? first.abs
+    : (knownPrices.has(last.abs) ? last.abs : first.abs);
   return {
     started_at: first.at,
     price: priceFromTx > 0 ? priceFromTx : null,
@@ -167,82 +176,156 @@ async function loadClassPrices(sb: SupabaseClient): Promise<Map<string, number>>
   return map;
 }
 
-async function loadDriverTxs(
-  sb: SupabaseClient,
-  parkId: string,
-  driverId: string,
-  fromIso: string,
-): Promise<TxRow[]> {
-  const { data } = await sb.from("transactions")
-    .select("event_at, amount, description, category_name")
-    .eq("park_id", parkId)
-    .eq("driver_id", driverId)
-    .gte("event_at", fromIso)
-    .order("event_at", { ascending: true })
-    .limit(500);
-  return (data || []).map((t) => ({
-    event_at: String(t.event_at),
-    amount: Number(t.amount),
-    description: t.description ?? null,
-    category_name: t.category_name ?? null,
-  }));
+/** Все условия работы, в названии которых есть «смена» (6 смена, 8 смена, …). */
+export async function listShiftWorkRules(park: Park): Promise<Array<{
+  id: string;
+  name: string;
+  percent: number | null;
+}>> {
+  const rules = await listWorkRules(park);
+  return rules
+    .filter((r) => r.id && /смена/i.test(String(r.name || "")))
+    .map((r) => ({
+      id: String(r.id),
+      name: String(r.name || ""),
+      percent: parseWorkRulePercent(String(r.name || "")),
+    }))
+    .sort((a, b) => (a.percent ?? 99) - (b.percent ?? 99));
 }
 
-async function fetchFleetDriverTxs(
-  fleetPost: (path: string, body: unknown) => Promise<any>,
+type FleetShiftDriver = {
+  id: string;
+  last_name: string | null;
+  first_name: string | null;
+  middle_name: string | null;
+  phone: string | null;
+  work_status: string | null;
+  work_rule_id: string;
+};
+
+async function fetchFleetShiftDrivers(
+  fleetPost: (p: Park, path: string, body: unknown) => Promise<any>,
   park: Park,
-  driverId: string,
-  fromIso: string,
-  toIso: string,
-): Promise<TxRow[]> {
-  const rows: TxRow[] = [];
-  let cursor = "";
-  for (let page = 0; page < 5; page++) {
-    const body: Record<string, unknown> = {
-      query: {
-        park: { id: park.fleet_park_id },
-        driver_profile: { id: driverId },
-        // часть парков принимает event_at на уровне transaction
+  shiftRuleIds: Set<string>,
+): Promise<FleetShiftDriver[]> {
+  const out: FleetShiftDriver[] = [];
+  let offset = 0;
+  while (true) {
+    const resp = await fleetPost(park, "/v1/parks/driver-profiles/list", {
+      query: { park: { id: park.fleet_park_id } },
+      fields: {
+        driver_profile: [
+          "id", "first_name", "last_name", "middle_name", "phones",
+          "work_status", "work_rule_id",
+        ],
       },
-      limit: 200,
-    };
-    // Совместимый вариант API driver-profiles/transactions/list
-    const resp = await fleetPost("/v2/parks/driver-profiles/transactions/list", {
-      ...body,
-      query: {
-        park: {
-          id: park.fleet_park_id,
-          driver_profile: {
-            id: driverId,
-            transaction: {
-              event_at: { from: fromIso, to: toIso },
-            },
-          },
-        },
-      },
-      ...(cursor ? { cursor } : {}),
+      limit: 1000,
+      offset,
     });
-    for (const t of resp.transactions ?? []) {
-      rows.push({
+    const page = resp.driver_profiles ?? [];
+    for (const item of page) {
+      const dp = item.driver_profile ?? {};
+      if (!dp.id) continue;
+      const rid = dp.work_rule_id ? String(dp.work_rule_id) : "";
+      if (!shiftRuleIds.has(rid)) continue;
+      if (String(dp.work_status || "") === "fired") continue;
+      out.push({
+        id: String(dp.id),
+        last_name: dp.last_name ?? null,
+        first_name: dp.first_name ?? null,
+        middle_name: dp.middle_name ?? null,
+        phone: dp.phones?.[0] ?? null,
+        work_status: dp.work_status ?? null,
+        work_rule_id: rid,
+      });
+    }
+    offset += page.length;
+    if (!page.length || offset >= (resp.total ?? 0)) break;
+  }
+  return out;
+}
+
+/** Подтянуть в CRM только shift-водителей (без car_* колонок). */
+async function upsertShiftDriversToCrm(
+  sb: SupabaseClient,
+  park: Park,
+  fleetDrivers: FleetShiftDriver[],
+  percentByRule: Map<string, number | null>,
+): Promise<number> {
+  let upserted = 0;
+  const existing = new Set<string>();
+  const ids = fleetDrivers.map((d) => d.id);
+  for (let i = 0; i < ids.length; i += 200) {
+    const chunk = ids.slice(i, i + 200);
+    const { data } = await sb.from("drivers").select("id").in("id", chunk);
+    for (const row of data || []) existing.add(String(row.id));
+  }
+
+  for (const d of fleetDrivers) {
+    const patch = {
+      work_rule_id: d.work_rule_id,
+      park_percent: percentByRule.get(d.work_rule_id) ?? null,
+      work_status: d.work_status,
+      last_name: d.last_name,
+      first_name: d.first_name,
+      middle_name: d.middle_name,
+      phone: d.phone,
+      updated_at: new Date().toISOString(),
+    };
+    if (existing.has(d.id)) {
+      const { error } = await sb.from("drivers").update(patch).eq("id", d.id);
+      if (error) throw new Error(`drivers update ${d.id}: ${error.message}`);
+    } else {
+      const { error } = await sb.from("drivers").insert({
+        id: d.id,
+        park_id: park.id,
+        balance: 0,
+        ...patch,
+      });
+      if (error) throw new Error(`drivers insert ${d.id}: ${error.message}`);
+      upserted++;
+    }
+  }
+  return upserted;
+}
+
+async function loadTxsBatched(
+  sb: SupabaseClient,
+  parkId: string,
+  driverIds: string[],
+  fromIso: string,
+): Promise<Map<string, TxRow[]>> {
+  const map = new Map<string, TxRow[]>();
+  for (const id of driverIds) map.set(id, []);
+  for (let i = 0; i < driverIds.length; i += 80) {
+    const chunk = driverIds.slice(i, i + 80);
+    const { data, error } = await sb.from("transactions")
+      .select("driver_id, event_at, amount, description, category_name")
+      .eq("park_id", parkId)
+      .in("driver_id", chunk)
+      .gte("event_at", fromIso)
+      .order("event_at", { ascending: true })
+      .limit(8000);
+    if (error) throw new Error(`transactions: ${error.message}`);
+    for (const t of data || []) {
+      const id = String(t.driver_id || "");
+      if (!map.has(id)) continue;
+      map.get(id)!.push({
         event_at: String(t.event_at),
-        amount: Number(t.amount ?? 0),
+        amount: Number(t.amount),
         description: t.description ?? null,
         category_name: t.category_name ?? null,
       });
     }
-    cursor = (resp.transactions?.length ?? 0) > 0 ? (resp.cursor ?? "") : "";
-    if (!cursor) break;
   }
-  return rows.sort((a, b) => Date.parse(a.event_at) - Date.parse(b.event_at));
+  return map;
 }
 
 export type ImportDeps = {
   sb: SupabaseClient;
   park: Park;
   helpers: MoscowHelpers;
-  /** POST Fleet helper из index.ts */
   fleetPost: (p: Park, path: string, body: unknown) => Promise<any>;
-  /** Цена по классу авто водителя (каталог); null если нет */
   resolveClassPrice: (driverId: string) => Promise<{
     price: number | null;
     carClass: string | null;
@@ -254,43 +337,48 @@ export type ImportDeps = {
 
 export async function importActiveFleetShifts(deps: ImportDeps): Promise<ImportResult> {
   const { sb, park, helpers, fleetPost, resolveClassPrice, dryRun } = deps;
-  const sampleLimit = deps.sampleLimit ?? 15;
+  const sampleLimit = deps.sampleLimit ?? 20;
   const now = new Date();
   const fromIso = new Date(now.getTime() - LOOKBACK_DAYS * 86400_000).toISOString();
 
-  const rule = await resolveWorkRuleByPercent(park, SHIFT_ON_PARK_PERCENT, { preferShift: true });
-  if (!/смена/i.test(rule.name)) {
-    throw new Error(`Ожидали условие со «смена» на ${SHIFT_ON_PARK_PERCENT}%, получили «${rule.name}»`);
+  const shiftRules = await listShiftWorkRules(park);
+  if (!shiftRules.length) {
+    throw new Error("В парке нет условий работы со словом «смена»");
   }
+  const shiftRuleIds = new Set(shiftRules.map((r) => r.id));
+  const percentByRule = new Map(shiftRules.map((r) => [r.id, r.percent] as const));
+  const ruleNameById = new Map(shiftRules.map((r) => [r.id, r.name] as const));
+
+  const fleetDrivers = await fetchFleetShiftDrivers(fleetPost, park, shiftRuleIds);
+  const fleetCountByRule = new Map<string, number>();
+  for (const r of shiftRules) fleetCountByRule.set(r.id, 0);
+  for (const d of fleetDrivers) {
+    fleetCountByRule.set(d.work_rule_id, (fleetCountByRule.get(d.work_rule_id) || 0) + 1);
+  }
+
+  // Всегда синкаем CRM по live Fleet shift-водителям (без car_*)
+  const crmUpserted = await upsertShiftDriversToCrm(sb, park, fleetDrivers, percentByRule);
 
   const classPrices = await loadClassPrices(sb);
   const knownPrices = new Set([...classPrices.values()].map(amountKey));
 
-  // Кандидаты: на work_rule «6 смена», не fired
-  const candidates: Array<{
-    id: string;
-    last_name: string | null;
-    first_name: string | null;
-    middle_name: string | null;
-    phone: string | null;
-    work_rule_id: string | null;
-    park_percent: number | null;
-  }> = [];
-  for (let from = 0; ; from += 1000) {
-    const { data, error } = await sb.from("drivers")
-      .select("id, last_name, first_name, middle_name, phone, work_rule_id, park_percent, work_status, car, car_number")
-      .eq("park_id", park.id)
-      .eq("work_rule_id", rule.id)
-      .neq("work_status", "fired")
-      .order("id")
-      .range(from, from + 999);
-    if (error) throw new Error(error.message);
-    const page = data || [];
-    for (const row of page) candidates.push(row as typeof candidates[number]);
-    if (page.length < 1000) break;
+  // Кандидаты = live Fleet not-fired на любом shift-правиле
+  const candidates = fleetDrivers.map((d) => ({
+    id: d.id,
+    last_name: d.last_name,
+    first_name: d.first_name,
+    middle_name: d.middle_name,
+    phone: d.phone,
+    work_rule_id: d.work_rule_id,
+    park_percent: percentByRule.get(d.work_rule_id) ?? null,
+  }));
+
+  const candidateCountByRule = new Map<string, number>();
+  for (const r of shiftRules) candidateCountByRule.set(r.id, 0);
+  for (const d of candidates) {
+    candidateCountByRule.set(d.work_rule_id, (candidateCountByRule.get(d.work_rule_id) || 0) + 1);
   }
 
-  // Активные/pending смены бота
   const openShiftByDriver = new Map<string, { id: string; started_at: string; price: number }>();
   {
     const { data, error } = await sb.from("shifts")
@@ -307,7 +395,6 @@ export async function importActiveFleetShifts(deps: ImportDeps): Promise<ImportR
     }
   }
 
-  // TG привязки
   const tgByDriver = new Map<string, number>();
   {
     const ids = candidates.map((c) => c.id);
@@ -322,6 +409,13 @@ export async function importActiveFleetShifts(deps: ImportDeps): Promise<ImportR
       }
     }
   }
+
+  const txsByDriver = await loadTxsBatched(
+    sb,
+    park.id,
+    candidates.map((c) => c.id),
+    fromIso,
+  );
 
   const counts = {
     create: 0,
@@ -338,6 +432,7 @@ export async function importActiveFleetShifts(deps: ImportDeps): Promise<ImportR
 
   for (const d of candidates) {
     const name = fullName(d);
+    const ruleName = ruleNameById.get(d.work_rule_id || "") || null;
     const open = openShiftByDriver.get(d.id);
     if (open) {
       counts.skip_ok++;
@@ -345,6 +440,7 @@ export async function importActiveFleetShifts(deps: ImportDeps): Promise<ImportR
         driver_id: d.id,
         name,
         phone: d.phone,
+        rule_name: ruleName,
         started_at: open.started_at,
         min_end_at: null,
         price: open.price,
@@ -356,22 +452,7 @@ export async function importActiveFleetShifts(deps: ImportDeps): Promise<ImportR
       continue;
     }
 
-    // Проводки: CRM, при пустоте — Fleet
-    let txs = await loadDriverTxs(sb, park.id, d.id, fromIso);
-    if (txs.length < 1) {
-      try {
-        txs = await fetchFleetDriverTxs(
-          (path, body) => fleetPost(park, path, body),
-          park,
-          d.id,
-          fromIso,
-          now.toISOString(),
-        );
-      } catch (e) {
-        console.error("fleet txs:", d.id, e);
-      }
-    }
-
+    const txs = txsByDriver.get(d.id) || [];
     const inferred = inferStartedAtFromTransactions(txs, knownPrices);
     if (!inferred) {
       counts.needs_started_at++;
@@ -379,6 +460,7 @@ export async function importActiveFleetShifts(deps: ImportDeps): Promise<ImportR
         driver_id: d.id,
         name,
         phone: d.phone,
+        rule_name: ruleName,
         started_at: null,
         min_end_at: null,
         price: null,
@@ -390,17 +472,15 @@ export async function importActiveFleetShifts(deps: ImportDeps): Promise<ImportR
       continue;
     }
 
-    const classOffer = await resolveClassPrice(d.id);
     let price = inferred.price;
-    let priceNote = inferred.note;
-    if (!(price && price > 0) || !knownPrices.has(amountKey(price))) {
+    let priceNote = `${inferred.note}; rule=${ruleName}`;
+    const needClass = !(price && price > 0 && knownPrices.has(amountKey(price)));
+    if (needClass) {
+      const classOffer = await resolveClassPrice(d.id);
       if (classOffer.price && classOffer.price > 0) {
         price = classOffer.price;
-        priceNote = `${inferred.note}; price=class ${classOffer.label}`;
+        priceNote = `${priceNote}; price=class ${classOffer.label}`;
       }
-    } else if (classOffer.price && amountKey(classOffer.price) !== amountKey(price)) {
-      // тариф из проводки диспетчера важнее класса
-      priceNote = `${inferred.note}; class would be ${classOffer.price}`;
     }
     if (!(price && price > 0)) {
       counts.no_price++;
@@ -408,6 +488,7 @@ export async function importActiveFleetShifts(deps: ImportDeps): Promise<ImportR
         driver_id: d.id,
         name,
         phone: d.phone,
+        rule_name: ruleName,
         started_at: inferred.started_at.toISOString(),
         min_end_at: null,
         price: null,
@@ -424,6 +505,7 @@ export async function importActiveFleetShifts(deps: ImportDeps): Promise<ImportR
       driver_id: d.id,
       name,
       phone: d.phone,
+      rule_name: ruleName,
       started_at: inferred.started_at.toISOString(),
       min_end_at: billing.min_end_at,
       price,
@@ -470,11 +552,20 @@ export async function importActiveFleetShifts(deps: ImportDeps): Promise<ImportR
     counts.imported++;
   }
 
+  const rulesOut: RuleCount[] = shiftRules.map((r) => ({
+    id: r.id,
+    name: r.name,
+    percent: r.percent,
+    fleet_not_fired: fleetCountByRule.get(r.id) || 0,
+    candidates: candidateCountByRule.get(r.id) || 0,
+  }));
+
   return {
     ok: true,
     dry_run: dryRun,
-    rule_id: rule.id,
-    rule_name: rule.name,
+    rules: rulesOut,
+    rule_id: shiftRules.map((r) => r.id).join(","),
+    rule_name: shiftRules.map((r) => r.name).join(" + "),
     on_shift: candidates.length,
     create: counts.create,
     imported: counts.imported,
@@ -482,6 +573,7 @@ export async function importActiveFleetShifts(deps: ImportDeps): Promise<ImportR
     needs_started_at: counts.needs_started_at,
     no_price: counts.no_price,
     ambiguous: counts.ambiguous,
+    crm_upserted: crmUpserted,
     samples,
   };
 }
@@ -489,14 +581,20 @@ export async function importActiveFleetShifts(deps: ImportDeps): Promise<ImportR
 export function formatImportReport(r: ImportResult): string {
   const lines = [
     r.dry_run ? "📥 <b>Импорт смен (dry-run)</b>" : "📥 <b>Импорт смен — применено</b>",
-    `Условие Fleet: <b>${r.rule_name}</b>`,
-    `На смене в диспетчерской: <b>${r.on_shift}</b>`,
+    `Условия Fleet: <b>${r.rule_name}</b>`,
+  ];
+  for (const rule of r.rules || []) {
+    lines.push(`· ${rule.name}: Fleet <b>${rule.fleet_not_fired}</b>`);
+  }
+  lines.push(
+    `На смене итого: <b>${r.on_shift}</b>` +
+      (r.crm_upserted ? ` · новых в CRM: ${r.crm_upserted}` : ""),
     `• create: <b>${r.create}</b>` + (r.dry_run ? "" : ` · imported: <b>${r.imported}</b>`),
     `• skip_ok (уже в боте): <b>${r.skip_ok}</b>`,
     `• needs_started_at: <b>${r.needs_started_at}</b>`,
     `• no_price: <b>${r.no_price}</b>`,
     `• ambiguous: <b>${r.ambiguous}</b>`,
-  ];
+  );
   if (r.samples.length) {
     lines.push("", "Примеры:");
     for (const s of r.samples.slice(0, 12)) {
@@ -511,7 +609,7 @@ export function formatImportReport(r: ImportResult): string {
         }).format(new Date(s.min_end_at)).replace(",", "")
         : "—";
       lines.push(
-        `• [${s.bucket}] ${s.name}` +
+        `• [${s.bucket}] ${s.rule_name ? s.rule_name + " · " : ""}${s.name}` +
           (s.price != null ? ` · ${Math.round(s.price)} ₽` : "") +
           ` · с ${start}` +
           (s.min_end_at ? ` · до ${end}` : "") +
@@ -520,11 +618,6 @@ export function formatImportReport(r: ImportResult): string {
     }
   }
   return lines.join("\n");
-}
-
-/** Реэкспорт для тестов/админки: правило 6% со «смена». */
-export async function resolveShiftOnRule(park: Park) {
-  return resolveWorkRuleByPercent(park, SHIFT_ON_PARK_PERCENT, { preferShift: true });
 }
 
 export { parseWorkRulePercent };
