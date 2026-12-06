@@ -37,6 +37,9 @@ import {
   staffHome,
   staffKeyboard,
   staffPricesPage,
+  staffReferralPage,
+  staffReportPeriodPage,
+  staffReportsHome,
   staffShiftsPage,
   staffTariffDriversPage,
   staffTariffsHome,
@@ -51,6 +54,13 @@ import {
   type OnlineLiveMeta,
   type Staff,
 } from "./staff.ts";
+import {
+  buildReportXlsx,
+  REPORT_KIND_LABEL,
+  REPORT_PERIOD_LABEL,
+  type ReportKind,
+  type ReportPeriod,
+} from "./reports_xlsx.ts";
 import { createVpnIssuer } from "./vpn/index.ts";
 import {
   canAffordShiftCharge,
@@ -110,6 +120,8 @@ import {
 const FLEET = "https://fleet-api.taxi.yandex.net";
 const MIN_DAYS = 6;
 const VPN_PRICE = 500;
+/** Плата за подключение нового водителя (path=new) при approve заявки. */
+const CONNECT_FEE = 3000;
 const TZ = "Europe/Moscow";
 const CLASS_RANK: Record<CarClass, number> = {
   econom: 1, comfort: 2, comfort_plus: 3, business: 4, premier: 5, ultima: 6,
@@ -174,7 +186,62 @@ type VpnRow = {
 type Btn = { text: string; callback_data: string };
 
 let settings: { token: string; webhook_secret: string } | null = null;
+let cachedBotUsername: string | null = null;
 const vpnIssuer = createVpnIssuer();
+
+async function getBotUsername(): Promise<string | null> {
+  if (cachedBotUsername) return cachedBotUsername;
+  try {
+    const me = await tg("getMe", {});
+    const u = me?.result?.username;
+    if (u) {
+      cachedBotUsername = String(u);
+      return cachedBotUsername;
+    }
+  } catch (e) {
+    console.error("getBotUsername:", e);
+  }
+  return null;
+}
+
+/** Достаёт referral из payload диалога / start-параметра. */
+function referralFromPayload(payload: Record<string, unknown> | null | undefined) {
+  if (!payload) return { referrer_staff_id: null as string | null, referral_code_used: null as string | null, start_payload: null as string | null };
+  return {
+    referrer_staff_id: payload.referrer_staff_id ? String(payload.referrer_staff_id) : null,
+    referral_code_used: payload.referral_code_used ? String(payload.referral_code_used) : null,
+    start_payload: payload.start_payload ? String(payload.start_payload) : null,
+  };
+}
+
+async function resolveReferralCode(codeRaw: string): Promise<{
+  staff_id: string; code: string;
+} | null> {
+  const code = String(codeRaw || "").trim().toLowerCase();
+  if (!code || code.length > 32) return null;
+  const { data } = await sb.from("i2_staff")
+    .select("id, referral_code, active")
+    .ilike("referral_code", code)
+    .eq("active", true)
+    .maybeSingle();
+  if (!data?.id || !data.referral_code) return null;
+  return { staff_id: String(data.id), code: String(data.referral_code) };
+}
+
+/** Парсит /start payload: ref_<code> */
+async function referralFromStartArg(startArg: string): Promise<Record<string, unknown>> {
+  const raw = String(startArg || "").trim();
+  if (!raw) return {};
+  const m = raw.match(/^ref[_-]?([a-zA-Z0-9]{2,32})$/i);
+  if (!m) return { start_payload: raw };
+  const hit = await resolveReferralCode(m[1]);
+  if (!hit) return { start_payload: raw };
+  return {
+    start_payload: raw,
+    referral_code_used: hit.code,
+    referrer_staff_id: hit.staff_id,
+  };
+}
 
 // ---------- Telegram ----------
 
@@ -1187,6 +1254,109 @@ async function chargeDriver(p: Park, d: Driver, amount: number, description: str
 }
 
 /**
+ * Плата за подключение 3000 ₽ при approve нового водителя.
+ * При успехе и наличии referrer — бонус на ledger сотрудника.
+ */
+async function chargeConnectFeeAndMaybeBonus(
+  p: Park,
+  d: Driver,
+  app: {
+    id: string;
+    referrer_staff_id?: string | null;
+    referral_code_used?: string | null;
+  },
+): Promise<{ charged: boolean; bonus: boolean; error?: string; feeId?: string }> {
+  const { data: already } = await sb.from("i2_connect_fees")
+    .select("id, status, bonus_ledger_id")
+    .eq("driver_id", d.id)
+    .eq("status", "charged")
+    .maybeSingle();
+  if (already?.id) {
+    return { charged: true, bonus: !!already.bonus_ledger_id, feeId: String(already.id) };
+  }
+
+  const idemRaw = `cf${String(app.id).replace(/-/g, "")}`;
+  const idem = fleetIdempotencyToken(idemRaw);
+  const { data: feeRow, error: insErr } = await sb.from("i2_connect_fees").insert({
+    driver_id: d.id,
+    application_id: app.id,
+    amount: CONNECT_FEE,
+    status: "pending",
+    fleet_idempotency_key: idem,
+    referrer_staff_id: app.referrer_staff_id || null,
+  }).select("id").single();
+  if (insErr || !feeRow) {
+    const { data: race } = await sb.from("i2_connect_fees")
+      .select("id, status, bonus_ledger_id")
+      .eq("driver_id", d.id)
+      .eq("status", "charged")
+      .maybeSingle();
+    if (race?.id) {
+      return { charged: true, bonus: !!race.bonus_ledger_id, feeId: String(race.id) };
+    }
+    return { charged: false, bonus: false, error: insErr?.message || "insert connect_fee failed" };
+  }
+
+  try {
+    await chargeDriver(
+      p,
+      d,
+      CONNECT_FEE,
+      "Подключение к парку Интерсити 2, 3000 ₽",
+      idem,
+    );
+  } catch (e) {
+    const msg = String(e).slice(0, 500);
+    await sb.from("i2_connect_fees").update({
+      status: "failed",
+      error: msg,
+    }).eq("id", feeRow.id);
+    return { charged: false, bonus: false, error: msg, feeId: String(feeRow.id) };
+  }
+
+  await sb.from("i2_connect_fees").update({
+    status: "charged",
+    charged_at: new Date().toISOString(),
+    error: null,
+  }).eq("id", feeRow.id);
+
+  let bonus = false;
+  if (app.referrer_staff_id) {
+    try {
+      const { data: ledger, error: ledErr } = await sb.from("i2_staff_bonus_ledger").insert({
+        staff_id: app.referrer_staff_id,
+        amount: CONNECT_FEE,
+        kind: "referral_credit",
+        driver_id: d.id,
+        application_id: app.id,
+        connect_fee_id: feeRow.id,
+        note: app.referral_code_used
+          ? `Реферал ${app.referral_code_used} · ${CONNECT_FEE} ₽`
+          : `Реферал · ${CONNECT_FEE} ₽`,
+      }).select("id").single();
+      if (!ledErr && ledger?.id) {
+        const { data: st } = await sb.from("i2_staff")
+          .select("bonus_balance")
+          .eq("id", app.referrer_staff_id)
+          .maybeSingle();
+        const nextBal = Number(st?.bonus_balance || 0) + CONNECT_FEE;
+        await sb.from("i2_staff").update({ bonus_balance: nextBal }).eq("id", app.referrer_staff_id);
+        await sb.from("i2_connect_fees").update({ bonus_ledger_id: ledger.id }).eq("id", feeRow.id);
+        bonus = true;
+      } else if (ledErr && /duplicate|unique/i.test(ledErr.message)) {
+        bonus = true;
+      } else if (ledErr) {
+        console.error("referral bonus ledger:", ledErr.message);
+      }
+    } catch (e) {
+      console.error("referral bonus:", e);
+    }
+  }
+
+  return { charged: true, bonus, feeId: String(feeRow.id) };
+}
+
+/**
  * Fleet X-Idempotency-Token max 32 chars.
  * IMPORTANT: put the varying part (date / day key) FIRST — a UUID without dashes is
  * already 32 chars, so `${uuid}${date}`.slice(0,32) dropped the date and made every
@@ -1692,12 +1862,23 @@ async function askPhone(chat: number) {
 }
 
 async function beginNewDriver(chat: number, tgId: number) {
-  await setDialog(tgId, "new_fio", {});
+  const prev = await getDialog(tgId);
+  const keep = referralFromPayload(prev?.payload);
+  await setDialog(tgId, "new_fio", {
+    ...(keep.referrer_staff_id ? { referrer_staff_id: keep.referrer_staff_id } : {}),
+    ...(keep.referral_code_used ? { referral_code_used: keep.referral_code_used } : {}),
+    ...(keep.start_payload ? { start_payload: keep.start_payload } : {}),
+  });
+  const refHint = keep.referral_code_used
+    ? `\n🎁 Приглашение: код <code>${esc(keep.referral_code_used)}</code>\n`
+    : "";
   await send(chat,
     "🆕 <b>Новый водитель</b>\n\n" +
     "Заполните анкету → заявка уйдёт сотрудникам парка.\n" +
     "В парк добавим <b>только после подтверждения</b> админом или сотрудником.\n" +
-    "Трудовой договор — по желанию позже.\n\n" +
+    "После добавления спишется <b>3000 ₽</b> — плата за подключение.\n" +
+    "Трудовой договор — по желанию позже." +
+    refHint + "\n" +
     "Введите <b>ФИО</b> как в водительском удостоверении (Фамилия Имя Отчество):",
     { remove_keyboard: true });
 }
@@ -2148,8 +2329,13 @@ async function onMessage(msg: any) {
   let staff = await loadStaff(sb, tgId, linked?.link.phone || linked?.driver.phone);
   const dialog = await getDialog(tgId);
 
-  if (msg.text === "/start") {
+  if (msg.text === "/start" || String(msg.text || "").startsWith("/start ")) {
+    const startArg = String(msg.text || "").replace(/^\/start(?:@\w+)?\s*/i, "").trim();
+    const refPayload = startArg ? await referralFromStartArg(startArg) : {};
     await clearDialog(tgId);
+    if (Object.keys(refPayload).length) {
+      await setDialog(tgId, "path_choice", refPayload);
+    }
     if (staff && !linked) {
       return openStaffHome(chat, staff, false);
     }
@@ -2164,6 +2350,11 @@ async function onMessage(msg: any) {
       const [text, kb] = await cabinet(p, d, linked.link);
       await send(chat, text, { inline_keyboard: kb });
       return;
+    }
+    if (refPayload.referral_code_used) {
+      await send(chat,
+        `🎁 Вы открыли бота по приглашению (<code>${esc(String(refPayload.referral_code_used))}</code>).` +
+        `\nПосле регистрации и подтверждения сотрудником с баланса спишется <b>${CONNECT_FEE} ₽</b> за подключение.`);
     }
     return askPhone(chat);
   }
@@ -2278,6 +2469,7 @@ async function onMessage(msg: any) {
       const carClass = payload.car_class && CAR_CLASSES.includes(payload.car_class as CarClass)
         ? String(payload.car_class)
         : null;
+      const ref = referralFromPayload(payload);
       const { data: app, error } = await sb.from("i2_park_applications").insert({
         telegram_id: tgId,
         status: "pending",
@@ -2297,6 +2489,9 @@ async function onMessage(msg: any) {
         car_brand: carBrand,
         car_model: carModel,
         car_class: carClass,
+        referrer_staff_id: ref.referrer_staff_id,
+        referral_code_used: ref.referral_code_used,
+        start_payload: ref.start_payload,
         payload,
       }).select("id").single();
       if (error || !app) {
@@ -2672,10 +2867,35 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
         driverId,
         String(app.yandex_phone),
       );
+
+      // Плата 3000 ₽ только для новых (этот флоу = path=new). Existing сюда не попадает.
+      const { data: dRow } = await sb.from("drivers").select("*").eq("id", driverId).maybeSingle();
+      let feeLine = "";
+      if (dRow) {
+        const fee = await chargeConnectFeeAndMaybeBonus(p, {
+          ...(dRow as Driver),
+          balance: Number(dRow.balance || 0),
+        }, {
+          id: appId,
+          referrer_staff_id: app.referrer_staff_id ? String(app.referrer_staff_id) : null,
+          referral_code_used: app.referral_code_used ? String(app.referral_code_used) : null,
+        });
+        if (fee.charged) {
+          feeLine = `\n💳 Списано <b>${CONNECT_FEE} ₽</b> за подключение` +
+            (fee.bonus ? " · реферальный бонус начислен" : "");
+          try {
+            await send(Number(app.telegram_id),
+              `💳 С баланса списано <b>${CONNECT_FEE} ₽</b> — плата за подключение к парку «Интерсити 2».`);
+          } catch { /* ignore */ }
+        } else {
+          feeLine = `\n⚠️ Плата ${CONNECT_FEE} ₽ не списалась: ${esc((fee.error || "?").slice(0, 160))}`;
+        }
+      }
+
       // finishParkAdd sends to driver chat; also confirm to staff
       const [text, kb] = await staffAppsPage(sb, 0);
       return edit(chat, msgId,
-        `✅ <b>${esc(app.full_name)}</b> добавлен в парк.\n\n` + text, kb);
+        `✅ <b>${esc(app.full_name)}</b> добавлен в парк.${feeLine}\n\n` + text, kb);
     } catch (e) {
       console.error("approve app:", e);
       return send(chat, `❌ Не удалось добавить в Fleet: ${esc(String(e).slice(0, 280))}`);
@@ -2817,15 +3037,67 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
     const [text, kb] = await staffDriversPage(sb, p.id, page);
     return edit(chat, msgId, text, kb);
   }
-  if (data.startsWith("SR|")) {
+  if (data.startsWith("SRN|") || data.startsWith("SRE|") || data.startsWith("SR|")) {
     await answer(cq.id);
+    const path: "new" | "existing" = data.startsWith("SRE|") ? "existing" : "new";
     const page = Number(data.split("|")[1] || 0);
     try {
-      const [text, kb] = await staffBotRegsPage(sb, p.id, page);
+      const [text, kb] = await staffBotRegsPage(sb, p.id, page, path);
       return edit(chat, msgId, text, kb);
     } catch (e) {
       console.error("bot regs page:", e);
       return send(chat, `❌ Регистрации: ${esc(String(e).slice(0, 280))}`);
+    }
+  }
+  if (data === "SREF") {
+    await answer(cq.id);
+    const username = await getBotUsername();
+    const [text, kb] = await staffReferralPage(sb, staff, username);
+    return edit(chat, msgId, text, kb);
+  }
+  if (data === "SX") {
+    await answer(cq.id);
+    const [text, kb] = staffReportsHome();
+    return edit(chat, msgId, text, kb);
+  }
+  if (data.startsWith("SX|")) {
+    await answer(cq.id);
+    const kind = data.slice(3);
+    const [text, kb] = staffReportPeriodPage(kind);
+    return edit(chat, msgId, text, kb);
+  }
+  if (data.startsWith("SXP|")) {
+    const parts = data.split("|");
+    const kind = parts[1] as ReportKind;
+    const period = parts[2] as ReportPeriod;
+    const allowedKinds: ReportKind[] = ["drivers", "shifts", "regs_new", "regs_existing", "referrals"];
+    const allowedPeriods: ReportPeriod[] = ["1", "7", "30"];
+    if (!allowedKinds.includes(kind) || !allowedPeriods.includes(period)) {
+      return answer(cq.id, "Неизвестный отчёт", true);
+    }
+    await answer(cq.id, "Готовлю xlsx…");
+    try {
+      const report = await buildReportXlsx(sb, p.id, kind, period);
+      const asBlobPart = (u: Uint8Array) =>
+        u.buffer.slice(u.byteOffset, u.byteOffset + u.byteLength) as ArrayBuffer;
+      const form = new FormData();
+      form.append("chat_id", String(chat));
+      form.append(
+        "document",
+        new Blob([asBlobPart(report.bytes)], {
+          type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        }),
+        report.filename,
+      );
+      form.append(
+        "caption",
+        `📊 ${REPORT_KIND_LABEL[kind]} · ${REPORT_PERIOD_LABEL[period]} · строк: ${report.rows}`,
+      );
+      await tgForm("sendDocument", form);
+      return;
+    } catch (e) {
+      console.error("xlsx report:", e);
+      return send(chat, `❌ Отчёт: ${esc(String(e).slice(0, 280))}`);
     }
   }
   if (data === "SDS") {
@@ -3065,7 +3337,8 @@ async function onCallback(cq: any) {
   if (data === "S" || data.startsWith("SC") || data.startsWith("SV") || data.startsWith("SH") ||
       data === "SHRF" || data.startsWith("SW") ||
       data === "SP" || data.startsWith("SPE") || data.startsWith("SA") || data.startsWith("SD") ||
-      data.startsWith("SR|") ||
+      data.startsWith("SR|") || data.startsWith("SRN|") || data.startsWith("SRE|") ||
+      data === "SREF" || data === "SX" || data.startsWith("SX|") || data.startsWith("SXP|") ||
       data === "SSY" || data === "SIS" || data === "SISY" ||
       data === "SF" || data.startsWith("SF|") || data.startsWith("SF0|") ||
       data === "SB" || data.startsWith("SB%") || data.startsWith("SBL|") ||
