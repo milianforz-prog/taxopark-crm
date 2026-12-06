@@ -97,6 +97,11 @@ import {
   type FuelType,
   type Transmission,
 } from "./car_create.ts";
+import {
+  formatImportReport,
+  importActiveFleetShifts,
+  type ImportResult,
+} from "./import_shifts.ts";
 
 const FLEET = "https://fleet-api.taxi.yandex.net";
 const MIN_DAYS = 6;
@@ -1269,6 +1274,47 @@ async function refreshOnlineFromFleet(p: Park): Promise<OnlineLiveMeta> {
     source: "fleet",
     scanned,
   };
+}
+
+/** Только work_rule_id / park_percent — update существующих строк (без upsert car_*). */
+async function syncDriverWorkRulesFromFleet(p: Park): Promise<{ count: number; ruleName: string }> {
+  const rule = await resolveWorkRuleByPercent(p, SHIFT_ON_PARK_PERCENT, { preferShift: true });
+  const rules = await listWorkRules(p);
+  const percentByRule = new Map<string, number | null>();
+  for (const r of rules) {
+    if (r.id) percentByRule.set(r.id, parseWorkRulePercent(String(r.name || "")));
+  }
+  let offset = 0;
+  let count = 0;
+  while (true) {
+    const resp = await fleet(p, "/v1/parks/driver-profiles/list", {
+      query: { park: { id: p.fleet_park_id } },
+      fields: {
+        driver_profile: ["id", "work_status", "work_rule_id"],
+      },
+      limit: 1000,
+      offset,
+    });
+    const page = resp.driver_profiles ?? [];
+    for (const item of page) {
+      const dp = item.driver_profile ?? {};
+      if (!dp.id) continue;
+      const workRuleId = dp.work_rule_id ? String(dp.work_rule_id) : null;
+      const { error } = await sb.from("drivers").update({
+        work_rule_id: workRuleId,
+        park_percent: workRuleId && percentByRule.has(workRuleId)
+          ? percentByRule.get(workRuleId) ?? null
+          : null,
+        work_status: dp.work_status ?? null,
+        updated_at: new Date().toISOString(),
+      }).eq("id", dp.id);
+      if (error) throw new Error(`drivers work_rule update: ${error.message}`);
+      count++;
+    }
+    offset += page.length;
+    if (!page.length || offset >= (resp.total ?? 0)) break;
+  }
+  return { count, ruleName: rule.name };
 }
 
 /** Подтянуть всех водителей парка из Fleet в CRM `drivers` (как sync). */
@@ -2797,6 +2843,23 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
       return send(chat, `❌ Синк не удался: ${esc(String(e).slice(0, 280))}`);
     }
   }
+  if (data === "SIS" || data === "SISY") {
+    const apply = data === "SISY";
+    await answer(cq.id, apply ? "Импортирую…" : "Считаю dry-run…");
+    try {
+      // CRM work_rule_id уже после «Синк водителей»; полный re-sync здесь не делаем.
+      const result = await processImportActiveShifts(p, !apply);
+      const kb: Btn[][] = [];
+      if (!apply && result.create > 0) {
+        kb.push([btn(`✅ Применить create (${result.create})`, "SISY")]);
+      }
+      kb.push([btn("🔄 Dry-run ещё раз", "SIS")], [btn("⬅️ Админ", "S")]);
+      return edit(chat, msgId, formatImportReport(result), kb);
+    } catch (e) {
+      console.error("import shifts:", e);
+      return send(chat, `❌ Импорт смен: ${esc(String(e).slice(0, 280))}`);
+    }
+  }
   if (data === "SB") {
     await answer(cq.id);
     let counts: Map<number, number>;
@@ -2934,7 +2997,8 @@ async function onCallback(cq: any) {
   if (data === "S" || data.startsWith("SC") || data.startsWith("SV") || data.startsWith("SH") ||
       data === "SHRF" || data.startsWith("SW") ||
       data === "SP" || data.startsWith("SPE") || data.startsWith("SA") || data.startsWith("SD") ||
-      data === "SSY" || data === "SB" || data.startsWith("SB%") || data.startsWith("SBL|") ||
+      data === "SSY" || data === "SIS" || data === "SISY" ||
+      data === "SB" || data.startsWith("SB%") || data.startsWith("SBL|") ||
       data.startsWith("SBA|") || data === "SBY" || data === "SBN" ||
       data === "ST" || data.startsWith("STA") || data.startsWith("STR")) {
     if (!staff) return answer(cq.id, "Нет доступа сотрудника", true);
@@ -3898,6 +3962,43 @@ async function processShiftReport() {
   return { staff: ids.length };
 }
 
+async function processImportActiveShifts(p: Park, dryRun: boolean): Promise<ImportResult> {
+  return importActiveFleetShifts({
+    sb,
+    park: p,
+    helpers: { nextMoscowMidnight, moscowDateKey },
+    fleetPost: fleet,
+    resolveClassPrice: async (driverId) => {
+      try {
+        const offer = await resolveShiftOffer(p, driverId);
+        if (offer.price && offer.carClass) {
+          return { price: offer.price, carClass: offer.carClass, label: offer.label };
+        }
+        // fallback: разбор CRM car «Brand Model» через каталог (без колонки car_class)
+        const { data: d } = await sb.from("drivers")
+          .select("car")
+          .eq("id", driverId)
+          .maybeSingle();
+        const resolved = resolveClassFromCar(null, null, undefined, undefined, d?.car || "");
+        if (resolved.carClass) {
+          const price = await classShiftPrice(resolved.carClass);
+          return {
+            price,
+            carClass: resolved.carClass,
+            label: CAR_CLASS_LABEL[resolved.carClass],
+          };
+        }
+        return { price: offer.price, carClass: offer.carClass, label: offer.label };
+      } catch (e) {
+        console.error("resolveClassPrice import:", driverId, e);
+        return { price: null, carClass: null, label: "—" };
+      }
+    },
+    dryRun,
+    sampleLimit: 20,
+  });
+}
+
 /** Ежедневные списания смен (cron 00:00 МСК): до 6 списаний с started_at. */
 async function processShiftBilling(p: Park): Promise<{ charged: number; ended: number; skipped: number }> {
   const now = new Date();
@@ -4029,8 +4130,11 @@ Deno.serve(async (req) => {
   const url = new URL(req.url);
   const task = url.searchParams.get("task");
 
-  // Внутренние задачи (cron / ручной вызов): vpn_billing, shift_report, shift_billing.
-  if (task === "vpn_billing" || task === "shift_report" || task === "shift_billing") {
+  // Внутренние задачи (cron / ручной вызов): vpn_billing, shift_report, shift_billing, import_active_shifts.
+  if (
+    task === "vpn_billing" || task === "shift_report" || task === "shift_billing" ||
+    task === "import_active_shifts"
+  ) {
     try {
       await ensureBotSettings();
     } catch {
@@ -4053,13 +4157,36 @@ Deno.serve(async (req) => {
           headers: { "Content-Type": "application/json" },
         });
       }
+      if (task === "import_active_shifts") {
+        const p = await park();
+        if (!p) return new Response("no park", { status: 500 });
+        const dryRun = url.searchParams.get("dry_run") !== "0";
+        // sync=1 — точечно обновить work_rule_id/% (медленно на всём парке).
+        if (url.searchParams.get("sync") === "1") {
+          try {
+            await syncDriverWorkRulesFromFleet(p);
+          } catch (e) {
+            console.error("import pre-sync work rules:", e);
+          }
+        }
+        const result = await processImportActiveShifts(p, dryRun);
+        return new Response(JSON.stringify(result), {
+          headers: { "Content-Type": "application/json" },
+        });
+      }
       const result = await processShiftReport();
       return new Response(JSON.stringify({ ok: true, ...result }), {
         headers: { "Content-Type": "application/json" },
       });
     } catch (e) {
       console.error(`${task}:`, e);
-      return new Response("error", { status: 500 });
+      return new Response(JSON.stringify({
+        ok: false,
+        error: String(e?.message || e).slice(0, 500),
+      }), {
+        status: 500,
+        headers: { "Content-Type": "application/json" },
+      });
     }
   }
 
