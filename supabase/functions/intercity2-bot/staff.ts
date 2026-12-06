@@ -702,14 +702,16 @@ export async function staffShiftsPage(
       const name = d
         ? [d.last_name, d.first_name, d.middle_name].filter(Boolean).join(" ") || "без имени"
         : await driverLabel(sb, row.driver_id);
-      const days = Math.floor((Date.now() - Date.parse(row.started_at)) / 86400_000) + 1;
       const canEnd = Date.now() >= Date.parse(row.min_end_at);
       const fleetSt = d?.current_status || "—";
       const online = FLEET_ONLINE.includes(fleetSt as typeof FLEET_ONLINE[number]) ? "🟢" : "⚫";
       const charged = Math.min(6, Math.max(0, Number(row.charge_count || 0)));
       lines.push(`• ${online} ${esc(name)} · ${esc(d?.phone || "—")}`);
       lines.push(
-        `  смена ${Math.round(Number(row.price))} ₽/день · с ${fmt(row.started_at)} · ${days}-й день · списано ${charged}/6 · Fleet: <b>${esc(fleetSt)}</b>`,
+        `  смена ${Math.round(Number(row.price))} ₽/день · с ${fmt(row.started_at)}` +
+          ` · оплачено ${charged}/6` +
+          (row.next_charge_at ? ` · след. ${fmt(row.next_charge_at)}` : "") +
+          ` · Fleet: <b>${esc(fleetSt)}</b>`,
       );
       kb.push([btn(`ℹ️ ${String(name).slice(0, 28)}`, `SDI|${row.driver_id}`)]);
       if (canEnd) kb.push([btn(`⛔ Снять · ${String(name).slice(0, 20)}`, `SHE|${row.id}`)]);
@@ -803,17 +805,17 @@ export async function staffWorkingPage(
 export async function staffEndShift(
   sb: SupabaseClient,
   shiftId: string,
-): Promise<{ ok: boolean; error?: string }> {
+): Promise<{ ok: boolean; error?: string; driver_id?: string }> {
   const { data, error } = await sb.from("shifts").update({
     status: "ended",
     ended_at: new Date().toISOString(),
     ended_reason: "сотрудник снял",
     next_charge_at: null,
     error: "завершена сотрудником (бот Интерсити 2)",
-  }).eq("id", shiftId).eq("status", "active").select("id").maybeSingle();
+  }).eq("id", shiftId).eq("status", "active").select("id, driver_id").maybeSingle();
   if (error) return { ok: false, error: error.message };
   if (!data) return { ok: false, error: "Смена не найдена или уже снята" };
-  return { ok: true };
+  return { ok: true, driver_id: data.driver_id ? String(data.driver_id) : undefined };
 }
 
 export async function staffPricesPage(

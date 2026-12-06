@@ -47,10 +47,17 @@ import {
 } from "./staff.ts";
 import { createVpnIssuer } from "./vpn/index.ts";
 import {
+  canAffordShiftCharge,
   createDriverInPark,
+  ensureShiftBalanceLimit,
   findInParkByPhone,
+  isBelowShiftBalanceFloor,
   listWorkRules,
-  parkPercentForCity,
+  NEW_DRIVER_PARK_PERCENT,
+  setDriverWorkPercent,
+  SHIFT_BALANCE_FLOOR,
+  SHIFT_OFF_PARK_PERCENT,
+  SHIFT_ON_PARK_PERCENT,
   toFleetPhone,
   type EmploymentType,
   type TaxSystem,
@@ -658,13 +665,19 @@ async function shiftConfirmScreen(
   }
   d = await refresh(p, d);
   const until = new Date(Date.now() + MIN_DAYS * 86400_000).toISOString();
+  const after = d.balance - offer.price;
+  const floorHint = after < 0
+    ? `\n📉 Допустимый минус на смене: до <b>${money(SHIFT_BALANCE_FLOOR)}</b>`
+    : "";
   const text =
     `🛒 <b>Включить смену?</b>\n\n` +
     `🚗 ${esc(carLabel(car))}\n` +
     `🏷 Класс: <b>${esc(offer.label)}</b>\n` +
     `💳 Сегодня к оплате: <b>${money(offer.price)}</b> (1 из ${MIN_DAYS})\n` +
     `📅 Далее: каждый день в <b>00:00 МСК</b> ещё ${MIN_DAYS - 1} дней — цена смены\n` +
-    `💰 Баланс: ${money(d.balance)} → ${money(d.balance - offer.price)}\n` +
+    `💰 Баланс: ${money(d.balance)} → ${money(after)}\n` +
+    `📊 Условия: <b>${SHIFT_ON_PARK_PERCENT}%</b> на время смены` +
+    floorHint + `\n` +
     `🔒 Отключить не раньше чем через <b>${MIN_DAYS} дней</b> — с ${fmt(until)}.`;
   return [text, [[btn("✅ Оплатить и включить", "Y"), btn("❌ Отмена", "R")]]];
 }
@@ -761,10 +774,13 @@ async function cabinet(p: Park, d: Driver, link: Link): Promise<[string, Btn[][]
   void ok;
 
   if (shift) {
-    const days = Math.floor((Date.now() - Date.parse(shift.started_at)) / 86400_000) + 1;
+    // День смены = число списаний (1 при включении, далее cron 00:00 МСК), не «полные сутки».
     const charged = Math.min(MIN_DAYS, Math.max(0, shift.charge_count || 0));
     lines.push(`🕐 <b>Смена активна</b> · ${money(shift.price)}/день`);
-    lines.push(`📅 С ${fmt(shift.started_at)} · ${days}-й день · списано <b>${charged}/${MIN_DAYS}</b>`);
+    lines.push(
+      `📅 С ${fmt(shift.started_at)} · оплачено <b>${charged}/${MIN_DAYS}</b>` +
+        (charged > 0 ? ` (день ${charged})` : ""),
+    );
     if (shift.next_charge_at && charged < MIN_DAYS) {
       lines.push(`💳 Следующее списание: <b>${fmt(shift.next_charge_at)}</b> (00:00 МСК)`);
     } else if (charged >= MIN_DAYS) {
@@ -951,7 +967,22 @@ async function chargeDriver(p: Park, d: Driver, amount: number, description: str
     amount: (-amount).toFixed(2),
     category_id: "partner_service_manual",
     description,
-  }, { "X-Idempotency-Token": idempotency.replace(/-/g, "").slice(0, 32) });
+  }, { "X-Idempotency-Token": fleetIdempotencyToken(idempotency) });
+}
+
+/**
+ * Fleet X-Idempotency-Token max 32 chars.
+ * IMPORTANT: put the varying part (date / day key) FIRST — a UUID without dashes is
+ * already 32 chars, so `${uuid}${date}`.slice(0,32) dropped the date and made every
+ * daily shift charge collide with day 1 (Fleet no-op, charge_count still ++).
+ */
+function fleetIdempotencyToken(raw: string): string {
+  return String(raw || "").replace(/[^a-zA-Z0-9]/g, "").slice(0, 32);
+}
+
+/** Idempotency for shift debits: `sYYYYMMDD` + truncated shift id. */
+function shiftChargeIdempotency(shiftId: string, when = new Date()): string {
+  return fleetIdempotencyToken(`s${moscowDateKey(when)}${shiftId}`);
 }
 
 /**
@@ -1339,7 +1370,8 @@ async function processVpnBilling(p: Park) {
       }
       continue;
     }
-    const idem = `${row.id}${String(row.next_charge_at || "").slice(0, 10)}`.replace(/-/g, "").slice(0, 32);
+    const vpnDay = String(row.next_charge_at || now).slice(0, 10);
+    const idem = fleetIdempotencyToken(`v${vpnDay}${row.id}`);
     try {
       await chargeDriver(p, d, price, `VPN Интерсити 2 (ежемесячно), ${fmt(now)}`, idem);
     } catch (e) {
@@ -1952,7 +1984,7 @@ async function onMessage(msg: any) {
       const city = (payload.city === "msk" || payload.city === "other" || payload.city === "spb")
         ? payload.city
         : "spb";
-      const parkPercent = Number(payload.park_percent) || parkPercentForCity(city);
+      const parkPercent = Number(payload.park_percent) || NEW_DRIVER_PARK_PERCENT;
       const carBrand = payload.car_brand ? String(payload.car_brand) : null;
       const carModel = payload.car_model ? String(payload.car_model) : null;
       const carClass = payload.car_class && CAR_CLASSES.includes(payload.car_class as CarClass)
@@ -2265,9 +2297,8 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
       const city = (app.city === "msk" || app.city === "other" || app.city === "spb")
         ? app.city
         : "spb";
-      const parkPercent = app.park_percent != null
-        ? Number(app.park_percent)
-        : parkPercentForCity(city);
+      // Все новые водители — 3% (смена потом поднимает до 6%).
+      const parkPercent = NEW_DRIVER_PARK_PERCENT;
       const { driverId } = await createDriverInPark(sb, p, {
         phone: String(app.yandex_phone),
         fullName: String(app.full_name),
@@ -2408,9 +2439,23 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
     const shiftId = data.slice(4);
     const result = await staffEndShift(sb, shiftId);
     if (!result.ok) return answer(cq.id, result.error || "Ошибка", true);
+    if (result.driver_id) {
+      try {
+        await setDriverWorkPercent(sb, p, result.driver_id, SHIFT_OFF_PARK_PERCENT, {
+          preferShift: false,
+        });
+      } catch (e) {
+        console.error("staff end shift work rule:", result.driver_id, e);
+      }
+    }
     await answer(cq.id, "Смена снята");
     const [text, kb] = await staffShiftsPage(sb, p.id, 0);
-    return edit(chat, msgId, "✅ Смена снята сотрудником.\n\n" + text, kb);
+    return edit(
+      chat,
+      msgId,
+      `✅ Смена снята сотрудником. Условия водителя: <b>${SHIFT_OFF_PARK_PERCENT}%</b>.\n\n` + text,
+      kb,
+    );
   }
   if (data === "SP") {
     await answer(cq.id);
@@ -2754,7 +2799,7 @@ async function onCallback(cq: any) {
     }
     const cityRaw = data.slice(4);
     const city = (cityRaw === "msk" || cityRaw === "other" || cityRaw === "spb") ? cityRaw : "spb";
-    const parkPercent = parkPercentForCity(city);
+    const parkPercent = NEW_DRIVER_PARK_PERCENT;
     await answer(cq.id, CITY_LABEL[city]);
     await setDialog(cq.from.id, "new_employment", {
       ...dialog.payload,
@@ -2999,10 +3044,20 @@ async function onCallback(cq: any) {
         ended_reason: "водитель отключил",
         next_charge_at: null,
       }).eq("id", shift.id);
+      try {
+        await setDriverWorkPercent(sb, p, d.id, SHIFT_OFF_PARK_PERCENT, { preferShift: false });
+      } catch (e) {
+        console.error("shift off work rule:", d.id, e);
+      }
     }
     await answer(cq.id, "Смена отключена");
     const [text, kb] = await cabinet(p, d, link);
-    return edit(chat, msgId, "✅ <b>Смена отключена.</b>\n\n" + text, kb);
+    return edit(
+      chat,
+      msgId,
+      `✅ <b>Смена отключена.</b> Условия работы: <b>${SHIFT_OFF_PARK_PERCENT}%</b>.\n\n` + text,
+      kb,
+    );
   }
 
   await answer(cq.id);
@@ -3034,12 +3089,39 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
     return edit(chat, msgId, text, kb);
   }
   d = await refresh(p, d);
-  if (d.balance < price) {
-    return answer(cq.id, `Недостаточно средств: ${money(d.balance)}, смена ${money(price)}.`, true);
+  if (!canAffordShiftCharge(d.balance, price)) {
+    if (isBelowShiftBalanceFloor(d.balance)) {
+      try {
+        await setDriverWorkPercent(sb, p, d.id, SHIFT_OFF_PARK_PERCENT, { preferShift: false });
+      } catch (e) {
+        console.error("below floor work rule on buy:", d.id, e);
+      }
+      return answer(
+        cq.id,
+        `Пополните баланс: на счёте ${money(d.balance)}, лимит смены ${money(SHIFT_BALANCE_FLOOR)}. ` +
+          `Условия переключены на ${SHIFT_OFF_PARK_PERCENT}%.`,
+        true,
+      );
+    }
+    return answer(
+      cq.id,
+      `Недостаточно средств с учётом лимита ${money(SHIFT_BALANCE_FLOOR)}: ` +
+        `баланс ${money(d.balance)}, смена ${money(price)}. Пополните баланс.`,
+      true,
+    );
   }
 
   const now = new Date();
   const nextCharge = nextMoscowMidnight(now);
+  // Снять зависшие pending (падение Edge / таймаут до failed), иначе unique shifts_one_open.
+  await sb.from("shifts").update({
+    status: "failed",
+    ended_at: now.toISOString(),
+    ended_reason: "зависшая покупка",
+    error: "auto-fail stale pending before retry",
+    next_charge_at: null,
+  }).eq("driver_id", d.id).eq("status", "pending");
+
   const { data: shift, error } = await sb.from("shifts").insert({
     driver_id: d.id, park_id: p.id, price, status: "pending", telegram_id: cq.from.id,
     started_at: now.toISOString(),
@@ -3048,7 +3130,18 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
     last_charged_at: null,
     next_charge_at: nextCharge.toISOString(),
   }).select().single();
-  if (error) return answer(cq.id, "Покупка уже обрабатывается…");
+  if (error || !shift) {
+    console.error("shift insert:", error);
+    const msg = String(error?.message || error?.code || "unknown");
+    const isBusy = /shifts_one_open|duplicate key|unique/i.test(msg);
+    return answer(
+      cq.id,
+      isBusy
+        ? "Покупка уже обрабатывается или смена уже активна. Обновите кабинет."
+        : `Не удалось создать смену: ${msg.slice(0, 160)}`,
+      true,
+    );
+  }
   await answer(cq.id, "⏳ Включаю смену…");
 
   try {
@@ -3069,16 +3162,26 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
   }
 
   try {
+    try {
+      await ensureShiftBalanceLimit(p, d.id);
+    } catch (e) {
+      console.error("shift balance_limit before charge:", d.id, e);
+    }
     await chargeDriver(
       p, d, price,
       `Смена Интерсити 2 (${label}), день 1/${MIN_DAYS}, ${fmt(now.toISOString())}`,
-      `${shift.id}${moscowDateKey(now)}`.replace(/-/g, "").slice(0, 32),
+      shiftChargeIdempotency(shift.id, now),
     );
   } catch (e) {
     console.error("списание смены:", e);
     await sb.from("shifts").update({ status: "failed", error: String(e).slice(0, 500) }).eq("id", shift.id);
     await clearDialog(cq.from.id);
-    return edit(chat, msgId, "❌ Не удалось оплатить смену.", [[btn("⬅️ В кабинет", "R")]]);
+    return edit(
+      chat,
+      msgId,
+      `❌ Не удалось оплатить смену: ${esc(String(e).slice(0, 180))}`,
+      [[btn("⬅️ В кабинет", "R")]],
+    );
   }
   await sb.from("shifts").update({
     status: "active",
@@ -3101,12 +3204,20 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
     driverPatch.car_class_source = "catalog";
   }
   await sb.from("drivers").update(driverPatch).eq("id", d.id);
+  let workPctNote = `${SHIFT_ON_PARK_PERCENT}%`;
+  try {
+    await setDriverWorkPercent(sb, p, d.id, SHIFT_ON_PARK_PERCENT, { preferShift: true });
+  } catch (e) {
+    console.error("shift on work rule:", d.id, e);
+    workPctNote = `${SHIFT_ON_PARK_PERCENT}% (не удалось сменить в Fleet — диспетчер)`;
+  }
   await clearDialog(cq.from.id);
   const [text, kb] = await cabinet(p, d, link);
   const carName = carMeta ? carLabel(carMeta) : String(dialog.payload.car_label || "");
   return edit(chat, msgId,
     `✅ <b>Смена включена</b> (${esc(label)}${carName ? ` · ${esc(carName)}` : ""}).\n` +
-    `Списано сегодня ${money(price)}; дальше — ежедневно в 00:00 МСК до ${MIN_DAYS} дней.\n\n` + text,
+    `Списано сегодня ${money(price)}; дальше — ежедневно в 00:00 МСК до ${MIN_DAYS} дней.\n` +
+    `Условия работы: <b>${esc(workPctNote)}</b>.\n\n` + text,
     kb);
 }
 
@@ -3195,16 +3306,27 @@ async function processShiftBilling(p: Park): Promise<{ charged: number; ended: n
       }
     };
 
-    if (d.balance < price) {
+    if (isBelowShiftBalanceFloor(d.balance) || !canAffordShiftCharge(d.balance, price)) {
       await endShift(
-        "недостаточно средств",
-        `🕐 Смена отключена: на балансе ${money(d.balance)}, нужно ${money(price)} для ежедневного списания (${dayNum}/${MIN_DAYS}).`,
+        "баланс ниже лимита −8000",
+        `💰 Пополните баланс: на счёте ${money(d.balance)}, лимит смены ${money(SHIFT_BALANCE_FLOOR)}. ` +
+          `Смена отключена; условия работы: <b>${SHIFT_OFF_PARK_PERCENT}%</b>.`,
       );
+      try {
+        await setDriverWorkPercent(sb, p, d.id, SHIFT_OFF_PARK_PERCENT, { preferShift: false });
+      } catch (e) {
+        console.error("shift billing floor work rule:", d.id, e);
+      }
       continue;
     }
 
-    const idem = `${row.id}d${moscowDateKey(now)}`.replace(/-/g, "").slice(0, 32);
+    const idem = shiftChargeIdempotency(String(row.id), now);
     try {
+      try {
+        await ensureShiftBalanceLimit(p, d.id);
+      } catch (e) {
+        console.error("shift billing balance_limit:", d.id, e);
+      }
       await chargeDriver(
         p, d, price,
         `Смена Интерсити 2 (ежедневно), день ${dayNum}/${MIN_DAYS}, ${fmt(nowIso)}`,
@@ -3214,8 +3336,14 @@ async function processShiftBilling(p: Park): Promise<{ charged: number; ended: n
       console.error("shift billing charge:", row.id, e);
       await endShift(
         "ошибка списания",
-        `🕐 Смена отключена: не удалось списать ${money(price)} (день ${dayNum}/${MIN_DAYS}). Обратитесь к диспетчеру.`,
+        `🕐 Смена отключена: не удалось списать ${money(price)} (день ${dayNum}/${MIN_DAYS}). ` +
+          `Условия: <b>${SHIFT_OFF_PARK_PERCENT}%</b>. Обратитесь к диспетчеру.`,
       );
+      try {
+        await setDriverWorkPercent(sb, p, d.id, SHIFT_OFF_PARK_PERCENT, { preferShift: false });
+      } catch (e2) {
+        console.error("shift billing charge-fail work rule:", d.id, e2);
+      }
       continue;
     }
 
