@@ -774,10 +774,13 @@ async function cabinet(p: Park, d: Driver, link: Link): Promise<[string, Btn[][]
   void ok;
 
   if (shift) {
-    const days = Math.floor((Date.now() - Date.parse(shift.started_at)) / 86400_000) + 1;
+    // День смены = число списаний (1 при включении, далее cron 00:00 МСК), не «полные сутки».
     const charged = Math.min(MIN_DAYS, Math.max(0, shift.charge_count || 0));
     lines.push(`🕐 <b>Смена активна</b> · ${money(shift.price)}/день`);
-    lines.push(`📅 С ${fmt(shift.started_at)} · ${days}-й день · списано <b>${charged}/${MIN_DAYS}</b>`);
+    lines.push(
+      `📅 С ${fmt(shift.started_at)} · оплачено <b>${charged}/${MIN_DAYS}</b>` +
+        (charged > 0 ? ` (день ${charged})` : ""),
+    );
     if (shift.next_charge_at && charged < MIN_DAYS) {
       lines.push(`💳 Следующее списание: <b>${fmt(shift.next_charge_at)}</b> (00:00 МСК)`);
     } else if (charged >= MIN_DAYS) {
