@@ -294,18 +294,23 @@ async function loadTxsBatched(
   parkId: string,
   driverIds: string[],
   fromIso: string,
+  knownPrices: Set<number>,
 ): Promise<Map<string, TxRow[]>> {
   const map = new Map<string, TxRow[]>();
   for (const id of driverIds) map.set(id, []);
-  for (let i = 0; i < driverIds.length; i += 80) {
-    const chunk = driverIds.slice(i, i + 80);
+  // Только релевантные суммы смен (отрицательные) — иначе statement timeout на всём парке.
+  const debitAmounts = [...knownPrices].map((p) => -Math.abs(p));
+  if (!debitAmounts.length) return map;
+  for (let i = 0; i < driverIds.length; i += 25) {
+    const chunk = driverIds.slice(i, i + 25);
     const { data, error } = await sb.from("transactions")
       .select("driver_id, event_at, amount, description, category_name")
       .eq("park_id", parkId)
       .in("driver_id", chunk)
+      .in("amount", debitAmounts)
       .gte("event_at", fromIso)
       .order("event_at", { ascending: true })
-      .limit(8000);
+      .limit(3000);
     if (error) throw new Error(`transactions: ${error.message}`);
     for (const t of data || []) {
       const id = String(t.driver_id || "");
@@ -415,6 +420,7 @@ export async function importActiveFleetShifts(deps: ImportDeps): Promise<ImportR
     park.id,
     candidates.map((c) => c.id),
     fromIso,
+    knownPrices,
   );
 
   const counts = {
