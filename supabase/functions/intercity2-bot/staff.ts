@@ -9,6 +9,8 @@ export type Staff = {
   role: "owner" | "manager";
   active: boolean;
   note: string | null;
+  referral_code?: string | null;
+  bonus_balance?: number | null;
 };
 
 export type Btn = { text: string; callback_data: string };
@@ -140,6 +142,8 @@ type Counts = {
   tg_linked: number;
   /** Привязки i2_telegram с path=new (регистрация «Новый водитель»). */
   regs_new: number;
+  /** Привязки i2_telegram с path=existing («Уже работаю»). */
+  regs_existing: number;
 };
 
 /** Count park drivers among given ids (no FK embed — i2_* не ссылаются на drivers в схеме). */
@@ -169,7 +173,7 @@ async function counts(sb: SupabaseClient, parkId: string): Promise<Counts> {
   const [
     issued, requested, vpnOff, shifts, apps,
     driversTotal, driversActive, driversFired, driversOnline,
-    vpnActiveRows, tgRows, regNewRows,
+    vpnActiveRows, tgRows, regNewRows, regExistingRows,
   ] = await Promise.all([
     sb.from("i2_contracts").select("id", { count: "exact", head: true }).eq("status", "issued"),
     sb.from("i2_contracts").select("id", { count: "exact", head: true }).eq("status", "requested"),
@@ -184,15 +188,18 @@ async function counts(sb: SupabaseClient, parkId: string): Promise<Counts> {
     sb.from("i2_vpn").select("driver_id").eq("status", "active"),
     sb.from("i2_telegram").select("driver_id"),
     sb.from("i2_telegram").select("driver_id").eq("path", "new"),
+    sb.from("i2_telegram").select("driver_id").eq("path", "existing"),
   ]);
 
   const vpnIds = [...new Set((vpnActiveRows.data || []).map((r) => String(r.driver_id)).filter(Boolean))];
   const tgIds = [...new Set((tgRows.data || []).map((r) => String(r.driver_id)).filter(Boolean))];
   const regNewIds = [...new Set((regNewRows.data || []).map((r) => String(r.driver_id)).filter(Boolean))];
-  const [vpn_active, tg_linked, regs_new] = await Promise.all([
+  const regExistingIds = [...new Set((regExistingRows.data || []).map((r) => String(r.driver_id)).filter(Boolean))];
+  const [vpn_active, tg_linked, regs_new, regs_existing] = await Promise.all([
     countParkDriverIds(sb, parkId, vpnIds),
     countParkDriverIds(sb, parkId, tgIds),
     countParkDriverIds(sb, parkId, regNewIds),
+    countParkDriverIds(sb, parkId, regExistingIds),
   ]);
 
   return {
@@ -208,6 +215,7 @@ async function counts(sb: SupabaseClient, parkId: string): Promise<Counts> {
     drivers_working: driversOnline.count ?? 0, // online free/busy/in_order
     tg_linked,
     regs_new,
+    regs_existing,
   };
 }
 
@@ -337,26 +345,34 @@ export async function staffHome(
     `Роль: <b>${staff.role === "owner" ? "владелец" : "менеджер"}</b>`,
     "",
     `🚕 Водители CRM: <b>${c.drivers_total}</b> всего · <b>${c.drivers_active}</b> активных · <b>${c.drivers_fired}</b> увол.`,
-    `   TG-привязок: <b>${c.tg_linked}</b> · рег. через бота (path=new): <b>${c.regs_new}</b>`,
+    `   TG-привязок: <b>${c.tg_linked}</b>`,
+    `   · новые через бота (path=new): <b>${c.regs_new}</b>`,
+    `   · уже в парке, зашли в бот (path=existing): <b>${c.regs_existing}</b>`,
     `🆕 Заявки в парк: <b>${c.apps_pending}</b>`,
     `📄 Договоры к подписи (выдан): <b>${c.contracts_issued}</b>`,
     `📝 Договоры запрошены: <b>${c.contracts_requested}</b>`,
     `🔐 VPN: активных <b>${c.vpn_active}</b> · отключён <b>${c.vpn_disabled}</b>`,
     `🕐 Смены бота (active): <b>${c.shifts_active}</b>`,
     `🟢 На линии (CRM): <b>${c.drivers_working}</b> · live — кнопка ниже`,
+    staff.referral_code
+      ? `🎁 Ваш реф. код: <code>${esc(staff.referral_code)}</code> · бонус: <b>${Number(staff.bonus_balance || 0).toFixed(0)} ₽</b>`
+      : "",
     "",
     "Выберите очередь:",
-  ].join("\n");
+  ].filter(Boolean).join("\n");
   const kb: Btn[][] = [
     [btn(`🚕 Водители (${c.drivers_total})`, "SD|0")],
     [btn(`🟢 На линии live (${c.drivers_working})`, "SW|0")],
     [btn(`🕐 Смены бота (${c.shifts_active})`, "SH|0")],
     [btn(`🆕 Заявки в парк (${c.apps_pending})`, "SA|0")],
-    [btn(`📲 Рег. через бота (${c.regs_new})`, "SR|0")],
+    [btn(`📲 Новые через бота (${c.regs_new})`, "SRN|0")],
+    [btn(`✅ Уже в парке, зашли в бот (${c.regs_existing})`, "SRE|0")],
     [btn(`📄 К подписи (${c.contracts_issued})`, "SC|0")],
     [btn(`📝 Запрошены (${c.contracts_requested})`, "SCR|0")],
     [btn(`🔐 VPN проблемы (${c.vpn_disabled})`, "SV|0")],
     [btn("📊 Тарифы / условия", "SF")],
+    [btn("📊 Отчёты (xlsx)", "SX")],
+    [btn("🎁 Рефералка", "SREF")],
     [btn("💰 Цены смен", "SP")],
     [btn("🔄 Синк водителей из Fleet", "SSY")],
     [btn("📥 Импорт смен (6 смена)", "SIS")],
@@ -675,20 +691,22 @@ type BotRegLink = {
 };
 
 /**
- * Кто зарегистрировался через бота: i2_telegram.path = 'new'
- * («🆕 Новый водитель» → анкета / привязка). Не путать с path=existing.
+ * Кто зашёл через бота с path=new|existing.
+ * new — «🆕 Новый водитель»; existing — «✅ Уже работаю» (уже в парке).
  */
 export async function staffBotRegsPage(
   sb: SupabaseClient,
   parkId: string,
   page: number,
+  path: "new" | "existing" = "new",
 ): Promise<[string, Btn[][]]> {
   const safePage = Math.max(0, Math.floor(page) || 0);
+  const cbPrefix = path === "existing" ? "SRE" : "SRN";
   const byDriver = new Map<string, BotRegLink>();
   for (let from = 0; ; from += SB_ROW_PAGE) {
     const { data: linkRows, error } = await sb.from("i2_telegram")
       .select("telegram_id, driver_id, phone, path, linked_at")
-      .eq("path", "new")
+      .eq("path", path)
       .order("linked_at", { ascending: false })
       .range(from, from + SB_ROW_PAGE - 1);
     if (error) throw new Error(error.message);
@@ -731,15 +749,22 @@ export async function staffBotRegsPage(
   const slice = ordered.slice(from, from + PAGE);
   const totalPages = Math.max(1, Math.ceil(total / PAGE) || 1);
 
+  const title = path === "new"
+    ? "📲 Новые через бота"
+    : "✅ Уже в парке, зашли в бот";
+  const hint = path === "new"
+    ? "Водители, прошедшие «🆕 Новый водитель» (path=new)."
+    : "Уже работали в парке и открыли кабинет через «✅ Уже работаю» (path=existing). Без платы 3000 ₽.";
+
   const lines = [
-    `📲 <b>Регистрации через бота</b>`,
-    `path=<code>new</code> · всего в парке: <b>${total}</b> · стр. <b>${safePage + 1}/${totalPages}</b>`,
-    "Водители, прошедшие «🆕 Новый водитель» (i2_telegram).",
+    `<b>${title}</b>`,
+    `path=<code>${path}</code> · всего в парке: <b>${total}</b> · стр. <b>${safePage + 1}/${totalPages}</b>`,
+    hint,
     "",
   ];
   const kb: Btn[][] = [];
   if (!slice.length) {
-    lines.push("Пока никого с path=new в этом парке.");
+    lines.push(`Пока никого с path=${path} в этом парке.`);
   } else {
     for (const { link, driver } of slice) {
       const name = [driver.last_name, driver.first_name, driver.middle_name].filter(Boolean).join(" ") ||
@@ -753,11 +778,108 @@ export async function staffBotRegsPage(
     }
   }
   const nav: Btn[] = [];
-  if (safePage > 0) nav.push(btn("⬅️", `SR|${safePage - 1}`));
-  if (from + PAGE < total) nav.push(btn("➡️", `SR|${safePage + 1}`));
+  if (safePage > 0) nav.push(btn("⬅️", `${cbPrefix}|${safePage - 1}`));
+  if (from + PAGE < total) nav.push(btn("➡️", `${cbPrefix}|${safePage + 1}`));
   if (nav.length) kb.push(nav);
+  kb.push([
+    btn("📲 Новые", "SRN|0"),
+    btn("✅ Existing", "SRE|0"),
+  ]);
   kb.push([btn("⬅️ Админ", "S")]);
   return [lines.join("\n"), kb];
+}
+
+/** Реферальная ссылка / бонусный баланс сотрудника. */
+export async function staffReferralPage(
+  sb: SupabaseClient,
+  staff: Staff,
+  botUsername: string | null,
+): Promise<[string, Btn[][]]> {
+  // свежие поля на случай устаревшего RPC-кэша в сессии
+  const { data: fresh } = await sb.from("i2_staff")
+    .select("id, referral_code, bonus_balance, phone, note")
+    .eq("id", staff.id)
+    .maybeSingle();
+  const code = fresh?.referral_code || staff.referral_code || null;
+  const balance = Number(fresh?.bonus_balance ?? staff.bonus_balance ?? 0);
+  const link = code && botUsername
+    ? `https://t.me/${botUsername}?start=ref_${code}`
+    : null;
+
+  const { data: recent } = await sb.from("i2_staff_bonus_ledger")
+    .select("amount, kind, driver_id, created_at, note")
+    .eq("staff_id", staff.id)
+    .order("created_at", { ascending: false })
+    .limit(8);
+
+  const lines = [
+    "🎁 <b>Рефералка</b>",
+    fresh?.note ? `Сотрудник: ${esc(fresh.note)}` : "",
+    code
+      ? `Код: <code>${esc(code)}</code>`
+      : "Код не выдан. Owner может прописать <code>referral_code</code> в i2_staff.",
+    link ? `Ссылка:\n<code>${esc(link)}</code>` : (botUsername ? "" : "Username бота пока неизвестен — откройте раздел ещё раз."),
+    `Бонусный баланс: <b>${balance.toFixed(0)} ₽</b>`,
+    "",
+    "Бонус 3000 ₽ начисляется только если новый водитель пришёл по вашей ссылке и с него списали плату за подключение.",
+    "Обычный вход по username бота — бонуса нет.",
+    "",
+    "<b>Последние начисления:</b>",
+  ].filter((x) => x !== "").join("\n");
+
+  const out = [lines];
+  if (!recent?.length) {
+    out.push("Пока пусто.");
+  } else {
+    for (const row of recent) {
+      const sign = Number(row.amount) >= 0 ? "+" : "";
+      out.push(
+        `• ${esc(fmt(row.created_at))} · ${sign}${Number(row.amount).toFixed(0)} ₽ · ${esc(row.kind)}` +
+        (row.note ? ` · ${esc(row.note)}` : ""),
+      );
+    }
+  }
+
+  const kb: Btn[][] = [
+    [btn("🔄 Обновить", "SREF")],
+    [btn("⬅️ Админ", "S")],
+  ];
+  return [out.join("\n"), kb];
+}
+
+/** Меню выбора xlsx-отчёта. */
+export function staffReportsHome(): [string, Btn[][]] {
+  const text = [
+    "📊 <b>Отчёты (Excel)</b>",
+    "Выберите тип, затем период. PDF позже.",
+    "",
+    "Водители — снимок CRM (период не режет список).",
+    "Остальные типы фильтруются по дате за период.",
+  ].join("\n");
+  const kb: Btn[][] = [
+    [btn("🚕 Водители", "SX|drivers")],
+    [btn("🕐 Смены", "SX|shifts")],
+    [btn("📲 Рег. new", "SX|regs_new")],
+    [btn("✅ Входы existing", "SX|regs_existing")],
+    [btn("🎁 Рефералы", "SX|referrals")],
+    [btn("⬅️ Админ", "S")],
+  ];
+  return [text, kb];
+}
+
+export function staffReportPeriodPage(kind: string): [string, Btn[][]] {
+  const text = [
+    `📊 Отчёт: <b>${esc(kind)}</b>`,
+    "Период (МСК):",
+  ].join("\n");
+  const kb: Btn[][] = [
+    [btn("Сегодня", `SXP|${kind}|1`)],
+    [btn("7 дней", `SXP|${kind}|7`)],
+    [btn("30 дней", `SXP|${kind}|30`)],
+    [btn("⬅️ К типам", "SX")],
+    [btn("⬅️ Админ", "S")],
+  ];
+  return [text, kb];
 }
 
 export type ParkApplication = {
@@ -781,6 +903,10 @@ export type ParkApplication = {
   car_model?: string | null;
   car_class?: string | null;
   created_at: string;
+  referrer_staff_id?: string | null;
+  referral_code_used?: string | null;
+  start_payload?: string | null;
+  driver_id?: string | null;
 };
 
 export async function staffAppsPage(
@@ -847,6 +973,10 @@ export async function staffAppCard(
     row.value_added_tax != null ? `НДС: ${row.value_added_tax ? "да" : "нет"}` : "",
     `ВУ: ${esc(row.license_number)} · ${esc(row.license_country)}`,
     `ВУ даты: ${esc(row.license_issue)} — ${esc(row.license_expiry)}`,
+    row.referral_code_used || row.referrer_staff_id
+      ? `🎁 Реферал: код <code>${esc(row.referral_code_used || "—")}</code>` +
+        (row.referrer_staff_id ? ` · staff <code>${esc(String(row.referrer_staff_id).slice(0, 8))}</code>` : "")
+      : "🎁 Реферал: нет (зашли без ссылки)",
     `Telegram id: <code>${row.telegram_id}</code>`,
     `Создана: ${fmt(row.created_at)}`,
   ].filter(Boolean).join("\n");
