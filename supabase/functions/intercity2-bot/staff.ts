@@ -911,11 +911,16 @@ export async function staffReferralPage(
     ? `https://t.me/${botUsername}?start=ref_${code}`
     : null;
 
-  const { data: recent } = await sb.from("i2_staff_bonus_ledger")
-    .select("amount, kind, driver_id, created_at, note")
+  const { data: payouts } = await sb.from("i2_referral_payouts")
+    .select("amount, status, driver_id, created_at, paid_at, note")
     .eq("staff_id", staff.id)
     .order("created_at", { ascending: false })
-    .limit(8);
+    .limit(12);
+
+  const pendingCount = (payouts || []).filter((r) => r.status === "pending").length;
+  const pendingSum = (payouts || [])
+    .filter((r) => r.status === "pending")
+    .reduce((s, r) => s + Number(r.amount || 0), 0);
 
   const lines = [
     "🎁 <b>Рефералка</b>",
@@ -924,22 +929,29 @@ export async function staffReferralPage(
       ? `Код: <code>${esc(code)}</code>`
       : "Код не выдан. Owner может прописать <code>referral_code</code> в i2_staff.",
     link ? `Ссылка:\n<code>${esc(link)}</code>` : (botUsername ? "" : "Username бота пока неизвестен — откройте раздел ещё раз."),
-    `Бонусный баланс: <b>${balance.toFixed(0)} ₽</b>`,
+    `Бонусный баланс: <b>${balance.toFixed(0)} ₽</b>` +
+      (pendingCount
+        ? ` · в ожидании: <b>${pendingSum.toFixed(0)} ₽</b> (${pendingCount})`
+        : ""),
     "",
-    "Бонус 3000 ₽ начисляется только если новый водитель пришёл по вашей ссылке и с него списали плату за подключение.",
+    "Бонус 3000 ₽: водитель по вашей ссылке → «🆕 Новый» → approve → списание 3000.",
+    "Сразу после approve бонус <b>в ожидании</b>; зачисление на баланс — когда у водителя баланс снова ≥ 0 (долг подключения покрыт).",
     "Обычный вход по username бота — бонуса нет.",
     "",
-    "<b>Последние начисления:</b>",
+    "<b>Последние выплаты:</b>",
   ].filter((x) => x !== "").join("\n");
 
   const out = [lines];
-  if (!recent?.length) {
+  if (!payouts?.length) {
     out.push("Пока пусто.");
   } else {
-    for (const row of recent) {
-      const sign = Number(row.amount) >= 0 ? "+" : "";
+    for (const row of payouts) {
+      const statusRu = row.status === "paid"
+        ? "оплачено"
+        : (row.status === "pending" ? "в ожидании" : String(row.status || "?"));
+      const when = row.status === "paid" && row.paid_at ? row.paid_at : row.created_at;
       out.push(
-        `• ${esc(fmt(row.created_at))} · ${sign}${Number(row.amount).toFixed(0)} ₽ · ${esc(row.kind)}` +
+        `• ${esc(fmt(when))} · +${Number(row.amount || 0).toFixed(0)} ₽ · <b>${esc(statusRu)}</b>` +
         (row.note ? ` · ${esc(row.note)}` : ""),
       );
     }
