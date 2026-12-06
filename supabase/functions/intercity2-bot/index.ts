@@ -38,7 +38,11 @@ import {
   staffTeamPage,
   staffVpnPage,
   staffWorkingPage,
+  isFleetOnline,
+  summarizeOnline,
   type CarClass,
+  type OnlineDriverRow,
+  type OnlineLiveMeta,
   type Staff,
 } from "./staff.ts";
 import { createVpnIssuer } from "./vpn/index.ts";
@@ -709,14 +713,93 @@ async function chargeDriver(p: Park, d: Driver, amount: number, description: str
   }, { "X-Idempotency-Token": idempotency.replace(/-/g, "").slice(0, 32) });
 }
 
+/**
+ * Live «на линии»: статусы из Fleet → CRM, список free/busy/in_order.
+ * Дешевле полного синка: только профиль + current_status + авто.
+ */
+async function refreshOnlineFromFleet(p: Park): Promise<OnlineLiveMeta> {
+  const statusRows: Record<string, unknown>[] = [];
+  const online: OnlineDriverRow[] = [];
+  let offset = 0;
+  let scanned = 0;
+  while (true) {
+    const resp = await fleet(p, "/v1/parks/driver-profiles/list", {
+      query: { park: { id: p.fleet_park_id } },
+      fields: {
+        driver_profile: ["id", "first_name", "last_name", "middle_name", "phones", "work_status"],
+        current_status: ["status", "status_updated_at"],
+        car: ["brand", "model", "number"],
+        account: ["balance"],
+      },
+      limit: 1000,
+      offset,
+    });
+    const page = resp.driver_profiles ?? [];
+    for (const item of page) {
+      const dp = item.driver_profile ?? {};
+      const st = item.current_status ?? {};
+      const car = item.car ?? {};
+      if (!dp.id) continue;
+      scanned += 1;
+      const status = (st.status ?? null) as string | null;
+      const row: OnlineDriverRow = {
+        id: String(dp.id),
+        last_name: dp.last_name ?? null,
+        first_name: dp.first_name ?? null,
+        middle_name: dp.middle_name ?? null,
+        phone: dp.phones?.[0] ?? null,
+        current_status: status,
+        balance: Number(item.accounts?.[0]?.balance ?? 0),
+        car: [car.brand, car.model].filter(Boolean).join(" ") || null,
+        car_number: car.number ?? null,
+      };
+      statusRows.push({
+        id: row.id,
+        park_id: p.id,
+        last_name: row.last_name,
+        first_name: row.first_name,
+        middle_name: row.middle_name,
+        phone: row.phone,
+        work_status: dp.work_status ?? null,
+        current_status: status,
+        status_updated_at: st.status_updated_at ?? null,
+        balance: row.balance,
+        car: row.car,
+        car_number: row.car_number,
+        updated_at: new Date().toISOString(),
+      });
+      if (isFleetOnline(status)) online.push(row);
+    }
+    offset += page.length;
+    if (!page.length || offset >= (resp.total ?? 0)) break;
+  }
+  for (let i = 0; i < statusRows.length; i += 200) {
+    const chunk = statusRows.slice(i, i + 200);
+    const { error } = await sb.from("drivers").upsert(chunk, { onConflict: "id" });
+    if (error) throw new Error(`online status upsert: ${error.message}`);
+  }
+  return {
+    rows: online,
+    byStatus: summarizeOnline(online),
+    fetchedAt: new Date().toISOString(),
+    source: "fleet",
+    scanned,
+  };
+}
+
 /** Подтянуть всех водителей парка из Fleet в CRM `drivers` (как sync). */
-async function syncParkDriversFromFleet(p: Park): Promise<{ count: number }> {
+async function syncParkDriversFromFleet(p: Park): Promise<{
+  count: number;
+  online: number;
+  byStatus: ReturnType<typeof summarizeOnline>;
+}> {
   const rules = await listWorkRules(p);
   const percentByRule = new Map<string, number | null>();
   for (const r of rules) {
     if (r.id) percentByRule.set(r.id, parseWorkRulePercent(String(r.name || "")));
   }
   const rows: Record<string, unknown>[] = [];
+  const onlineRows: OnlineDriverRow[] = [];
   let offset = 0;
   while (true) {
     const resp = await fleet(p, "/v1/parks/driver-profiles/list", {
@@ -744,6 +827,7 @@ async function syncParkDriversFromFleet(p: Park): Promise<{ count: number }> {
       const parkPercent = workRuleId && percentByRule.has(workRuleId)
         ? percentByRule.get(workRuleId) ?? null
         : null;
+      const status = (st.status ?? null) as string | null;
       rows.push({
         id: dp.id,
         park_id: p.id,
@@ -752,7 +836,7 @@ async function syncParkDriversFromFleet(p: Park): Promise<{ count: number }> {
         middle_name: dp.middle_name ?? null,
         phone: dp.phones?.[0] ?? null,
         work_status: dp.work_status ?? null,
-        current_status: st.status ?? null,
+        current_status: status,
         status_updated_at: st.status_updated_at ?? null,
         balance: Number(acc.balance ?? 0),
         last_transaction_at: acc.last_transaction_date ?? null,
@@ -763,6 +847,16 @@ async function syncParkDriversFromFleet(p: Park): Promise<{ count: number }> {
         park_percent: parkPercent,
         updated_at: new Date().toISOString(),
       });
+      if (isFleetOnline(status)) {
+        onlineRows.push({
+          id: String(dp.id),
+          last_name: dp.last_name ?? null,
+          first_name: dp.first_name ?? null,
+          middle_name: dp.middle_name ?? null,
+          phone: dp.phones?.[0] ?? null,
+          current_status: status,
+        });
+      }
     }
     offset += page.length;
     if (!page.length || offset >= (resp.total ?? 0)) break;
@@ -772,7 +866,8 @@ async function syncParkDriversFromFleet(p: Park): Promise<{ count: number }> {
     const { error } = await sb.from("drivers").upsert(chunk, { onConflict: "id" });
     if (error) throw new Error(`drivers upsert: ${error.message}`);
   }
-  return { count: rows.length };
+  const byStatus = summarizeOnline(onlineRows);
+  return { count: rows.length, online: onlineRows.length, byStatus };
 }
 
 async function listChargeableDrivers(parkId: string, parkPercent: number): Promise<Driver[]> {
@@ -1895,11 +1990,21 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
       `🔄 Обновлены статусы Fleet для <b>${ok}</b> водителей с активной сменой бота.\n\n` + text,
       kb);
   }
-  if (data.startsWith("SW|")) {
-    await answer(cq.id);
+  if (data.startsWith("SW|") || data.startsWith("SWL|")) {
     const page = Number(data.split("|")[1] || 0);
-    const [text, kb] = await staffWorkingPage(sb, p.id, page);
-    return edit(chat, msgId, text, kb);
+    await answer(cq.id, "Live Fleet…");
+    try {
+      const live = await refreshOnlineFromFleet(p);
+      const [text, kb] = await staffWorkingPage(sb, p.id, page, live);
+      return edit(chat, msgId, text, kb);
+    } catch (e) {
+      console.error("online live:", e);
+      const [text, kb] = await staffWorkingPage(sb, p.id, page, null);
+      return edit(chat, msgId,
+        `⚠️ Live Fleet не удался: ${esc(String(e).slice(0, 200))}\n` +
+        "Показан снимок CRM.\n\n" + text,
+        kb);
+    }
   }
   if (data.startsWith("SHE|")) {
     const shiftId = data.slice(4);
@@ -1948,6 +2053,8 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
       const [text, kb] = await staffHome(sb, p.id, staff);
       return edit(chat, msgId,
         `🔄 Синк из Fleet: загружено <b>${result.count}</b> (это «всего» в CRM, включая уволенных).\n` +
+        `🟢 На линии: <b>${result.online}</b> ` +
+        `(своб. ${result.byStatus.free} · занят ${result.byStatus.busy} · заказ ${result.byStatus.in_order}).\n` +
         `Списание идёт только с <b>активных</b> (не fired).\n` +
         `(TG-привязки не трогаем — они при /start.)\n\n` + text,
         kb);
