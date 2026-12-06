@@ -40,12 +40,14 @@ import {
   staffReferralPage,
   staffReportPeriodPage,
   staffReportsHome,
+  staffSection,
   staffShiftsPage,
   staffTariffDriversPage,
   staffTariffsHome,
   staffTeamPage,
   staffVpnPage,
   staffWorkingPage,
+  type StaffSection,
   type TariffRuleInfo,
   isFleetOnline,
   summarizeOnline,
@@ -2810,6 +2812,15 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
     const [text, kb] = await staffHome(sb, p.id, staff);
     return edit(chat, msgId, text, kb);
   }
+  if (data.startsWith("SM|")) {
+    const section = data.slice(3) as StaffSection;
+    if (!["q", "d", "f", "s", "t"].includes(section)) {
+      return answer(cq.id, "Неизвестный раздел", true);
+    }
+    await answer(cq.id);
+    const [text, kb] = await staffSection(sb, p.id, staff, section);
+    return edit(chat, msgId, text, kb);
+  }
   if (data.startsWith("SA|")) {
     await answer(cq.id);
     const page = Number(data.split("|")[1] || 0);
@@ -3124,7 +3135,7 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
       const result = await syncParkDriversFromFleet(p);
       // sync не пишет car_class; чиним только незалоченные (fleet/business → catalog)
       const repaired = await repairUnlockedCatalogClasses(p.id);
-      const [text, kb] = await staffHome(sb, p.id, staff);
+      const [text, kb] = await staffSection(sb, p.id, staff, "s");
       const catMeta = catalogMeta();
       return edit(chat, msgId,
         `🔄 Синк из Fleet: загружено <b>${result.count}</b> (это «всего» в CRM, включая уволенных).\n` +
@@ -3152,7 +3163,7 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
       if (!apply && result.create > 0) {
         kb.push([btn(`✅ Применить create (${result.create})`, "SISY")]);
       }
-      kb.push([btn("🔄 Dry-run ещё раз", "SIS")], [btn("⬅️ Админ", "S")]);
+      kb.push([btn("🔄 Dry-run ещё раз", "SIS")], [btn("⬅️ Синк", "SM|s")]);
       return edit(chat, msgId, formatImportReport(result), kb);
     } catch (e) {
       console.error("import shifts:", e);
@@ -3334,7 +3345,7 @@ async function onCallback(cq: any) {
   const staff = await loadStaff(sb, cq.from.id, linked?.link.phone || linked?.driver.phone);
 
   // админ-колбэки (S…) — только сотрудникам, профиль водителя не обязателен
-  if (data === "S" || data.startsWith("SC") || data.startsWith("SV") || data.startsWith("SH") ||
+  if (data === "S" || data.startsWith("SM|") || data.startsWith("SC") || data.startsWith("SV") || data.startsWith("SH") ||
       data === "SHRF" || data.startsWith("SW") ||
       data === "SP" || data.startsWith("SPE") || data.startsWith("SA") || data.startsWith("SD") ||
       data.startsWith("SR|") || data.startsWith("SRN|") || data.startsWith("SRE|") ||
