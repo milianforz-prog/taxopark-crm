@@ -319,7 +319,7 @@ export async function staffBulkDriversPage(
   if (total > 0) {
     kb.push([btn(`💸 Ввести сумму · ${total} чел.`, `SBA|${parkPercent}`)]);
   }
-  kb.push([btn("⬅️ К %", "SB"), btn("⬅️ Админ", "S")]);
+  kb.push([btn("⬅️ К %", "SB"), staffSectionBack("f")]);
   return [lines.join("\n"), kb];
 }
 
@@ -334,52 +334,157 @@ export function parseWorkRulePercent(name: string): number | null {
   return Math.round(n);
 }
 
+/** Секции компактного админ-меню. */
+export type StaffSection = "q" | "d" | "f" | "s" | "t";
+
+export const STAFF_SECTION_LABEL: Record<StaffSection, string> = {
+  q: "Очереди",
+  d: "Водители",
+  f: "Финансы",
+  s: "Синк",
+  t: "Команда",
+};
+
+export function staffSectionBack(section: StaffSection): Btn {
+  return btn(`⬅️ ${STAFF_SECTION_LABEL[section]}`, `SM|${section}`);
+}
+
+function queueAttention(c: Counts): number {
+  return c.apps_pending + c.contracts_issued + c.contracts_requested + c.vpn_disabled;
+}
+
+/** Ключевые цифры шапки: роль + 3–4 метрики; нулевые очереди скрыты. */
+function homeHeaderStats(c: Counts, staff: Staff): string[] {
+  const role = staff.role === "owner" ? "владелец" : "менеджер";
+  const keys: string[] = [
+    `🟢 <b>${c.drivers_working}</b>`,
+    `🚕 <b>${c.drivers_total}</b>`,
+  ];
+  const queueKeys: Array<[number, string]> = [
+    [c.apps_pending, `🆕 <b>${c.apps_pending}</b>`],
+    [c.contracts_issued, `📄 <b>${c.contracts_issued}</b>`],
+    [c.contracts_requested, `📝 <b>${c.contracts_requested}</b>`],
+    [c.vpn_disabled, `🔐 <b>${c.vpn_disabled}</b>`],
+  ];
+  for (const [n, label] of queueKeys) {
+    if (keys.length >= 4) break;
+    if (n > 0) keys.push(label);
+  }
+  if (keys.length < 3 || (keys.length < 4 && !keys.some((k) => k.startsWith("🕐")))) {
+    keys.push(`🕐 <b>${c.shifts_active}</b>`);
+  }
+  return [
+    `🛠 <b>Админ</b> · ${role}`,
+    keys.slice(0, 4).join(" · "),
+  ];
+}
+
 export async function staffHome(
   sb: SupabaseClient,
   parkId: string,
   staff: Staff,
 ): Promise<[string, Btn[][]]> {
   const c = await counts(sb, parkId);
+  const attn = queueAttention(c);
   const text = [
-    `🛠 <b>Админ · Интерсити 2</b>`,
-    `Роль: <b>${staff.role === "owner" ? "владелец" : "менеджер"}</b>`,
+    ...homeHeaderStats(c, staff),
     "",
-    `🚕 Водители CRM: <b>${c.drivers_total}</b> всего · <b>${c.drivers_active}</b> активных · <b>${c.drivers_fired}</b> увол.`,
-    `   TG-привязок: <b>${c.tg_linked}</b>`,
-    `   · новые через бота (path=new): <b>${c.regs_new}</b>`,
-    `   · уже в парке, зашли в бот (path=existing): <b>${c.regs_existing}</b>`,
-    `🆕 Заявки в парк: <b>${c.apps_pending}</b>`,
-    `📄 Договоры к подписи (выдан): <b>${c.contracts_issued}</b>`,
-    `📝 Договоры запрошены: <b>${c.contracts_requested}</b>`,
-    `🔐 VPN: активных <b>${c.vpn_active}</b> · отключён <b>${c.vpn_disabled}</b>`,
-    `🕐 Смены бота (active): <b>${c.shifts_active}</b>`,
-    `🟢 На линии (CRM): <b>${c.drivers_working}</b> · live — кнопка ниже`,
-    staff.referral_code
-      ? `🎁 Ваш реф. код: <code>${esc(staff.referral_code)}</code> · бонус: <b>${Number(staff.bonus_balance || 0).toFixed(0)} ₽</b>`
-      : "",
-    "",
-    "Выберите очередь:",
-  ].filter(Boolean).join("\n");
+    "Раздел:",
+  ].join("\n");
   const kb: Btn[][] = [
-    [btn(`🚕 Водители (${c.drivers_total})`, "SD|0")],
-    [btn(`🟢 На линии live (${c.drivers_working})`, "SW|0")],
-    [btn(`🕐 Смены бота (${c.shifts_active})`, "SH|0")],
-    [btn(`🆕 Заявки в парк (${c.apps_pending})`, "SA|0")],
-    [btn(`📲 Новые через бота (${c.regs_new})`, "SRN|0")],
-    [btn(`✅ Уже в парке, зашли в бот (${c.regs_existing})`, "SRE|0")],
-    [btn(`📄 К подписи (${c.contracts_issued})`, "SC|0")],
-    [btn(`📝 Запрошены (${c.contracts_requested})`, "SCR|0")],
-    [btn(`🔐 VPN проблемы (${c.vpn_disabled})`, "SV|0")],
-    [btn("📊 Тарифы / условия", "SF")],
-    [btn("📊 Отчёты (xlsx)", "SX")],
-    [btn("🎁 Рефералка", "SREF")],
-    [btn("💰 Цены смен", "SP")],
-    [btn("🔄 Синк водителей из Fleet", "SSY")],
-    [btn("📥 Импорт смен (6 смена)", "SIS")],
-    [btn("💸 Разовое списание по %", "SB")],
-    [btn("👥 Сотрудники", "ST")],
+    [btn(attn > 0 ? `📋 Очереди (${attn})` : "📋 Очереди", "SM|q")],
+    [btn(`🚕 Водители (${c.drivers_total})`, "SM|d")],
+    [btn("💰 Финансы", "SM|f")],
+    [btn("🔄 Синк", "SM|s")],
+    [btn("👥 Команда", "SM|t")],
   ];
   return [text, kb];
+}
+
+/** Хаб раздела: вложенные действия. Нулевые очереди — только здесь. */
+export async function staffSection(
+  sb: SupabaseClient,
+  parkId: string,
+  staff: Staff,
+  section: StaffSection,
+): Promise<[string, Btn[][]]> {
+  if (section === "t") return staffTeamPage(sb, staff);
+
+  const c = await counts(sb, parkId);
+  const backHome = btn("⬅️ Админ", "S");
+
+  if (section === "q") {
+    const lines = [
+      "📋 <b>Очереди</b>",
+      "Заявки, регистрации, договоры, VPN.",
+      "",
+    ];
+    const kb: Btn[][] = [];
+    const queueBtns: Array<[number, string, string]> = [
+      [c.apps_pending, `🆕 Заявки в парк (${c.apps_pending})`, "SA|0"],
+      [c.regs_new, `📲 Новые через бота (${c.regs_new})`, "SRN|0"],
+      [c.regs_existing, `✅ Уже в парке (${c.regs_existing})`, "SRE|0"],
+      [c.contracts_issued, `📄 К подписи (${c.contracts_issued})`, "SC|0"],
+      [c.contracts_requested, `📝 Запрошены (${c.contracts_requested})`, "SCR|0"],
+      [c.vpn_disabled, `🔐 VPN проблемы (${c.vpn_disabled})`, "SV|0"],
+    ];
+    let shown = 0;
+    for (const [n, label, data] of queueBtns) {
+      // Нулевые — показываем только внутри раздела (все пункты доступны).
+      kb.push([btn(label, data)]);
+      if (n > 0) shown += 1;
+    }
+    if (shown === 0) lines.push("Сейчас пусто — очередей с ненулевым счётчиком нет.");
+    kb.push([backHome]);
+    return [lines.join("\n"), kb];
+  }
+
+  if (section === "d") {
+    const text = [
+      "🚕 <b>Водители</b>",
+      `CRM: <b>${c.drivers_total}</b> · на линии <b>${c.drivers_working}</b> · смены бота <b>${c.shifts_active}</b>`,
+      "",
+      "Список, live, смены и тарифы.",
+    ].join("\n");
+    const kb: Btn[][] = [
+      [btn(`🚕 Все (${c.drivers_total})`, "SD|0")],
+      [btn(`🟢 На линии live (${c.drivers_working})`, "SW|0")],
+      [btn(`🕐 Смены бота (${c.shifts_active})`, "SH|0")],
+      [btn("📊 Тарифы / условия", "SF")],
+      [backHome],
+    ];
+    return [text, kb];
+  }
+
+  if (section === "f") {
+    const bonus = staff.referral_code
+      ? `Реф. код <code>${esc(staff.referral_code)}</code> · бонус <b>${Number(staff.bonus_balance || 0).toFixed(0)} ₽</b>`
+      : "Рефералка и отчёты, цены смен, разовое списание.";
+    const text = ["💰 <b>Финансы</b>", bonus].join("\n");
+    const kb: Btn[][] = [
+      [btn("📊 Отчёты (xlsx)", "SX")],
+      [btn("🎁 Рефералка", "SREF")],
+      [btn("💰 Цены смен", "SP")],
+      [btn("💸 Разовое списание по %", "SB")],
+      [backHome],
+    ];
+    return [text, kb];
+  }
+
+  if (section === "s") {
+    const text = [
+      "🔄 <b>Синк</b>",
+      "Обновить CRM из Fleet и подтянуть смены «6 смена».",
+    ].join("\n");
+    const kb: Btn[][] = [
+      [btn("🔄 Синк водителей из Fleet", "SSY")],
+      [btn("📥 Импорт смен (6 смена)", "SIS")],
+      [backHome],
+    ];
+    return [text, kb];
+  }
+
+  return staffHome(sb, parkId, staff);
 }
 
 /** Условие работы Fleet для фильтра «кто на каком тарифе». */
@@ -488,7 +593,7 @@ export async function staffTariffsHome(
   if (none > 0) {
     kb.push([btn(`Без правила · ${none}`, "SF0|0")]);
   }
-  kb.push([btn("⬅️ Админ", "S")]);
+  kb.push([staffSectionBack("d")]);
   return [lines.join("\n"), kb];
 }
 
@@ -542,7 +647,7 @@ export async function staffTariffDriversPage(
   if (safePage > 0) nav.push(btn("⬅️", `${prefix}|${safePage - 1}`));
   if (from + PAGE < total) nav.push(btn("➡️", `${prefix}|${safePage + 1}`));
   if (nav.length) kb.push(nav);
-  kb.push([btn("⬅️ К тарифам", "SF"), btn("⬅️ Админ", "S")]);
+  kb.push([btn("⬅️ К тарифам", "SF"), staffSectionBack("d")]);
   return [lines.join("\n"), kb];
 }
 
@@ -589,7 +694,7 @@ export async function staffDriversPage(
   if (page > 0) nav.push(btn("⬅️", `SD|${page - 1}`));
   if (from + PAGE < total) nav.push(btn("➡️", `SD|${page + 1}`));
   if (nav.length) kb.push(nav);
-  kb.push([btn("⬅️ Админ", "S")]);
+  kb.push([staffSectionBack("d")]);
   return [lines.join("\n"), kb];
 }
 
@@ -637,7 +742,7 @@ export async function staffDriverCard(
   } else {
     backKb.push([btn("📊 Тарифы", "SF")]);
   }
-  backKb.push([btn("⬅️ Админ", "S")]);
+  backKb.push([staffSectionBack("d")]);
   return [text, backKb];
 }
 
@@ -785,7 +890,7 @@ export async function staffBotRegsPage(
     btn("📲 Новые", "SRN|0"),
     btn("✅ Existing", "SRE|0"),
   ]);
-  kb.push([btn("⬅️ Админ", "S")]);
+  kb.push([staffSectionBack("q")]);
   return [lines.join("\n"), kb];
 }
 
@@ -842,7 +947,7 @@ export async function staffReferralPage(
 
   const kb: Btn[][] = [
     [btn("🔄 Обновить", "SREF")],
-    [btn("⬅️ Админ", "S")],
+    [staffSectionBack("f")],
   ];
   return [out.join("\n"), kb];
 }
@@ -862,7 +967,7 @@ export function staffReportsHome(): [string, Btn[][]] {
     [btn("📲 Рег. new", "SX|regs_new")],
     [btn("✅ Входы existing", "SX|regs_existing")],
     [btn("🎁 Рефералы", "SX|referrals")],
-    [btn("⬅️ Админ", "S")],
+    [staffSectionBack("f")],
   ];
   return [text, kb];
 }
@@ -877,7 +982,7 @@ export function staffReportPeriodPage(kind: string): [string, Btn[][]] {
     [btn("7 дней", `SXP|${kind}|7`)],
     [btn("30 дней", `SXP|${kind}|30`)],
     [btn("⬅️ К типам", "SX")],
-    [btn("⬅️ Админ", "S")],
+    [staffSectionBack("f")],
   ];
   return [text, kb];
 }
@@ -921,7 +1026,7 @@ export async function staffAppsPage(
     .range(from, from + PAGE - 1);
   const total = count ?? 0;
   if (!data?.length) {
-    return ["🆕 <b>Заявки в парк</b>\n\nНовых заявок нет.", [[btn("⬅️ Админ", "S")]]];
+    return ["🆕 <b>Заявки в парк</b>\n\nНовых заявок нет.", [[staffSectionBack("q")]]];
   }
   const lines = [`🆕 <b>Заявки в парк</b> · стр. ${page + 1}`, ""];
   const kb: Btn[][] = [];
@@ -940,7 +1045,7 @@ export async function staffAppsPage(
   if (page > 0) nav.push(btn("⬅️", `SA|${page - 1}`));
   if (from + PAGE < total) nav.push(btn("➡️", `SA|${page + 1}`));
   if (nav.length) kb.push(nav);
-  kb.push([btn("⬅️ Админ", "S")]);
+  kb.push([staffSectionBack("q")]);
   return [lines.join("\n"), kb];
 }
 
@@ -1014,7 +1119,7 @@ export async function staffContractsPage(
     ? "Договоры на подписи (ждут файл от админа)"
     : "Договоры запрошены (анкета)";
   if (!data?.length) {
-    return [`📄 <b>${title}</b>\n\nСписок пуст.`, [[btn("⬅️ Админ", "S")]]];
+    return [`📄 <b>${title}</b>\n\nСписок пуст.`, [[staffSectionBack("q")]]];
   }
   const lines = [
     `📄 <b>${title}</b> · стр. ${page + 1}`,
@@ -1037,7 +1142,7 @@ export async function staffContractsPage(
   if (page > 0) nav.push(btn("⬅️", `${status === "issued" ? "SC" : "SCR"}|${page - 1}`));
   if (from + PAGE < total) nav.push(btn("➡️", `${status === "issued" ? "SC" : "SCR"}|${page + 1}`));
   if (nav.length) kb.push(nav);
-  kb.push([btn("⬅️ Админ", "S")]);
+  kb.push([staffSectionBack("q")]);
   return [lines.join("\n"), kb];
 }
 
@@ -1112,7 +1217,7 @@ export async function staffVpnPage(
     .range(from, from + PAGE - 1);
   const total = count ?? 0;
   if (!data?.length) {
-    return ["🔐 <b>VPN · отключённые</b>\n\nСписок пуст.", [[btn("⬅️ Админ", "S")]]];
+    return ["🔐 <b>VPN · отключённые</b>\n\nСписок пуст.", [[staffSectionBack("q")]]];
   }
   const lines = [`🔐 <b>VPN · отключённые</b> · стр. ${page + 1}`, ""];
   for (const row of data) {
@@ -1125,7 +1230,7 @@ export async function staffVpnPage(
   if (page > 0) nav.push(btn("⬅️", `SV|${page - 1}`));
   if (from + PAGE < total) nav.push(btn("➡️", `SV|${page + 1}`));
   if (nav.length) kb.push(nav);
-  kb.push([btn("⬅️ Админ", "S")]);
+  kb.push([staffSectionBack("q")]);
   return [lines.join("\n"), kb];
 }
 
@@ -1185,7 +1290,7 @@ export async function staffShiftsPage(
   if (page > 0) nav.push(btn("⬅️", `SH|${page - 1}`));
   if (from + PAGE < total) nav.push(btn("➡️", `SH|${page + 1}`));
   if (nav.length) kb.push(nav);
-  kb.push([btn("⬅️ Админ", "S")]);
+  kb.push([staffSectionBack("d")]);
   return [lines.join("\n"), kb];
 }
 
@@ -1262,7 +1367,7 @@ export async function staffWorkingPage(
   if (page > 0) nav.push(btn("⬅️", `SW|${page - 1}`));
   if (from + PAGE < total) nav.push(btn("➡️", `SW|${page + 1}`));
   if (nav.length) kb.push(nav);
-  kb.push([btn("⬅️ Админ", "S")]);
+  kb.push([staffSectionBack("d")]);
   return [lines.join("\n"), kb];
 }
 
@@ -1305,7 +1410,7 @@ export async function staffPricesPage(
       kb.push([btn(`➕ ${label} · задать`, `SPE|${cls}`)]);
     }
   }
-  kb.push([btn("⬅️ Админ", "S")]);
+  kb.push([staffSectionBack("f")]);
   return [lines.join("\n"), kb];
 }
 
