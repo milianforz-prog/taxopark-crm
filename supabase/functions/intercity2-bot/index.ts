@@ -4128,7 +4128,13 @@ Deno.serve(async (req) => {
       });
     } catch (e) {
       console.error(`${task}:`, e);
-      return new Response("error", { status: 500 });
+      return new Response(JSON.stringify({
+        ok: false,
+        error: String(e?.message || e).slice(0, 500),
+      }), {
+        status: 500,
+        headers: { "Content-Type": "application/json" },
+      });
     }
   }
 
