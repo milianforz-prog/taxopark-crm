@@ -506,9 +506,7 @@ export async function staffAppCard(
     row.car_brand || row.car_model
       ? `Авто: <b>${esc([row.car_brand, row.car_model].filter(Boolean).join(" "))}</b>`
       : "",
-    row.car_class && CAR_CLASSES.includes(row.car_class as CarClass)
-      ? `Класс/тариф: <b>${CAR_CLASS_LABEL[row.car_class as CarClass]}</b>`
-      : "",
+    formatDriverCatalogClass(row),
     row.selfemployed_phone ? `Мой налог: ${esc(row.selfemployed_phone)}` : "",
     row.tax_system ? `Налогообложение: ${esc(row.tax_system)}` : "",
     row.id_doc_address ? `Адрес ИП: ${esc(row.id_doc_address)}` : "",
