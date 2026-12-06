@@ -319,19 +319,18 @@ export async function buildReportXlsx(
     };
   }
 
-  // referrals
-  const ledger = await fetchAll(async (from, to) => {
-    const { data, error } = await sb.from("i2_staff_bonus_ledger")
-      .select("id, staff_id, amount, kind, driver_id, application_id, connect_fee_id, note, created_at")
-      .eq("kind", "referral_credit")
+  // referrals: payouts (pending + paid), не только ledger
+  const payouts = await fetchAll(async (from, to) => {
+    const { data, error } = await sb.from("i2_referral_payouts")
+      .select("id, staff_id, amount, status, driver_id, application_id, connect_fee_id, note, created_at, paid_at")
       .gte("created_at", sinceIso)
       .order("created_at", { ascending: false })
       .range(from, to);
     if (error) throw new Error(error.message);
     return data || [];
   });
-  const staffIds = [...new Set(ledger.map((r) => String(r.staff_id)))];
-  const driverIds = [...new Set(ledger.map((r) => String(r.driver_id || "")).filter(Boolean))];
+  const staffIds = [...new Set(payouts.map((r) => String(r.staff_id)))];
+  const driverIds = [...new Set(payouts.map((r) => String(r.driver_id || "")).filter(Boolean))];
   const staffById = new Map<string, { code: string; phone: string; note: string; balance: number }>();
   if (staffIds.length) {
     const { data } = await sb.from("i2_staff")
@@ -358,14 +357,19 @@ export async function buildReportXlsx(
     }
   }
   const aoa: unknown[][] = [[
-    "Дата", "Сотрудник", "Код", "Тел. сотр.", "Сумма", "Баланс сейчас",
-    "Водитель", "Тел. водителя", "connect_fee_id", "note",
+    "Дата создания", "Дата оплаты", "Статус", "Сотрудник", "Код", "Тел. сотр.",
+    "Сумма", "Бонусный баланс сейчас", "Водитель", "Тел. водителя", "connect_fee_id", "note",
   ]];
-  for (const row of ledger) {
+  for (const row of payouts) {
     const st = staffById.get(String(row.staff_id));
     const dr = row.driver_id ? driversById.get(String(row.driver_id)) : null;
+    const statusRu = row.status === "paid"
+      ? "оплачено"
+      : (row.status === "pending" ? "в ожидании" : String(row.status || ""));
     aoa.push([
       row.created_at || "",
+      row.paid_at || "",
+      statusRu,
       st?.note || st?.phone || row.staff_id,
       st?.code || "",
       st?.phone || "",

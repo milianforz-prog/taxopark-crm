@@ -408,6 +408,14 @@ async function refresh(p: Park, d: Driver): Promise<Driver> {
     await sb.from("drivers").update({
       balance: fresh.balance, work_status: fresh.work_status, current_status: fresh.current_status,
     }).eq("id", d.id);
+    // Долг подключения покрыт → реферальный payout pending → paid.
+    if (fresh.balance >= 0) {
+      try {
+        await settleReferralPayoutsForDriver(d.id, fresh.balance);
+      } catch (e) {
+        console.error("referral settle on refresh:", e);
+      }
+    }
     return fresh;
   } catch (e) {
     console.error("refresh:", e);
@@ -1256,8 +1264,144 @@ async function chargeDriver(p: Park, d: Driver, amount: number, description: str
 }
 
 /**
+ * Правило погашения реферального бонуса:
+ * payout status=pending → paid, когда drivers.balance ≥ 0 после списания connect fee.
+ * То есть долг −3000 ₽ считается покрытым, как только баланс Яндекс Про снова
+ * неотрицательный (заработок/пополнение перекрыли минус). Не ждём «ровно +3000».
+ */
+async function creditReferralLedger(payout: {
+  id: string;
+  staff_id: string;
+  driver_id: string;
+  application_id?: string | null;
+  connect_fee_id: string;
+  amount: number;
+  note?: string | null;
+}): Promise<boolean> {
+  const amount = Number(payout.amount) || CONNECT_FEE;
+  const { data: ledger, error: ledErr } = await sb.from("i2_staff_bonus_ledger").insert({
+    staff_id: payout.staff_id,
+    amount,
+    kind: "referral_credit",
+    driver_id: payout.driver_id,
+    application_id: payout.application_id || null,
+    connect_fee_id: payout.connect_fee_id,
+    note: payout.note || `Реферал · ${amount} ₽`,
+  }).select("id").single();
+
+  let ledgerId: string | null = ledger?.id ? String(ledger.id) : null;
+  if (ledErr) {
+    if (!/duplicate|unique/i.test(ledErr.message)) {
+      console.error("referral settle ledger:", ledErr.message);
+      return false;
+    }
+    const { data: existing } = await sb.from("i2_staff_bonus_ledger")
+      .select("id")
+      .eq("connect_fee_id", payout.connect_fee_id)
+      .eq("kind", "referral_credit")
+      .maybeSingle();
+    ledgerId = existing?.id ? String(existing.id) : null;
+    if (!ledgerId) return false;
+  } else if (ledgerId) {
+    const { data: st } = await sb.from("i2_staff")
+      .select("bonus_balance")
+      .eq("id", payout.staff_id)
+      .maybeSingle();
+    const nextBal = Number(st?.bonus_balance || 0) + amount;
+    await sb.from("i2_staff").update({ bonus_balance: nextBal }).eq("id", payout.staff_id);
+  }
+
+  const paidAt = new Date().toISOString();
+  await sb.from("i2_referral_payouts").update({
+    status: "paid",
+    paid_at: paidAt,
+    bonus_ledger_id: ledgerId,
+  }).eq("id", payout.id).eq("status", "pending");
+
+  if (ledgerId) {
+    await sb.from("i2_connect_fees").update({ bonus_ledger_id: ledgerId }).eq("id", payout.connect_fee_id);
+  }
+  return true;
+}
+
+/** Переводит pending-payouts водителя в paid, если баланс ≥ 0. */
+async function settleReferralPayoutsForDriver(
+  driverId: string,
+  balance: number,
+): Promise<{ settled: number }> {
+  if (!(balance >= 0)) return { settled: 0 };
+
+  const { data: pending, error } = await sb.from("i2_referral_payouts")
+    .select("id, staff_id, driver_id, application_id, connect_fee_id, amount, note")
+    .eq("driver_id", driverId)
+    .eq("status", "pending");
+  if (error) {
+    console.error("referral settle list:", error.message);
+    return { settled: 0 };
+  }
+  let settled = 0;
+  for (const row of pending || []) {
+    try {
+      if (await creditReferralLedger({
+        id: String(row.id),
+        staff_id: String(row.staff_id),
+        driver_id: String(row.driver_id),
+        application_id: row.application_id ? String(row.application_id) : null,
+        connect_fee_id: String(row.connect_fee_id),
+        amount: Number(row.amount) || CONNECT_FEE,
+        note: row.note ? String(row.note) : null,
+      })) {
+        settled += 1;
+      }
+    } catch (e) {
+      console.error("referral settle one:", e);
+    }
+  }
+  return { settled };
+}
+
+/**
+ * Cron / ручной вызов: pending payouts → Fleet refresh → settle при balance ≥ 0.
+ */
+async function processReferralSettle(p: Park): Promise<{
+  checked: number;
+  settled: number;
+  skipped: number;
+}> {
+  const { data: pending, error } = await sb.from("i2_referral_payouts")
+    .select("id, driver_id")
+    .eq("status", "pending")
+    .limit(200);
+  if (error) throw new Error(error.message);
+
+  const beforeIds = new Set((pending || []).map((r) => String(r.id)));
+  const driverIds = [...new Set((pending || []).map((r) => String(r.driver_id)).filter(Boolean))];
+  let skipped = 0;
+  for (const driverId of driverIds) {
+    const { data: d0 } = await sb.from("drivers").select("*").eq("id", driverId).maybeSingle();
+    if (!d0) {
+      skipped += 1;
+      continue;
+    }
+    // refresh подтягивает Fleet-баланс и сам settle'ит при ≥ 0
+    const d = await refresh(p, { ...(d0 as Driver), balance: Number(d0.balance || 0) });
+    if (d.balance < 0) skipped += 1;
+  }
+  let settled = 0;
+  if (beforeIds.size) {
+    const { data: stillPending } = await sb.from("i2_referral_payouts")
+      .select("id")
+      .in("id", [...beforeIds])
+      .eq("status", "pending");
+    settled = beforeIds.size - (stillPending?.length || 0);
+  }
+  return { checked: driverIds.length, settled, skipped };
+}
+
+/**
  * Плата за подключение 3000 ₽ при approve нового водителя.
- * При успехе и наличии referrer — бонус на ledger сотрудника.
+ * При успехе и referrer — создаём referral payout в pending (бонус НЕ на баланс сразу).
+ * Paid + ledger, когда баланс водителя снова ≥ 0.
  */
 async function chargeConnectFeeAndMaybeBonus(
   p: Park,
@@ -1267,14 +1411,31 @@ async function chargeConnectFeeAndMaybeBonus(
     referrer_staff_id?: string | null;
     referral_code_used?: string | null;
   },
-): Promise<{ charged: boolean; bonus: boolean; error?: string; feeId?: string }> {
+): Promise<{
+  charged: boolean;
+  bonus: boolean;
+  bonusPending: boolean;
+  error?: string;
+  feeId?: string;
+}> {
+  const empty = { charged: false, bonus: false, bonusPending: false };
+
   const { data: already } = await sb.from("i2_connect_fees")
     .select("id, status, bonus_ledger_id")
     .eq("driver_id", d.id)
     .eq("status", "charged")
     .maybeSingle();
   if (already?.id) {
-    return { charged: true, bonus: !!already.bonus_ledger_id, feeId: String(already.id) };
+    const { data: po } = await sb.from("i2_referral_payouts")
+      .select("id, status")
+      .eq("connect_fee_id", already.id)
+      .maybeSingle();
+    return {
+      charged: true,
+      bonus: po?.status === "paid" || !!already.bonus_ledger_id,
+      bonusPending: po?.status === "pending",
+      feeId: String(already.id),
+    };
   }
 
   const idemRaw = `cf${String(app.id).replace(/-/g, "")}`;
@@ -1294,9 +1455,18 @@ async function chargeConnectFeeAndMaybeBonus(
       .eq("status", "charged")
       .maybeSingle();
     if (race?.id) {
-      return { charged: true, bonus: !!race.bonus_ledger_id, feeId: String(race.id) };
+      const { data: po } = await sb.from("i2_referral_payouts")
+        .select("id, status")
+        .eq("connect_fee_id", race.id)
+        .maybeSingle();
+      return {
+        charged: true,
+        bonus: po?.status === "paid" || !!race.bonus_ledger_id,
+        bonusPending: po?.status === "pending",
+        feeId: String(race.id),
+      };
     }
-    return { charged: false, bonus: false, error: insErr?.message || "insert connect_fee failed" };
+    return { ...empty, error: insErr?.message || "insert connect_fee failed" };
   }
 
   try {
@@ -1313,7 +1483,7 @@ async function chargeConnectFeeAndMaybeBonus(
       status: "failed",
       error: msg,
     }).eq("id", feeRow.id);
-    return { charged: false, bonus: false, error: msg, feeId: String(feeRow.id) };
+    return { ...empty, error: msg, feeId: String(feeRow.id) };
   }
 
   await sb.from("i2_connect_fees").update({
@@ -1322,40 +1492,52 @@ async function chargeConnectFeeAndMaybeBonus(
     error: null,
   }).eq("id", feeRow.id);
 
+  // Локальный баланс может уйти в минус — это ожидаемо.
+  const balAfter = Number(d.balance || 0) - CONNECT_FEE;
+  await sb.from("drivers").update({ balance: balAfter }).eq("id", d.id);
+
   let bonus = false;
+  let bonusPending = false;
   if (app.referrer_staff_id) {
+    const note = app.referral_code_used
+      ? `Реферал ${app.referral_code_used} · ${CONNECT_FEE} ₽`
+      : `Реферал · ${CONNECT_FEE} ₽`;
     try {
-      const { data: ledger, error: ledErr } = await sb.from("i2_staff_bonus_ledger").insert({
+      const { data: payout, error: poErr } = await sb.from("i2_referral_payouts").insert({
         staff_id: app.referrer_staff_id,
-        amount: CONNECT_FEE,
-        kind: "referral_credit",
         driver_id: d.id,
         application_id: app.id,
         connect_fee_id: feeRow.id,
-        note: app.referral_code_used
-          ? `Реферал ${app.referral_code_used} · ${CONNECT_FEE} ₽`
-          : `Реферал · ${CONNECT_FEE} ₽`,
+        amount: CONNECT_FEE,
+        status: "pending",
+        note,
       }).select("id").single();
-      if (!ledErr && ledger?.id) {
-        const { data: st } = await sb.from("i2_staff")
-          .select("bonus_balance")
-          .eq("id", app.referrer_staff_id)
+
+      if (poErr && /duplicate|unique/i.test(poErr.message)) {
+        const { data: existing } = await sb.from("i2_referral_payouts")
+          .select("id, status")
+          .eq("connect_fee_id", feeRow.id)
           .maybeSingle();
-        const nextBal = Number(st?.bonus_balance || 0) + CONNECT_FEE;
-        await sb.from("i2_staff").update({ bonus_balance: nextBal }).eq("id", app.referrer_staff_id);
-        await sb.from("i2_connect_fees").update({ bonus_ledger_id: ledger.id }).eq("id", feeRow.id);
-        bonus = true;
-      } else if (ledErr && /duplicate|unique/i.test(ledErr.message)) {
-        bonus = true;
-      } else if (ledErr) {
-        console.error("referral bonus ledger:", ledErr.message);
+        bonus = existing?.status === "paid";
+        bonusPending = existing?.status === "pending";
+      } else if (poErr) {
+        console.error("referral payout insert:", poErr.message);
+      } else if (payout?.id) {
+        // Если после списания баланс уже ≥ 0 — сразу settle.
+        if (balAfter >= 0) {
+          const r = await settleReferralPayoutsForDriver(d.id, balAfter);
+          bonus = r.settled > 0;
+          bonusPending = !bonus;
+        } else {
+          bonusPending = true;
+        }
       }
     } catch (e) {
-      console.error("referral bonus:", e);
+      console.error("referral payout:", e);
     }
   }
 
-  return { charged: true, bonus, feeId: String(feeRow.id) };
+  return { charged: true, bonus, bonusPending, feeId: String(feeRow.id) };
 }
 
 /**
@@ -2892,8 +3074,10 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
           referral_code_used: app.referral_code_used ? String(app.referral_code_used) : null,
         });
         if (fee.charged) {
-          feeLine = `\n💳 Списано <b>${CONNECT_FEE} ₽</b> за подключение` +
-            (fee.bonus ? " · реферальный бонус начислен" : "");
+          const bonusHint = fee.bonus
+            ? " · реф. бонус зачислен"
+            : (fee.bonusPending ? " · реф. бонус «в ожидании» (пока баланс водителя &lt; 0)" : "");
+          feeLine = `\n💳 Списано <b>${CONNECT_FEE} ₽</b> за подключение` + bonusHint;
           try {
             await send(Number(app.telegram_id),
               `💳 С баланса списано <b>${CONNECT_FEE} ₽</b> — плата за подключение к парку «Интерсити 2».`);
@@ -4484,10 +4668,10 @@ Deno.serve(async (req) => {
   const url = new URL(req.url);
   const task = url.searchParams.get("task");
 
-  // Внутренние задачи (cron / ручной вызов): vpn_billing, shift_report, shift_billing, import_active_shifts.
+  // Внутренние задачи (cron / ручной вызов).
   if (
     task === "vpn_billing" || task === "shift_report" || task === "shift_billing" ||
-    task === "import_active_shifts"
+    task === "import_active_shifts" || task === "referral_settle"
   ) {
     try {
       await ensureBotSettings();
@@ -4507,6 +4691,14 @@ Deno.serve(async (req) => {
         const p = await park();
         if (!p) return new Response("no park", { status: 500 });
         const result = await processShiftBilling(p);
+        return new Response(JSON.stringify({ ok: true, ...result }), {
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (task === "referral_settle") {
+        const p = await park();
+        if (!p) return new Response("no park", { status: 500 });
+        const result = await processReferralSettle(p);
         return new Response(JSON.stringify({ ok: true, ...result }), {
           headers: { "Content-Type": "application/json" },
         });

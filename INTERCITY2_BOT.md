@@ -93,12 +93,16 @@ Inline — **5 разделов** (`SM|q/d/f/s/t`):
 - **🔄 Синк** — синк Fleet, импорт смен «6 смена»
 - **👥 Команда** — whitelist сотрудников
 
-Вложенные действия без изменений: approve заявки (+ **3000 ₽** у new), реф. deep-link
+Вложенные действия: approve заявки (+ **3000 ₽** с new), реф. deep-link
 `t.me/<bot>?start=ref_<code>` (Маша: `masha` / +79627049891), live Fleet online,
 `partner_service_manual` при разовом списании по %.
 
-Миграция: `014_intercity2_referral_fee_reports.sql` (`i2_connect_fees`, `i2_staff_bonus_ledger`,
-поля рефералки на `i2_staff` / `i2_park_applications`).
+Реферальный бонус сотруднику **не** начисляется сразу при approve: создаётся
+`i2_referral_payouts` со статусом `pending` («в ожидании»). Зачисление на
+`bonus_balance` / ledger — когда баланс водителя снова **≥ 0** (долг подключения
+покрыт). Проверка: `refresh()` водителя + cron `?task=referral_settle` каждые 15 мин.
+
+Миграции: `014_intercity2_referral_fee_reports.sql`, `015_intercity2_referral_payout_pending.sql`.
 
 ### Отчёты утро / вечер
 В 09:00 и 21:00 МСК (cron) всем активным сотрудникам с `telegram_id`:
@@ -118,8 +122,8 @@ Header: x-i2-secret: <секрет billing или webhook>
 |-----|------------|
 | `intercity2_bot_token` | токен бота |
 | `intercity2_bot_webhook_secret` | `secret_token` webhook (+ запасной секрет для cron-задач) |
-| `intercity2_billing_secret` | опционально: отдельный секрет для `vpn_billing` / `shift_billing` / `shift_report` |
-| `intercity2_bot_fn_url` | URL Edge Function для pg_cron (отчёты и ежедневный биллинг смен) |
+| `intercity2_billing_secret` | опционально: секрет для `vpn_billing` / `shift_billing` / `shift_report` / `referral_settle` |
+| `intercity2_bot_fn_url` | URL Edge Function для pg_cron (отчёты, биллинг смен, settle рефералок) |
 | `intercity2_park_id` | опционально UUID парка |
 | `intercity2_staff_telegram_ids` / `intercity2_staff_phones` | bootstrap whitelist |
 
