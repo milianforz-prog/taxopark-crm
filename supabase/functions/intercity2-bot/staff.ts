@@ -138,6 +138,8 @@ type Counts = {
   drivers_fired: number;
   drivers_working: number;
   tg_linked: number;
+  /** Привязки i2_telegram с path=new (регистрация «Новый водитель»). */
+  regs_new: number;
 };
 
 /** Count park drivers among given ids (no FK embed — i2_* не ссылаются на drivers в схеме). */
@@ -167,7 +169,7 @@ async function counts(sb: SupabaseClient, parkId: string): Promise<Counts> {
   const [
     issued, requested, vpnOff, shifts, apps,
     driversTotal, driversActive, driversFired, driversOnline,
-    vpnActiveRows, tgRows,
+    vpnActiveRows, tgRows, regNewRows,
   ] = await Promise.all([
     sb.from("i2_contracts").select("id", { count: "exact", head: true }).eq("status", "issued"),
     sb.from("i2_contracts").select("id", { count: "exact", head: true }).eq("status", "requested"),
@@ -181,13 +183,16 @@ async function counts(sb: SupabaseClient, parkId: string): Promise<Counts> {
       .in("current_status", [...FLEET_ONLINE]),
     sb.from("i2_vpn").select("driver_id").eq("status", "active"),
     sb.from("i2_telegram").select("driver_id"),
+    sb.from("i2_telegram").select("driver_id").eq("path", "new"),
   ]);
 
   const vpnIds = [...new Set((vpnActiveRows.data || []).map((r) => String(r.driver_id)).filter(Boolean))];
   const tgIds = [...new Set((tgRows.data || []).map((r) => String(r.driver_id)).filter(Boolean))];
-  const [vpn_active, tg_linked] = await Promise.all([
+  const regNewIds = [...new Set((regNewRows.data || []).map((r) => String(r.driver_id)).filter(Boolean))];
+  const [vpn_active, tg_linked, regs_new] = await Promise.all([
     countParkDriverIds(sb, parkId, vpnIds),
     countParkDriverIds(sb, parkId, tgIds),
+    countParkDriverIds(sb, parkId, regNewIds),
   ]);
 
   return {
@@ -202,6 +207,7 @@ async function counts(sb: SupabaseClient, parkId: string): Promise<Counts> {
     drivers_fired: driversFired.count ?? 0,
     drivers_working: driversOnline.count ?? 0, // online free/busy/in_order
     tg_linked,
+    regs_new,
   };
 }
 
@@ -331,7 +337,7 @@ export async function staffHome(
     `Роль: <b>${staff.role === "owner" ? "владелец" : "менеджер"}</b>`,
     "",
     `🚕 Водители CRM: <b>${c.drivers_total}</b> всего · <b>${c.drivers_active}</b> активных · <b>${c.drivers_fired}</b> увол.`,
-    `   TG-привязок: <b>${c.tg_linked}</b>`,
+    `   TG-привязок: <b>${c.tg_linked}</b> · рег. через бота (path=new): <b>${c.regs_new}</b>`,
     `🆕 Заявки в парк: <b>${c.apps_pending}</b>`,
     `📄 Договоры к подписи (выдан): <b>${c.contracts_issued}</b>`,
     `📝 Договоры запрошены: <b>${c.contracts_requested}</b>`,
@@ -346,6 +352,7 @@ export async function staffHome(
     [btn(`🟢 На линии live (${c.drivers_working})`, "SW|0")],
     [btn(`🕐 Смены бота (${c.shifts_active})`, "SH|0")],
     [btn(`🆕 Заявки в парк (${c.apps_pending})`, "SA|0")],
+    [btn(`📲 Рег. через бота (${c.regs_new})`, "SR|0")],
     [btn(`📄 К подписи (${c.contracts_issued})`, "SC|0")],
     [btn(`📝 Запрошены (${c.contracts_requested})`, "SCR|0")],
     [btn(`🔐 VPN проблемы (${c.vpn_disabled})`, "SV|0")],
@@ -656,6 +663,100 @@ export async function staffDriverSearch(
     kb.push([btn(`ℹ️ ${String(name).slice(0, 28)}`, `SDI|${row.id}`)]);
   }
   kb.push([btn("🔎 Ещё поиск", "SDS"), btn("⬅️ К списку", "SD|0")]);
+  return [lines.join("\n"), kb];
+}
+
+type BotRegLink = {
+  telegram_id: number;
+  driver_id: string;
+  phone: string | null;
+  path: string | null;
+  linked_at: string;
+};
+
+/**
+ * Кто зарегистрировался через бота: i2_telegram.path = 'new'
+ * («🆕 Новый водитель» → анкета / привязка). Не путать с path=existing.
+ */
+export async function staffBotRegsPage(
+  sb: SupabaseClient,
+  parkId: string,
+  page: number,
+): Promise<[string, Btn[][]]> {
+  const safePage = Math.max(0, Math.floor(page) || 0);
+  const byDriver = new Map<string, BotRegLink>();
+  for (let from = 0; ; from += SB_ROW_PAGE) {
+    const { data: linkRows, error } = await sb.from("i2_telegram")
+      .select("telegram_id, driver_id, phone, path, linked_at")
+      .eq("path", "new")
+      .order("linked_at", { ascending: false })
+      .range(from, from + SB_ROW_PAGE - 1);
+    if (error) throw new Error(error.message);
+    const pageRows = (linkRows || []) as BotRegLink[];
+    for (const row of pageRows) {
+      const id = String(row.driver_id || "");
+      if (!id || byDriver.has(id)) continue;
+      byDriver.set(id, row);
+    }
+    if (pageRows.length < SB_ROW_PAGE) break;
+  }
+  const allIds = [...byDriver.keys()];
+
+  type DriverRow = {
+    id: string;
+    last_name: string | null;
+    first_name: string | null;
+    middle_name: string | null;
+    phone: string | null;
+    work_status: string | null;
+  };
+  const driversById = new Map<string, DriverRow>();
+  for (let i = 0; i < allIds.length; i += 200) {
+    const chunk = allIds.slice(i, i + 200);
+    const { data, error: dErr } = await sb.from("drivers")
+      .select("id, last_name, first_name, middle_name, phone, work_status")
+      .eq("park_id", parkId)
+      .in("id", chunk);
+    if (dErr) throw new Error(dErr.message);
+    for (const row of data || []) {
+      driversById.set(String(row.id), row as DriverRow);
+    }
+  }
+
+  const ordered = allIds
+    .filter((id) => driversById.has(id))
+    .map((id) => ({ link: byDriver.get(id)!, driver: driversById.get(id)! }));
+  const total = ordered.length;
+  const from = safePage * PAGE;
+  const slice = ordered.slice(from, from + PAGE);
+  const totalPages = Math.max(1, Math.ceil(total / PAGE) || 1);
+
+  const lines = [
+    `📲 <b>Регистрации через бота</b>`,
+    `path=<code>new</code> · всего в парке: <b>${total}</b> · стр. <b>${safePage + 1}/${totalPages}</b>`,
+    "Водители, прошедшие «🆕 Новый водитель» (i2_telegram).",
+    "",
+  ];
+  const kb: Btn[][] = [];
+  if (!slice.length) {
+    lines.push("Пока никого с path=new в этом парке.");
+  } else {
+    for (const { link, driver } of slice) {
+      const name = [driver.last_name, driver.first_name, driver.middle_name].filter(Boolean).join(" ") ||
+        "без имени";
+      const phone = driver.phone || link.phone || "—";
+      const when = link.linked_at ? fmt(link.linked_at) : "—";
+      lines.push(
+        `• ${esc(name)} · ${esc(phone)} · ${esc(driver.work_status || "?")} · ${esc(when)}`,
+      );
+      kb.push([btn(`ℹ️ ${String(name).slice(0, 28)}`, `SDI|${driver.id}`)]);
+    }
+  }
+  const nav: Btn[] = [];
+  if (safePage > 0) nav.push(btn("⬅️", `SR|${safePage - 1}`));
+  if (from + PAGE < total) nav.push(btn("➡️", `SR|${safePage + 1}`));
+  if (nav.length) kb.push(nav);
+  kb.push([btn("⬅️ Админ", "S")]);
   return [lines.join("\n"), kb];
 }
 

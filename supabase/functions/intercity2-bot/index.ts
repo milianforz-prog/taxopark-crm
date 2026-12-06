@@ -27,6 +27,7 @@ import {
   setClassPrice,
   staffAppCard,
   staffAppsPage,
+  staffBotRegsPage,
   staffBulkDriversPage,
   staffContractsPage,
   staffDriverCard,
@@ -2816,6 +2817,17 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
     const [text, kb] = await staffDriversPage(sb, p.id, page);
     return edit(chat, msgId, text, kb);
   }
+  if (data.startsWith("SR|")) {
+    await answer(cq.id);
+    const page = Number(data.split("|")[1] || 0);
+    try {
+      const [text, kb] = await staffBotRegsPage(sb, p.id, page);
+      return edit(chat, msgId, text, kb);
+    } catch (e) {
+      console.error("bot regs page:", e);
+      return send(chat, `❌ Регистрации: ${esc(String(e).slice(0, 280))}`);
+    }
+  }
   if (data === "SDS") {
     await answer(cq.id);
     await setDialog(cq.from.id, "staff_driver_search", {});
@@ -3053,6 +3065,7 @@ async function onCallback(cq: any) {
   if (data === "S" || data.startsWith("SC") || data.startsWith("SV") || data.startsWith("SH") ||
       data === "SHRF" || data.startsWith("SW") ||
       data === "SP" || data.startsWith("SPE") || data.startsWith("SA") || data.startsWith("SD") ||
+      data.startsWith("SR|") ||
       data === "SSY" || data === "SIS" || data === "SISY" ||
       data === "SF" || data.startsWith("SF|") || data.startsWith("SF0|") ||
       data === "SB" || data.startsWith("SB%") || data.startsWith("SBL|") ||
