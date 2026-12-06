@@ -4374,6 +4374,7 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
     charge_count: 0,
     last_charged_at: null,
     next_charge_at: nextCharge.toISOString(),
+    source: "bot",
   }).select().single();
   if (error || !shift) {
     console.error("shift insert:", error);
@@ -4537,23 +4538,44 @@ async function processImportActiveShifts(p: Park, dryRun: boolean): Promise<Impo
   });
 }
 
-/** Ежедневные списания смен (cron 00:00 МСК): до 6 списаний с started_at. */
+/** Ежедневные списания смен (cron 00:00 МСК): только source=bot, до 6 списаний. */
 async function processShiftBilling(p: Park): Promise<{ charged: number; ended: number; skipped: number }> {
   const now = new Date();
   const nowIso = now.toISOString();
+  // Импорт/диспетчер (source=import) никогда не биллим — даже если next_charge_at ошибочно заполнен.
   const { data: due } = await sb.from("shifts")
     .select("*")
     .eq("status", "active")
     .eq("park_id", p.id)
+    .eq("source", "bot")
     .lte("next_charge_at", nowIso)
     .lt("charge_count", MIN_DAYS)
-    .limit(100);
+    .order("next_charge_at", { ascending: true })
+    .limit(500);
 
   let charged = 0;
   let ended = 0;
   let skipped = 0;
 
+  // Safety net: снять next_charge_at у импортированных, если колонка ещё не очищена миграцией.
+  const { data: importedDue } = await sb.from("shifts")
+    .select("id")
+    .eq("status", "active")
+    .eq("park_id", p.id)
+    .eq("source", "import")
+    .not("next_charge_at", "is", null)
+    .limit(1000);
+  for (const row of importedDue || []) {
+    await sb.from("shifts").update({ next_charge_at: null }).eq("id", row.id);
+    skipped++;
+  }
+
   for (const row of due || []) {
+    if (String(row.source || "") !== "bot") {
+      await sb.from("shifts").update({ next_charge_at: null }).eq("id", row.id);
+      skipped++;
+      continue;
+    }
     const price = Number(row.price);
     if (!(price > 0)) {
       skipped++;

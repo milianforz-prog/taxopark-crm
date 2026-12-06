@@ -535,6 +535,8 @@ export async function importActiveFleetShifts(deps: ImportDeps): Promise<ImportR
     }
 
     const billing = shiftBillingFromStart(inferred.started_at, now, helpers);
+    // Импорт/диспетчер: учитываем дни для кабинета, но НЕ ставим в очередь cron.
+    // Полуночное автосписание — только для source=bot (покупка в Telegram).
     const sample: ImportSample = {
       driver_id: d.id,
       name,
@@ -544,9 +546,9 @@ export async function importActiveFleetShifts(deps: ImportDeps): Promise<ImportR
       min_end_at: billing.min_end_at,
       price,
       charge_count: billing.charge_count,
-      next_charge_at: billing.next_charge_at,
+      next_charge_at: null,
       bucket: "create",
-      note: priceNote,
+      note: `${priceNote}; source=import (no auto midnight bill)`,
     };
     counts.create++;
     pushSample(sample);
@@ -562,7 +564,8 @@ export async function importActiveFleetShifts(deps: ImportDeps): Promise<ImportR
       min_end_at: billing.min_end_at,
       charge_count: billing.charge_count,
       last_charged_at: billing.last_charged_at,
-      next_charge_at: billing.next_charge_at,
+      next_charge_at: null,
+      source: "import",
       telegram_id: tgByDriver.get(d.id) ?? null,
       ended_reason: null,
       error: null,
