@@ -71,8 +71,6 @@ import {
   findInParkByPhone,
   isBelowShiftBalanceFloor,
   listWorkRules,
-  cityForParkPercent,
-  isExistingShiftPercent,
   NEW_DRIVER_PARK_PERCENT,
   parkPercentForCity,
   setDriverWorkPercent,
@@ -430,26 +428,73 @@ async function refresh(p: Park, d: Driver): Promise<Driver> {
   }
 }
 
-/**
- * Уже в парке (6% / 8%): при входе через бота зафиксировать город.
- * 6% → СПб, 8% → Москва. Не перетираем город, если % не 6/8.
- */
-async function assignCityFromExistingPercent(d: Driver): Promise<Driver> {
-  const inferred = cityForParkPercent(d.park_percent);
-  if (!inferred) return d;
-  if (d.city === inferred) return d;
-  const { error } = await sb.from("drivers").update({
-    city: inferred,
+/** Город для «Уже работаю»: СПб → 6%, Москва → 8% (условия возвращаем сразу). */
+async function askExistingCity(chat: number, editMsg?: { msgId: number }) {
+  const text =
+    "Выберите <b>город</b> работы.\n" +
+    "По городу вернутся условия: <b>СПб — 6%</b>, <b>Москва — 8%</b>.";
+  const kb = {
+    inline_keyboard: [
+      [btn("🏙 Санкт-Петербург", "ECY|spb")],
+      [btn("🏙 Москва", "ECY|msk")],
+      [btn("Другой город → СПб", "ECY|other")],
+    ],
+  };
+  if (editMsg) return edit(chat, editMsg.msgId, text, kb.inline_keyboard);
+  return send(chat, text, kb);
+}
+
+/** После выбора города существующим: city + Fleet work_rule 6%/8%, затем кабинет. */
+async function applyExistingCityTerms(
+  chat: number,
+  tgId: number,
+  p: Park,
+  d: Driver,
+  phone: string,
+  city: "spb" | "msk" | "other",
+  staffByPhone: Staff | null,
+  editMsg?: { msgId: number },
+) {
+  const pct = parkPercentForCity(city);
+  await sb.from("i2_telegram").upsert({
+    telegram_id: tgId,
+    driver_id: d.id,
+    phone,
+    is_existing: true,
+    path: "existing",
+    linked_at: new Date().toISOString(),
+  });
+  let workNote = `${pct}%`;
+  try {
+    await setDriverWorkPercent(sb, p, d.id, pct, { preferShift: true });
+  } catch (e) {
+    console.error("existing city work rule:", d.id, e);
+    await sb.from("drivers").update({
+      city,
+      updated_at: new Date().toISOString(),
+    }).eq("id", d.id);
+    workNote = `${pct}% (не удалось сменить в Fleet — диспетчер)`;
+  }
+  // setDriverWorkPercent уже пишет park_percent; city мог не попасть — допишем.
+  await sb.from("drivers").update({
+    city,
     updated_at: new Date().toISOString(),
   }).eq("id", d.id);
-  if (error) {
-    console.error("assignCityFromExistingPercent:", d.id, error.message);
-    return d;
+  d = { ...d, city, park_percent: pct };
+  await clearDialog(tgId);
+  const st = staffByPhone || await loadStaff(sb, tgId);
+  const hello =
+    `✅ Привязали, <b>${esc(d.first_name || fullName(d))}</b>.\n` +
+    `Город: <b>${esc(CITY_LABEL[city])}</b> · условия: <b>${esc(workNote)}</b>.`;
+  await send(chat, hello, driverKb(!!st));
+  const link: Link = {
+    telegram_id: tgId, driver_id: d.id, phone, is_existing: true, path: "existing",
+  };
+  const [text, kb] = await cabinet(p, await refresh(p, d), link);
+  if (editMsg) {
+    return edit(chat, editMsg.msgId, text, kb);
   }
-  console.log(
-    `assignCityFromExistingPercent: ${d.id} park_percent=${d.park_percent} → city=${inferred}`,
-  );
-  return { ...d, city: inferred };
+  return send(chat, text, { inline_keyboard: kb });
 }
 
 async function getLink(tgId: number): Promise<Link | null> {
@@ -987,10 +1032,7 @@ async function shiftConfirmScreen(
   d = await refresh(p, d);
   const until = new Date(Date.now() + MIN_DAYS * 86400_000).toISOString();
   const after = d.balance - offer.price;
-  // Уже на 6%/8% — условия не меняем; иначе (новые на 3%) — % по городу.
-  const shiftPct = isExistingShiftPercent(d.park_percent)
-    ? Number(d.park_percent)
-    : parkPercentForCity(d.city);
+  const shiftPct = parkPercentForCity(d.city);
   const floorHint = after < 0
     ? `\n📉 Допустимый минус на смене: до <b>${money(SHIFT_BALANCE_FLOOR)}</b>`
     : "";
@@ -2153,8 +2195,8 @@ async function notifyStaffNewApplication(
 async function beginExistingDriver(chat: number, tgId: number) {
   await setDialog(tgId, "exist_yandex_phone", {});
   const smsHint = smsAuthDisabled()
-    ? "SMS-подтверждение временно отключено — после номера откроется кабинет."
-    : "На этот номер придёт SMS с кодом подтверждения.";
+    ? "SMS-подтверждение временно отключено — после номера выберите город."
+    : "На этот номер придёт SMS с кодом; затем выберите город (СПб 6% / Москва 8%).";
   await send(chat,
     "✅ <b>Уже работаю</b>\n\n" +
     "Введите <b>номер телефона из Яндекс Про</b> текстом (+7… / 8…).\n" +
@@ -2284,22 +2326,17 @@ async function completeYandexPhoneAfterOtp(
   if (existingPath) {
     const existing = await findInParkByPhone(sb, phone);
     if (existing) {
-      let d = { ...existing, balance: Number(existing.balance) } as Driver;
-      // 6% → СПб, 8% → Москва; условия Fleet не трогаем.
-      d = await assignCityFromExistingPercent(d);
-      await sb.from("i2_telegram").upsert({
-        telegram_id: tgId, driver_id: d.id, phone,
-        is_existing: true, path: "existing", linked_at: new Date().toISOString(),
+      const d = { ...existing, balance: Number(existing.balance) } as Driver;
+      // Сначала город → потом 6%/8% по городу (миграция: всем временно 3%).
+      await setDialog(tgId, "exist_city", {
+        driver_id: d.id,
+        phone,
+        first_name: d.first_name || fullName(d),
       });
-      await clearDialog(tgId);
-      const st = staffByPhone || await loadStaff(sb, tgId);
-      await send(chat, `✅ Привязали, <b>${esc(d.first_name || fullName(d))}</b>.`, driverKb(!!st));
-      const link: Link = {
-        telegram_id: tgId, driver_id: d.id, phone, is_existing: true, path: "existing",
-      };
-      const [text, kb] = await cabinet(p, await refresh(p, d), link);
-      await send(chat, text, { inline_keyboard: kb });
-      return;
+      await send(chat,
+        `✅ Нашли в парке: <b>${esc(d.first_name || fullName(d))}</b>.`,
+        driverKb(!!(staffByPhone || await loadStaff(sb, tgId))));
+      return askExistingCity(chat);
     }
     if (staffByPhone) {
       await clearDialog(tgId);
@@ -2316,24 +2353,17 @@ async function completeYandexPhoneAfterOtp(
   const payload = { ...(dialog?.payload || {}), yandex_phone: phone };
   const already = await findInParkByPhone(sb, phone);
   if (already) {
-    let d = { ...already, balance: Number(already.balance) } as Driver;
-    // Номер уже в парке — тоже выводим город из 6%/8%, если есть.
-    d = await assignCityFromExistingPercent(d);
-    await sb.from("i2_telegram").upsert({
-      telegram_id: tgId, driver_id: d.id, phone,
-      is_existing: false, path: "new", linked_at: new Date().toISOString(),
+    const d = { ...already, balance: Number(already.balance) } as Driver;
+    // Номер уже в парке — как «Уже работаю»: выбрать город → вернуть 6%/8%.
+    await setDialog(tgId, "exist_city", {
+      driver_id: d.id,
+      phone,
+      first_name: d.first_name || fullName(d),
     });
-    await clearDialog(tgId);
-    const st = staffByPhone || await loadStaff(sb, tgId);
     await send(chat,
-      `✅ Этот номер уже в парке, <b>${esc(d.first_name || fullName(d))}</b>. Открываю кабинет.`,
-      driverKb(!!st));
-    const link: Link = {
-      telegram_id: tgId, driver_id: d.id, phone, is_existing: false, path: "new",
-    };
-    const [text, kb] = await cabinet(p, await refresh(p, d), link);
-    await send(chat, text, { inline_keyboard: kb });
-    return;
+      `✅ Этот номер уже в парке, <b>${esc(d.first_name || fullName(d))}</b>.`,
+      driverKb(!!(staffByPhone || await loadStaff(sb, tgId))));
+    return askExistingCity(chat);
   }
   await setDialog(tgId, "new_car_letter", payload);
   return askCarLetter(chat);
@@ -3831,13 +3861,41 @@ async function onCallback(cq: any) {
       await setDriverPath(cq.from.id, "existing");
       const p = await park();
       if (!p) return send(chat, "Парк недоступен.");
-      let d = await refresh(p, linked.driver);
-      d = await assignCityFromExistingPercent(d);
-      const freshLink: Link = { ...linked.link, path: "existing", is_existing: true };
-      const [text, kb] = await cabinet(p, d, freshLink);
-      return edit(chat, msgId, "✅ Кабинет смены:\n\n" + text, kb);
+      const d = await refresh(p, linked.driver);
+      await setDialog(cq.from.id, "exist_city", {
+        driver_id: d.id,
+        phone: linked.link.phone,
+        first_name: d.first_name || fullName(d),
+      });
+      return askExistingCity(chat, { msgId });
     }
     return beginExistingDriver(chat, cq.from.id);
+  }
+
+  // город для «Уже работаю» → вернуть 6%/8%
+  if (data.startsWith("ECY|")) {
+    const dialog = await getDialog(cq.from.id);
+    if (!dialog || dialog.step !== "exist_city") {
+      return answer(cq.id, "Начните с /start → «Уже работаю»", true);
+    }
+    const cityRaw = data.slice(4);
+    const city = (cityRaw === "msk" || cityRaw === "other" || cityRaw === "spb")
+      ? cityRaw
+      : "spb";
+    const driverId = String(dialog.payload.driver_id || "");
+    const phone = String(dialog.payload.phone || "");
+    if (!driverId || !phone) {
+      return answer(cq.id, "Сессия сброшена — /start", true);
+    }
+    const p = await park();
+    if (!p) return answer(cq.id, "Парк недоступен", true);
+    const { data: d0 } = await sb.from("drivers").select("*").eq("id", driverId).maybeSingle();
+    if (!d0) return answer(cq.id, "Водитель не найден", true);
+    await answer(cq.id, CITY_LABEL[city]);
+    const d = { ...d0, balance: Number(d0.balance || 0) } as Driver;
+    return applyExistingCityTerms(
+      chat, cq.from.id, p, d, phone, city, staff, { msgId },
+    );
   }
 
   if (!linked) {
@@ -4493,23 +4551,14 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
     driverPatch.car_class_source = "catalog";
   }
   await sb.from("drivers").update(driverPatch).eq("id", d.id);
-  // Уже на 6%/8% (водители из парка) — условия не меняем.
-  // Новые на 3%: Москва → 8% («8 смена»), СПб/другой → 6% («6 смена»).
-  let workPctNote: string;
-  if (isExistingShiftPercent(d.park_percent)) {
-    workPctNote = `${Number(d.park_percent)}%`;
-    console.log(
-      `shift on: preserve work rule for ${d.id} park_percent=${d.park_percent} city=${d.city || ""}`,
-    );
-  } else {
-    const shiftPct = parkPercentForCity(d.city);
-    workPctNote = `${shiftPct}%`;
-    try {
-      await setDriverWorkPercent(sb, p, d.id, shiftPct, { preferShift: true });
-    } catch (e) {
-      console.error("shift on work rule:", d.id, e);
-      workPctNote = `${shiftPct}% (не удалось сменить в Fleet — диспетчер)`;
-    }
+  // Москва → 8% («8 смена»), СПб/другой → 6% («6 смена»).
+  const shiftPct = parkPercentForCity(d.city);
+  let workPctNote = `${shiftPct}%`;
+  try {
+    await setDriverWorkPercent(sb, p, d.id, shiftPct, { preferShift: true });
+  } catch (e) {
+    console.error("shift on work rule:", d.id, e);
+    workPctNote = `${shiftPct}% (не удалось сменить в Fleet — диспетчер)`;
   }
   await clearDialog(cq.from.id);
   const [text, kb] = await cabinet(p, d, link);

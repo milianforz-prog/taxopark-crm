@@ -112,27 +112,6 @@ export function parkPercentForCity(
 }
 
 /**
- * Обратное к {@link parkPercentForCity} для уже работающих в парке:
- * 8% → Москва, 6% → СПб. Иначе null (город не выводим).
- */
-export function cityForParkPercent(
-  percent: number | string | null | undefined,
-): "spb" | "msk" | null {
-  const n = Number(percent);
-  if (n === 8) return "msk";
-  if (n === 6) return "spb";
-  return null;
-}
-
-/** Уже на сменных условиях 6%/8% — при «Включить смену» work_rule не трогаем. */
-export function isExistingShiftPercent(
-  percent: number | string | null | undefined,
-): boolean {
-  const n = Number(percent);
-  return n === 6 || n === 8;
-}
-
-/**
  * Найти условие работы по проценту (6 → «6 смена», 8 → «8 смена», 3 → «3 проц»…).
  * `preferShift: true` — предпочитаем имена со «смена» (режим смены).
  * Иначе — «проц» / без «смена» (3% вне смены).
