@@ -2089,6 +2089,7 @@ async function notifyStaffNewApplication(
   carBrand?: string | null,
   carModel?: string | null,
   carClass?: string | null,
+  carNumber?: string | null,
 ) {
   const ids = await listStaffTelegramIds(sb);
   const empLabel = EMP_LABEL[emp] || emp;
@@ -2100,12 +2101,14 @@ async function notifyStaffNewApplication(
   const cls = carClass && CAR_CLASSES.includes(carClass as CarClass)
     ? formatCatalogClass(carClass as CarClass)
     : "";
+  const plate = carNumber ? ` · ${carNumber}` : "";
   const text =
     `🆕 <b>Новая заявка в парк</b>\n` +
     `${esc(fullName)} · ${esc(phone)} · ${empLabel}` +
     (cityLabel || pct ? `\n${esc([cityLabel, pct].filter(Boolean).join(" · "))}` : "") +
-    (car ? `\n🚗 ${esc(car)}${cls ? ` · ${esc(cls)}` : ""}` : "") +
-    `\nОткройте «🆕 Заявки в парк» в админ-кабинете.`;
+    (car ? `\n🚗 ${esc(car)}${plate}${cls ? ` · ${esc(cls)}` : ""}` : "") +
+    `\nОткройте «🆕 Заявки в парк» в админ-кабинете.` +
+    `\nПри approve авто создаётся/привязывается в Fleet.`;
   for (const id of ids) {
     try {
       await send(id, text, {
@@ -2368,14 +2371,132 @@ async function askCarModel(chat: number, brand: string, page = 0) {
   await send(chat, lines.join("\n"), { inline_keyboard: kb });
 }
 
+async function askNewCarColor(chat: number) {
+  const kb: Btn[][] = [];
+  for (let i = 0; i < CAR_COLORS.length; i += 2) {
+    const row: Btn[] = [btn(CAR_COLORS[i], `NCCOL|${i}`)];
+    if (CAR_COLORS[i + 1]) row.push(btn(CAR_COLORS[i + 1], `NCCOL|${i + 1}`));
+    kb.push(row);
+  }
+  await send(chat, "🎨 Выберите <b>цвет</b> авто (как в СТС / справочнике Яндекс):", {
+    inline_keyboard: kb,
+  });
+}
+
+async function askNewCarTransmission(chat: number) {
+  const kb: Btn[][] = TRANSMISSIONS.map((t) => [btn(t.label, `NCTR|${t.code}`)]);
+  await send(chat, "⚙️ Выберите <b>коробку передач</b>:", { inline_keyboard: kb });
+}
+
+async function askNewCarFuel(chat: number) {
+  const kb: Btn[][] = FUEL_TYPES.map((t) => [btn(t.label, `NCFU|${t.code}`)]);
+  await send(chat, "⛽ Выберите <b>тип топлива</b>:", { inline_keyboard: kb });
+}
+
 async function beginVuAfterCar(chat: number, tgId: number, payload: Record<string, unknown>) {
   await setDialog(tgId, "new_vu", payload);
   const cls = payload.car_class ? formatCatalogClass(payload.car_class as CarClass) : "—";
+  const plate = payload.car_number || payload.plate
+    ? `\nНомер: <b>${esc(String(payload.car_number || payload.plate))}</b>`
+    : "";
+  const year = payload.year || payload.car_year
+    ? ` · ${esc(String(payload.year || payload.car_year))}`
+    : "";
+  const color = payload.color || payload.car_color
+    ? ` · ${esc(String(payload.color || payload.car_color))}`
+    : "";
   await send(chat,
-    `✅ Авто: <b>${esc(String(payload.car_brand || ""))} ${esc(String(payload.car_model || ""))}</b>\n` +
-    `Класс/тариф: <b>${esc(cls)}</b>\n\n` +
+    `✅ Авто: <b>${esc(String(payload.car_brand || ""))} ${esc(String(payload.car_model || ""))}</b>` +
+    `${year}${color}${plate}\n` +
+    `Класс/тариф: <b>${esc(cls)}</b>\n` +
+    `VIN: <code>${esc(String(payload.vin || payload.car_vin || "—"))}</code> · ` +
+    `СТС: <code>${esc(String(payload.sts || payload.car_sts || "—"))}</code>\n\n` +
     "Введите <b>номер водительского удостоверения</b>:",
     { remove_keyboard: true });
+}
+
+/** Создать (или найти) авто из заявки и привязать к водителю в Fleet + CRM. */
+async function createAndBindCarFromApplication(
+  p: Park,
+  driverId: string,
+  app: Record<string, unknown>,
+): Promise<{ vehicleId: string; plate: string; reused: boolean } | { skipped: string }> {
+  const payload = (app.payload && typeof app.payload === "object")
+    ? app.payload as Record<string, unknown>
+    : {};
+  const plate = normalizePlate(String(
+    app.car_number || payload.car_number || payload.plate || "",
+  ));
+  const brand = String(app.car_brand || payload.car_brand || "").trim();
+  const model = String(app.car_model || payload.car_model || "").trim();
+  const color = String(app.car_color || payload.color || payload.car_color || "").trim();
+  const year = Number(app.car_year || payload.year || payload.car_year || 0);
+  const vin = normalizeVin(String(app.car_vin || payload.vin || payload.car_vin || ""));
+  const sts = normalizeSts(String(app.car_sts || payload.sts || payload.car_sts || ""));
+  const transmission = String(
+    app.car_transmission || payload.transmission || payload.car_transmission || "",
+  ) as Transmission;
+  const fuelType = String(
+    app.car_fuel_type || payload.fuel_type || payload.car_fuel_type || "",
+  ) as FuelType;
+  let carClass = String(app.car_class || payload.car_class || "") as CarClass;
+  if (!CAR_CLASSES.includes(carClass)) {
+    const catalogRow = listModelsForBrand(brand).find((m) => m.model === model) ||
+      listModelsForBrand(brand).find((m) => normalizeCarToken(m.model) === normalizeCarToken(model));
+    if (catalogRow) {
+      carClass = classForYear(catalogRow, year || undefined);
+    } else {
+      const resolved = resolveClassFromCar(brand, model);
+      carClass = (resolved.carClass || "econom") as CarClass;
+    }
+  }
+  if (!plate || !brand || !model || !color || !year || !vin || !sts) {
+    return { skipped: "в заявке нет полного набора данных авто (номер/год/цвет/VIN/СТС)" };
+  }
+  if (!TRANSMISSIONS.some((t) => t.code === transmission)) {
+    return { skipped: "в заявке не указана КПП" };
+  }
+  if (!FUEL_TYPES.some((t) => t.code === fuelType)) {
+    return { skipped: "в заявке не указан тип топлива" };
+  }
+
+  let vehicleId = "";
+  let reused = false;
+  const existing = await findCarsByPlate(p, plate);
+  const exact = existing.find((c) => normalizePlate(c.number || "") === plate) || existing[0];
+  if (exact) {
+    vehicleId = exact.id;
+    reused = true;
+  } else {
+    const created = await createCarInFleet(p, {
+      plate,
+      brand,
+      model,
+      color,
+      year,
+      vin,
+      registrationCertificate: sts,
+      transmission,
+      fuelType,
+      carClass,
+    });
+    vehicleId = created.vehicle_id;
+  }
+
+  await bindCarToDriver(p, driverId, vehicleId);
+  const car: FleetCar = {
+    id: vehicleId,
+    brand,
+    model,
+    number: plate,
+    category: [carClass],
+  };
+  try {
+    await persistDriverCarFromFleet(driverId, car, carClass);
+  } catch (e) {
+    console.error("persist car after approve:", e);
+  }
+  return { vehicleId, plate, reused };
 }
 
 async function handleOtpCodeInput(
@@ -2613,6 +2734,62 @@ async function onMessage(msg: any) {
       await setDialog(tgId, "new_car_model", payload);
       return askCarModel(chat, brand, Number(payload.model_page) || 0);
     }
+    if (dialog.step === "new_car_plate") {
+      const plate = normalizePlate(String(msg.text));
+      if (plate.length < 5) {
+        return send(chat,
+          "Госномер слишком короткий. Пример: <code>А123ВС777</code>");
+      }
+      payload.plate = plate;
+      payload.car_number = plate;
+      await setDialog(tgId, "new_car_year", payload);
+      return send(chat,
+        `✅ Номер: <b>${esc(plate)}</b>\n\n` +
+        "📅 Введите <b>год выпуска</b> (как в СТС), например <code>2018</code>:");
+    }
+    if (dialog.step === "new_car_year") {
+      const year = parseCarYear(String(msg.text));
+      if (!year) {
+        return send(chat, "Введите <b>год выпуска</b> числом, например <code>2018</code> (1985–текущий+1):");
+      }
+      payload.year = year;
+      payload.car_year = year;
+      if (payload.car_brand && payload.car_model) {
+        const models = listModelsForBrand(String(payload.car_brand));
+        const want = normalizeCarToken(String(payload.car_model));
+        const row = models.find((m) => m.model === payload.car_model) ||
+          models.find((m) => normalizeCarToken(m.model) === want);
+        if (row) payload.car_class = classForYear(row, year);
+      }
+      await setDialog(tgId, "new_car_color", payload);
+      return askNewCarColor(chat);
+    }
+    if (dialog.step === "new_car_vin") {
+      const vin = normalizeVin(String(msg.text));
+      if (!isValidVin(vin)) {
+        return send(chat,
+          "VIN: 11–17 символов (латиница/цифры, без I/O/Q). Пример: <code>XW8ZZZ61ZHG012345</code>");
+      }
+      payload.vin = vin;
+      payload.car_vin = vin;
+      await setDialog(tgId, "new_car_sts", payload);
+      return send(chat,
+        "📄 Введите номер <b>СТС</b> (свидетельство о регистрации, без пробелов), например <code>77АА123456</code>:");
+    }
+    if (dialog.step === "new_car_sts") {
+      const sts = normalizeSts(String(msg.text));
+      if (!isValidSts(sts)) {
+        return send(chat, "СТС: 8–15 символов (серия и номер без пробелов). Попробуйте ещё раз:");
+      }
+      payload.sts = sts;
+      payload.car_sts = sts;
+      await setDialog(tgId, "new_car_transmission", payload);
+      return askNewCarTransmission(chat);
+    }
+    if (dialog.step === "new_car_color" || dialog.step === "new_car_transmission" ||
+        dialog.step === "new_car_fuel") {
+      return send(chat, "Выберите вариант <b>кнопкой</b> ниже (текст не принимается).");
+    }
     if (dialog.step === "new_vu") {
       payload.license_number = String(msg.text).trim();
       if (String(payload.license_number).replace(/\s/g, "").length < 5) {
@@ -2653,6 +2830,30 @@ async function onMessage(msg: any) {
       const carClass = payload.car_class && CAR_CLASSES.includes(payload.car_class as CarClass)
         ? String(payload.car_class)
         : null;
+      const carNumber = payload.car_number || payload.plate
+        ? normalizePlate(String(payload.car_number || payload.plate))
+        : null;
+      const carYear = Number(payload.car_year || payload.year || 0) || null;
+      const carColor = payload.car_color || payload.color
+        ? String(payload.car_color || payload.color)
+        : null;
+      const carVin = payload.car_vin || payload.vin
+        ? normalizeVin(String(payload.car_vin || payload.vin))
+        : null;
+      const carSts = payload.car_sts || payload.sts
+        ? normalizeSts(String(payload.car_sts || payload.sts))
+        : null;
+      const carTransmission = payload.car_transmission || payload.transmission
+        ? String(payload.car_transmission || payload.transmission)
+        : null;
+      const carFuelType = payload.car_fuel_type || payload.fuel_type
+        ? String(payload.car_fuel_type || payload.fuel_type)
+        : null;
+      if (!carNumber || !carYear || !carColor || !carVin || !carSts || !carTransmission || !carFuelType) {
+        await setDialog(tgId, "new_car_plate", payload);
+        return send(chat,
+          "❌ Не хватает данных авто. Введите <b>госномер</b> ещё раз — затем год, цвет, VIN, СТС, КПП и топливо.");
+      }
       const ref = referralFromPayload(payload);
       const { data: app, error } = await sb.from("i2_park_applications").insert({
         telegram_id: tgId,
@@ -2673,6 +2874,13 @@ async function onMessage(msg: any) {
         car_brand: carBrand,
         car_model: carModel,
         car_class: carClass,
+        car_number: carNumber,
+        car_year: carYear,
+        car_color: carColor,
+        car_vin: carVin,
+        car_sts: carSts,
+        car_transmission: carTransmission,
+        car_fuel_type: carFuelType,
         referrer_staff_id: ref.referrer_staff_id,
         referral_code_used: ref.referral_code_used,
         start_payload: ref.start_payload,
@@ -2686,15 +2894,17 @@ async function onMessage(msg: any) {
       await clearDialog(tgId);
       await notifyStaffNewApplication(
         app.id, String(payload.full_name || ""), yandexPhone, emp, city, parkPercent,
-        carBrand, carModel, carClass,
+        carBrand, carModel, carClass, carNumber,
       );
-      const carLine = carBrand || carModel
+      const carLine = carBrand || carModel || carNumber
         ? `\nАвто: <b>${esc([carBrand, carModel].filter(Boolean).join(" "))}</b>` +
+          (carNumber ? ` · <code>${esc(carNumber)}</code>` : "") +
           (carClass ? ` · ${esc(formatCatalogClass(carClass as CarClass))}` : "")
         : "";
       return send(chat,
         "✅ <b>Заявка отправлена</b> сотрудникам парка." + carLine + "\n\n" +
-        "Когда админ или сотрудник подтвердит — вас добавят в «Интерсити 2» и откроется кабинет.\n" +
+        "Когда админ или сотрудник подтвердит — вас добавят в «Интерсити 2», " +
+        "авто заведут в парке и откроется кабинет.\n" +
         "Пока ждёте, можно написать /start.",
         { remove_keyboard: true });
     }
@@ -3047,6 +3257,35 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
         carClass: app.car_class ? String(app.car_class) : undefined,
         carClassSource: app.car_class ? "catalog" : undefined,
       });
+
+      let carLine = "";
+      try {
+        const carResult = await createAndBindCarFromApplication(p, driverId, app as Record<string, unknown>);
+        if ("skipped" in carResult) {
+          carLine = `\n⚠️ Авто не создано: ${esc(carResult.skipped)}. Водитель сможет добавить по госномеру.`;
+          try {
+            await send(Number(app.telegram_id),
+              "⚠️ Профиль в парке создан, но авто не завели автоматически. " +
+              "В кабинете: «🚗 Добавить авто по номеру».");
+          } catch { /* ignore */ }
+        } else {
+          carLine = carResult.reused
+            ? `\n🚗 Авто <code>${esc(carResult.plate)}</code> найдено в парке и привязано.`
+            : `\n🚗 Авто <code>${esc(carResult.plate)}</code> создано в Fleet и привязано.`;
+          try {
+            await send(Number(app.telegram_id),
+              `🚗 Авто <b>${esc(carResult.plate)}</b> уже в парке и привязано к профилю — можно включать смену.`);
+          } catch { /* ignore */ }
+        }
+      } catch (carErr) {
+        console.error("approve create car:", carErr);
+        carLine = `\n⚠️ Водитель добавлен, но авто не создалось: ${esc(String(carErr).slice(0, 180))}`;
+        try {
+          await send(Number(app.telegram_id),
+            "⚠️ Профиль создан, авто не завели. В кабинете: «🚗 Добавить авто по номеру».");
+        } catch { /* ignore */ }
+      }
+
       await sb.from("i2_park_applications").update({
         status: "approved",
         driver_id: driverId,
@@ -3090,7 +3329,7 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
       // finishParkAdd sends to driver chat; also confirm to staff
       const [text, kb] = await staffAppsPage(sb, 0);
       return edit(chat, msgId,
-        `✅ <b>${esc(app.full_name)}</b> добавлен в парк.${feeLine}\n\n` + text, kb);
+        `✅ <b>${esc(app.full_name)}</b> добавлен в парк.${carLine}${feeLine}\n\n` + text, kb);
     } catch (e) {
       console.error("approve app:", e);
       return send(chat, `❌ Не удалось добавить в Fleet: ${esc(String(e).slice(0, 280))}`);
@@ -3601,6 +3840,20 @@ async function onCallback(cq: any) {
     delete payload.model_page;
     delete payload.model_choices;
     delete payload.brand_choices;
+    delete payload.plate;
+    delete payload.car_number;
+    delete payload.year;
+    delete payload.car_year;
+    delete payload.color;
+    delete payload.car_color;
+    delete payload.vin;
+    delete payload.car_vin;
+    delete payload.sts;
+    delete payload.car_sts;
+    delete payload.transmission;
+    delete payload.car_transmission;
+    delete payload.fuel_type;
+    delete payload.car_fuel_type;
     await setDialog(cq.from.id, "new_car_letter", payload);
     return askCarLetter(chat);
   }
@@ -3684,6 +3937,64 @@ async function onCallback(cq: any) {
       car_brand: row.brand,
       car_model: row.model,
       car_class: classForYear(row),
+    };
+    await setDialog(cq.from.id, "new_car_plate", payload);
+    return send(chat,
+      `✅ ${esc(row.brand)} ${esc(row.model)} · ${esc(formatCatalogClass(classForYear(row)))}\n\n` +
+      "🚗 Введите <b>госномер</b> авто (как в СТС / Яндекс Про), например <code>А123ВС777</code>:\n" +
+      "После номера спросим год, цвет, VIN, СТС, КПП и топливо — при одобрении заявки авто сразу заведём в парке.",
+      { remove_keyboard: true });
+  }
+
+  if (data.startsWith("NCCOL|")) {
+    const dialog = await getDialog(cq.from.id);
+    if (!dialog || dialog.step !== "new_car_color") {
+      return answer(cq.id, "Сначала год выпуска", true);
+    }
+    const idx = Number(data.slice(6));
+    const color = CAR_COLORS[idx];
+    if (!color) return answer(cq.id, "Цвет не найден", true);
+    await answer(cq.id, color);
+    const payload = { ...dialog.payload, color, car_color: color };
+    await setDialog(cq.from.id, "new_car_vin", payload);
+    return send(chat,
+      "🔢 Введите <b>VIN</b> (11–17 символов, латиница/цифры):\n" +
+      "Пример: <code>XW8ZZZ61ZHG012345</code>");
+  }
+
+  if (data.startsWith("NCTR|")) {
+    const dialog = await getDialog(cq.from.id);
+    if (!dialog || dialog.step !== "new_car_transmission") {
+      return answer(cq.id, "Сначала СТС", true);
+    }
+    const code = data.slice(5) as Transmission;
+    if (!TRANSMISSIONS.some((t) => t.code === code)) {
+      return answer(cq.id, "Неизвестная КПП", true);
+    }
+    await answer(cq.id, transmissionLabel(code));
+    const payload = {
+      ...dialog.payload,
+      transmission: code,
+      car_transmission: code,
+    };
+    await setDialog(cq.from.id, "new_car_fuel", payload);
+    return askNewCarFuel(chat);
+  }
+
+  if (data.startsWith("NCFU|")) {
+    const dialog = await getDialog(cq.from.id);
+    if (!dialog || dialog.step !== "new_car_fuel") {
+      return answer(cq.id, "Сначала КПП", true);
+    }
+    const code = data.slice(5) as FuelType;
+    if (!FUEL_TYPES.some((t) => t.code === code)) {
+      return answer(cq.id, "Неизвестное топливо", true);
+    }
+    await answer(cq.id, fuelLabel(code));
+    const payload = {
+      ...dialog.payload,
+      fuel_type: code,
+      car_fuel_type: code,
     };
     return beginVuAfterCar(chat, cq.from.id, payload);
   }

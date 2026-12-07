@@ -1,5 +1,6 @@
 /** Кабинет сотрудника в боте «Интерсити 2» (без веб-CRM). */
 import type { SupabaseClient } from "jsr:@supabase/supabase-js@2";
+import { fuelLabel, transmissionLabel } from "./car_create.ts";
 
 export type Staff = {
   id: string;
@@ -1019,6 +1020,13 @@ export type ParkApplication = {
   car_brand?: string | null;
   car_model?: string | null;
   car_class?: string | null;
+  car_number?: string | null;
+  car_year?: number | null;
+  car_color?: string | null;
+  car_vin?: string | null;
+  car_sts?: string | null;
+  car_transmission?: string | null;
+  car_fuel_type?: string | null;
   created_at: string;
   referrer_staff_id?: string | null;
   referral_code_used?: string | null;
@@ -1080,10 +1088,21 @@ export async function staffAppCard(
     `Занятость: <b>${emp}</b>`,
     cityLabel ? `Город: <b>${esc(cityLabel)}</b>` : "",
     row.park_percent != null ? `Условия парка: <b>${Number(row.park_percent)}%</b>` : "",
-    row.car_brand || row.car_model
-      ? `Авто: <b>${esc([row.car_brand, row.car_model].filter(Boolean).join(" "))}</b>`
+    row.car_brand || row.car_model || row.car_number
+      ? `Авто: <b>${esc([row.car_brand, row.car_model].filter(Boolean).join(" ") || "—")}</b>` +
+        (row.car_number ? ` · <code>${esc(row.car_number)}</code>` : "")
       : "",
     formatDriverCatalogClass(row),
+    row.car_year != null ? `Год: <b>${esc(String(row.car_year))}</b>` : "",
+    row.car_color ? `Цвет: <b>${esc(row.car_color)}</b>` : "",
+    row.car_vin ? `VIN: <code>${esc(row.car_vin)}</code>` : "",
+    row.car_sts ? `СТС: <code>${esc(row.car_sts)}</code>` : "",
+    row.car_transmission
+      ? `КПП: <b>${esc(transmissionLabel(String(row.car_transmission)))}</b>`
+      : "",
+    row.car_fuel_type
+      ? `Топливо: <b>${esc(fuelLabel(String(row.car_fuel_type)))}</b>`
+      : "",
     row.selfemployed_phone ? `Мой налог: ${esc(row.selfemployed_phone)}` : "",
     row.tax_system ? `Налогообложение: ${esc(row.tax_system)}` : "",
     row.id_doc_address ? `Адрес ИП: ${esc(row.id_doc_address)}` : "",
