@@ -71,6 +71,8 @@ import {
   findInParkByPhone,
   isBelowShiftBalanceFloor,
   listWorkRules,
+  cityForParkPercent,
+  isExistingShiftPercent,
   NEW_DRIVER_PARK_PERCENT,
   parkPercentForCity,
   setDriverWorkPercent,
@@ -152,6 +154,8 @@ type Driver = {
   car_class?: string | null; car_class_source?: string | null;
   /** Город регистрации: spb / msk / other — задаёт % на смене (6 / 8). */
   city?: string | null;
+  park_percent?: number | null;
+  work_rule_id?: string | null;
 };
 
 const BRAND_PAGE = 10;
@@ -424,6 +428,28 @@ async function refresh(p: Park, d: Driver): Promise<Driver> {
     console.error("refresh:", e);
     return d;
   }
+}
+
+/**
+ * Уже в парке (6% / 8%): при входе через бота зафиксировать город.
+ * 6% → СПб, 8% → Москва. Не перетираем город, если % не 6/8.
+ */
+async function assignCityFromExistingPercent(d: Driver): Promise<Driver> {
+  const inferred = cityForParkPercent(d.park_percent);
+  if (!inferred) return d;
+  if (d.city === inferred) return d;
+  const { error } = await sb.from("drivers").update({
+    city: inferred,
+    updated_at: new Date().toISOString(),
+  }).eq("id", d.id);
+  if (error) {
+    console.error("assignCityFromExistingPercent:", d.id, error.message);
+    return d;
+  }
+  console.log(
+    `assignCityFromExistingPercent: ${d.id} park_percent=${d.park_percent} → city=${inferred}`,
+  );
+  return { ...d, city: inferred };
 }
 
 async function getLink(tgId: number): Promise<Link | null> {
@@ -961,7 +987,10 @@ async function shiftConfirmScreen(
   d = await refresh(p, d);
   const until = new Date(Date.now() + MIN_DAYS * 86400_000).toISOString();
   const after = d.balance - offer.price;
-  const shiftPct = parkPercentForCity(d.city);
+  // Уже на 6%/8% — условия не меняем; иначе (новые на 3%) — % по городу.
+  const shiftPct = isExistingShiftPercent(d.park_percent)
+    ? Number(d.park_percent)
+    : parkPercentForCity(d.city);
   const floorHint = after < 0
     ? `\n📉 Допустимый минус на смене: до <b>${money(SHIFT_BALANCE_FLOOR)}</b>`
     : "";
@@ -2255,7 +2284,9 @@ async function completeYandexPhoneAfterOtp(
   if (existingPath) {
     const existing = await findInParkByPhone(sb, phone);
     if (existing) {
-      const d = { ...existing, balance: Number(existing.balance) } as Driver;
+      let d = { ...existing, balance: Number(existing.balance) } as Driver;
+      // 6% → СПб, 8% → Москва; условия Fleet не трогаем.
+      d = await assignCityFromExistingPercent(d);
       await sb.from("i2_telegram").upsert({
         telegram_id: tgId, driver_id: d.id, phone,
         is_existing: true, path: "existing", linked_at: new Date().toISOString(),
@@ -2285,7 +2316,9 @@ async function completeYandexPhoneAfterOtp(
   const payload = { ...(dialog?.payload || {}), yandex_phone: phone };
   const already = await findInParkByPhone(sb, phone);
   if (already) {
-    const d = { ...already, balance: Number(already.balance) } as Driver;
+    let d = { ...already, balance: Number(already.balance) } as Driver;
+    // Номер уже в парке — тоже выводим город из 6%/8%, если есть.
+    d = await assignCityFromExistingPercent(d);
     await sb.from("i2_telegram").upsert({
       telegram_id: tgId, driver_id: d.id, phone,
       is_existing: false, path: "new", linked_at: new Date().toISOString(),
@@ -3798,7 +3831,8 @@ async function onCallback(cq: any) {
       await setDriverPath(cq.from.id, "existing");
       const p = await park();
       if (!p) return send(chat, "Парк недоступен.");
-      const d = await refresh(p, linked.driver);
+      let d = await refresh(p, linked.driver);
+      d = await assignCityFromExistingPercent(d);
       const freshLink: Link = { ...linked.link, path: "existing", is_existing: true };
       const [text, kb] = await cabinet(p, d, freshLink);
       return edit(chat, msgId, "✅ Кабинет смены:\n\n" + text, kb);
@@ -4459,14 +4493,23 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
     driverPatch.car_class_source = "catalog";
   }
   await sb.from("drivers").update(driverPatch).eq("id", d.id);
-  // Москва → 8% («8 смена»), СПб/другой → 6% («6 смена»).
-  const shiftPct = parkPercentForCity(d.city);
-  let workPctNote = `${shiftPct}%`;
-  try {
-    await setDriverWorkPercent(sb, p, d.id, shiftPct, { preferShift: true });
-  } catch (e) {
-    console.error("shift on work rule:", d.id, e);
-    workPctNote = `${shiftPct}% (не удалось сменить в Fleet — диспетчер)`;
+  // Уже на 6%/8% (водители из парка) — условия не меняем.
+  // Новые на 3%: Москва → 8% («8 смена»), СПб/другой → 6% («6 смена»).
+  let workPctNote: string;
+  if (isExistingShiftPercent(d.park_percent)) {
+    workPctNote = `${Number(d.park_percent)}%`;
+    console.log(
+      `shift on: preserve work rule for ${d.id} park_percent=${d.park_percent} city=${d.city || ""}`,
+    );
+  } else {
+    const shiftPct = parkPercentForCity(d.city);
+    workPctNote = `${shiftPct}%`;
+    try {
+      await setDriverWorkPercent(sb, p, d.id, shiftPct, { preferShift: true });
+    } catch (e) {
+      console.error("shift on work rule:", d.id, e);
+      workPctNote = `${shiftPct}% (не удалось сменить в Fleet — диспетчер)`;
+    }
   }
   await clearDialog(cq.from.id);
   const [text, kb] = await cabinet(p, d, link);
