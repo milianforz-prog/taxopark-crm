@@ -72,6 +72,7 @@ import {
   isBelowShiftBalanceFloor,
   listWorkRules,
   NEW_DRIVER_PARK_PERCENT,
+  parkPercentForCity,
   setDriverWorkPercent,
   SHIFT_BALANCE_FLOOR,
   SHIFT_OFF_PARK_PERCENT,
@@ -149,6 +150,8 @@ type Driver = {
   car: string | null; car_number: string | null; hire_date: string | null;
   car_brand?: string | null; car_model?: string | null;
   car_class?: string | null; car_class_source?: string | null;
+  /** Город регистрации: spb / msk / other — задаёт % на смене (6 / 8). */
+  city?: string | null;
 };
 
 const BRAND_PAGE = 10;
@@ -958,6 +961,7 @@ async function shiftConfirmScreen(
   d = await refresh(p, d);
   const until = new Date(Date.now() + MIN_DAYS * 86400_000).toISOString();
   const after = d.balance - offer.price;
+  const shiftPct = parkPercentForCity(d.city);
   const floorHint = after < 0
     ? `\n📉 Допустимый минус на смене: до <b>${money(SHIFT_BALANCE_FLOOR)}</b>`
     : "";
@@ -968,7 +972,7 @@ async function shiftConfirmScreen(
     `💳 Сегодня к оплате: <b>${money(offer.price)}</b> (1 из ${MIN_DAYS})\n` +
     `📅 Далее: каждый день в <b>00:00 МСК</b> ещё ${MIN_DAYS - 1} дней — цена смены\n` +
     `💰 Баланс: ${money(d.balance)} → ${money(after)}\n` +
-    `📊 Условия: <b>${SHIFT_ON_PARK_PERCENT}%</b> на время смены` +
+    `📊 Условия: <b>${shiftPct}%</b> на время смены` +
     floorHint + `\n` +
     `🔒 Отключить не раньше чем через <b>${MIN_DAYS} дней</b> — с ${fmt(until)}.`;
   return [text, [[btn("✅ Оплатить и включить", "Y"), btn("❌ Отмена", "R")]]];
@@ -3025,7 +3029,7 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
       const city = (app.city === "msk" || app.city === "other" || app.city === "spb")
         ? app.city
         : "spb";
-      // Все новые водители — 3% (смена потом поднимает до 6%).
+      // Все новые водители — 3%; смена потом → 6% (СПб) / 8% (Москва).
       const parkPercent = NEW_DRIVER_PARK_PERCENT;
       const { driverId } = await createDriverInPark(sb, p, {
         phone: String(app.yandex_phone),
@@ -4455,12 +4459,14 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
     driverPatch.car_class_source = "catalog";
   }
   await sb.from("drivers").update(driverPatch).eq("id", d.id);
-  let workPctNote = `${SHIFT_ON_PARK_PERCENT}%`;
+  // Москва → 8% («8 смена»), СПб/другой → 6% («6 смена»).
+  const shiftPct = parkPercentForCity(d.city);
+  let workPctNote = `${shiftPct}%`;
   try {
-    await setDriverWorkPercent(sb, p, d.id, SHIFT_ON_PARK_PERCENT, { preferShift: true });
+    await setDriverWorkPercent(sb, p, d.id, shiftPct, { preferShift: true });
   } catch (e) {
     console.error("shift on work rule:", d.id, e);
-    workPctNote = `${SHIFT_ON_PARK_PERCENT}% (не удалось сменить в Fleet — диспетчер)`;
+    workPctNote = `${shiftPct}% (не удалось сменить в Fleet — диспетчер)`;
   }
   await clearDialog(cq.from.id);
   const [text, kb] = await cabinet(p, d, link);

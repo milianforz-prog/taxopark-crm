@@ -75,7 +75,7 @@ export async function listWorkRules(p: Park): Promise<WorkRule[]> {
 /** Новые водители и режим вне смены / ниже лимита баланса. */
 export const NEW_DRIVER_PARK_PERCENT = 3;
 export const SHIFT_OFF_PARK_PERCENT = 3;
-/** Режим активной смены. */
+/** Режим активной смены по умолчанию (СПб / другой город). Москва — см. {@link parkPercentForCity}. */
 export const SHIFT_ON_PARK_PERCENT = 6;
 /** Списания смены могут уводить баланс до этого пола (включительно). */
 export const SHIFT_BALANCE_FLOOR = -8000;
@@ -100,16 +100,20 @@ export function parseWorkRulePercent(name: string): number | null {
 }
 
 /**
- * Legacy: город → % для старых сценариев.
- * Новые водители всегда на {@link NEW_DRIVER_PARK_PERCENT} (3%), не через эту функцию.
+ * % условий на активной смене по городу регистрации:
+ * Москва → 8% («8 смена»), СПб / другой → 6% («6 смена»).
+ * Новые водители и режим вне смены — {@link NEW_DRIVER_PARK_PERCENT} / {@link SHIFT_OFF_PARK_PERCENT} (3%),
+ * не через эту функцию.
  */
-export function parkPercentForCity(city: "spb" | "msk" | "other"): number {
-  return city === "msk" ? 8 : 6;
+export function parkPercentForCity(
+  city: "spb" | "msk" | "other" | string | null | undefined,
+): number {
+  return city === "msk" ? 8 : SHIFT_ON_PARK_PERCENT;
 }
 
 /**
  * Найти условие работы по проценту (6 → «6 смена», 8 → «8 смена», 3 → «3 проц»…).
- * `preferShift: true` — предпочитаем имена со «смена» (режим смены 6%).
+ * `preferShift: true` — предпочитаем имена со «смена» (режим смены).
  * Иначе — «проц» / без «смена» (3% вне смены).
  */
 export async function resolveWorkRuleByPercent(
