@@ -430,9 +430,7 @@ async function refresh(p: Park, d: Driver): Promise<Driver> {
 
 /** Город для «Уже работаю»: СПб → 6%, Москва → 8% (условия возвращаем сразу). */
 async function askExistingCity(chat: number, editMsg?: { msgId: number }) {
-  const text =
-    "Выберите <b>город</b> работы.\n" +
-    "По городу вернутся условия: <b>СПб — 6%</b>, <b>Москва — 8%</b>.";
+  const text = "Выберите <b>город</b> работы.";
   const kb = {
     inline_keyboard: [
       [btn("🏙 Санкт-Петербург", "ECY|spb")],
@@ -2196,7 +2194,7 @@ async function beginExistingDriver(chat: number, tgId: number) {
   await setDialog(tgId, "exist_yandex_phone", {});
   const smsHint = smsAuthDisabled()
     ? "SMS-подтверждение временно отключено — после номера выберите город."
-    : "На этот номер придёт SMS с кодом; затем выберите город (СПб 6% / Москва 8%).";
+    : "На этот номер придёт SMS с кодом; затем выберите город.";
   await send(chat,
     "✅ <b>Уже работаю</b>\n\n" +
     "Введите <b>номер телефона из Яндекс Про</b> текстом (+7… / 8…).\n" +
