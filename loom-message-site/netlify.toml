@@ -1,0 +1,18 @@
+# Static publish root for Loom Message (Beeline / SMS.ru landing).
+# Deploy this directory only — do not publish the whole monorepo.
+
+[build]
+  publish = "."
+  command = "true"
+
+[[headers]]
+  for = "/*"
+  [headers.values]
+    X-Content-Type-Options = "nosniff"
+    Referrer-Policy = "strict-origin-when-cross-origin"
+    X-Frame-Options = "DENY"
+
+[[redirects]]
+  from = "/index.html"
+  to = "/"
+  status = 301
