@@ -171,6 +171,8 @@ type Shift = {
   id: string; price: number; status: string; started_at: string; min_end_at: string;
   last_charged_at: string | null; next_charge_at: string | null; charge_count: number;
   telegram_id: number | null;
+  /** bot = включена через бота (cron); import = диспетчер/Fleet (без автосписаний бота). */
+  source: "bot" | "import";
 };
 type Link = {
   telegram_id: number; driver_id: string; phone: string;
@@ -724,6 +726,7 @@ async function getVpn(driverId: string): Promise<VpnRow | null> {
 async function activeShift(driverId: string): Promise<Shift | null> {
   const { data } = await sb.from("shifts").select("*").eq("driver_id", driverId).eq("status", "active").maybeSingle();
   if (!data) return null;
+  const source = data.source === "import" ? "import" : "bot";
   return {
     ...data,
     price: Number(data.price),
@@ -731,6 +734,7 @@ async function activeShift(driverId: string): Promise<Shift | null> {
     last_charged_at: data.last_charged_at ?? null,
     next_charge_at: data.next_charge_at ?? null,
     telegram_id: data.telegram_id ?? null,
+    source,
   } as Shift;
 }
 
@@ -1067,13 +1071,21 @@ async function cabinet(p: Park, d: Driver, link: Link): Promise<[string, Btn[][]
 
   if (shift) {
     // День смены = число списаний (1 при включении, далее cron 00:00 МСК), не «полные сутки».
+    // source=import: диспетчерская смена — бот не биллит (даже после привязки TG).
     const charged = Math.min(MIN_DAYS, Math.max(0, shift.charge_count || 0));
-    lines.push(`🕐 <b>Смена активна</b> · ${money(shift.price)}/день`);
+    const fromDispatcher = shift.source === "import";
+    lines.push(
+      fromDispatcher
+        ? `🕐 <b>Смена активна</b> (диспетчер / Fleet) · ${money(shift.price)}/день`
+        : `🕐 <b>Смена активна</b> · ${money(shift.price)}/день`,
+    );
     lines.push(
       `📅 С ${fmt(shift.started_at)} · оплачено <b>${charged}/${MIN_DAYS}</b>` +
         (charged > 0 ? ` (день ${charged})` : ""),
     );
-    if (shift.next_charge_at && charged < MIN_DAYS) {
+    if (fromDispatcher) {
+      lines.push("💳 Списания — как в диспетчерской Yandex Fleet (бот не списывает автоматически)");
+    } else if (shift.next_charge_at && charged < MIN_DAYS) {
       lines.push(`💳 Следующее списание: <b>${fmt(shift.next_charge_at)}</b> (00:00 МСК)`);
     } else if (charged >= MIN_DAYS) {
       lines.push("✅ Ежедневные списания за 6 дней завершены");
@@ -2248,6 +2260,8 @@ async function completeYandexPhoneAfterOtp(
 ) {
   if (!p) return send(chat, "Парк «Интерсити 2» не настроен.");
 
+  // Важно: привязка TG (new/existing) НЕ включает bot-биллинг и НЕ трогает shifts.source /
+  // next_charge_at. Диспетчерская смена остаётся source=import до «Включить смену» в боте.
   if (existingPath) {
     const existing = await findInParkByPhone(sb, phone);
     if (existing) {
@@ -4367,6 +4381,8 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
     next_charge_at: null,
   }).eq("driver_id", d.id).eq("status", "pending");
 
+  // Единственная точка включения bot-биллинга: водитель сам жмёт «Включить смену» в боте.
+  // Привязка TG / path=new|existing / импорт диспетчерской смены сюда не попадают.
   const { data: shift, error } = await sb.from("shifts").insert({
     driver_id: d.id, park_id: p.id, price, status: "pending", telegram_id: cq.from.id,
     started_at: now.toISOString(),
@@ -4374,6 +4390,7 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
     charge_count: 0,
     last_charged_at: null,
     next_charge_at: nextCharge.toISOString(),
+    source: "bot",
   }).select().single();
   if (error || !shift) {
     console.error("shift insert:", error);
@@ -4537,7 +4554,11 @@ async function processImportActiveShifts(p: Park, dryRun: boolean): Promise<Impo
   });
 }
 
-/** Ежедневные списания смен (cron 00:00 МСК): до 6 списаний с started_at. */
+/**
+ * Ежедневные списания смен (cron 00:00 МСК): только source=bot.
+ * Импорт/диспетчер (source=import) никогда не биллим — даже если next_charge_at ошибочно заполнен
+ * или водитель уже привязал Telegram (регистрация / path=existing|new без «Включить смену»).
+ */
 async function processShiftBilling(p: Park): Promise<{ charged: number; ended: number; skipped: number }> {
   const now = new Date();
   const nowIso = now.toISOString();
@@ -4545,15 +4566,35 @@ async function processShiftBilling(p: Park): Promise<{ charged: number; ended: n
     .select("*")
     .eq("status", "active")
     .eq("park_id", p.id)
+    .eq("source", "bot")
     .lte("next_charge_at", nowIso)
     .lt("charge_count", MIN_DAYS)
-    .limit(100);
+    .order("next_charge_at", { ascending: true })
+    .limit(500);
 
   let charged = 0;
   let ended = 0;
   let skipped = 0;
 
+  // Safety net: снять next_charge_at у импортированных (диспетчер), если ещё не очищено.
+  const { data: importedDue } = await sb.from("shifts")
+    .select("id")
+    .eq("status", "active")
+    .eq("park_id", p.id)
+    .eq("source", "import")
+    .not("next_charge_at", "is", null)
+    .limit(1000);
+  for (const row of importedDue || []) {
+    await sb.from("shifts").update({ next_charge_at: null }).eq("id", row.id);
+    skipped++;
+  }
+
   for (const row of due || []) {
+    if (String(row.source || "") !== "bot") {
+      await sb.from("shifts").update({ next_charge_at: null }).eq("id", row.id);
+      skipped++;
+      continue;
+    }
     const price = Number(row.price);
     if (!(price > 0)) {
       skipped++;
