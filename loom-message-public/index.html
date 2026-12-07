@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      name="description"
+      content="Loom Message — сервис транзакционных и сервисных SMS-уведомлений. Официальный сайт домена loom-message.ru."
+    />
+    <title>Loom Message — SMS и уведомления · loom-message.ru</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Manrope:wght@500;600;700;800&family=Source+Serif+4:opsz,wght@8..60,600;8..60,700&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div class="page-bg" aria-hidden="true"></div>
+
+    <header class="top">
+      <a class="brand" href="#top" aria-label="Loom Message — на главную">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span class="brand-name">Loom Message</span>
+      </a>
+      <nav class="nav" aria-label="Разделы">
+        <a href="#product">Продукт</a>
+        <a href="#requisites">Реквизиты</a>
+        <a href="#contacts">Контакты</a>
+      </nav>
+    </header>
+
+    <main id="top">
+      <section class="hero" aria-labelledby="hero-title">
+        <p class="eyebrow">loom-message.ru</p>
+        <h1 id="hero-title" class="brand-hero">Loom Message</h1>
+        <p class="lede">
+          Сервисные SMS и уведомления для пассажиров и водителей Intercity:
+          статусы поездок, коды подтверждения и оперативные сообщения.
+        </p>
+        <div class="cta-row">
+          <a class="btn btn-primary" href="#product">О сервисе</a>
+          <a class="btn btn-ghost" href="#requisites">Реквизиты ИП</a>
+        </div>
+      </section>
+
+      <section id="product" class="section" aria-labelledby="product-title">
+        <h2 id="product-title">Зачем нужен Loom Message</h2>
+        <p class="section-lead">
+          Домен <strong>loom-message.ru</strong> используется как публичный сайт
+          сервиса уведомлений таксопарка Intercity / Intercity 2. Через него
+          пользователи и операторы могут проверить оператора связи и юридические
+          данные отправителя SMS.
+        </p>
+        <ul class="feature-list">
+          <li>
+            <strong>Транзакционные SMS</strong>
+            — коды входа, подтверждения и сервисные статусы поездки.
+          </li>
+          <li>
+            <strong>Единый отправитель</strong>
+            — буквенное имя на базе loom-message.ru для прозрачной идентификации.
+          </li>
+          <li>
+            <strong>Открытые реквизиты</strong>
+            — на сайте указаны данные ИП, ИНН, ОГРНИП и юридический адрес.
+          </li>
+        </ul>
+      </section>
+
+      <section id="requisites" class="section section-requisites" aria-labelledby="req-title">
+        <h2 id="req-title">Реквизиты оператора</h2>
+        <p class="section-lead">
+          Сайт принадлежит индивидуальному предпринимателю и используется для
+          сервиса SMS-уведомлений на домене loom-message.ru.
+        </p>
+        <dl class="req-grid">
+          <div>
+            <dt>Полное наименование</dt>
+            <dd>ИП Рзаханов Кемран Энверович</dd>
+          </div>
+          <div>
+            <dt>ИНН</dt>
+            <dd>052303902109</dd>
+          </div>
+          <div>
+            <dt>ОГРНИП</dt>
+            <dd>325050000157264</dd>
+          </div>
+          <div>
+            <dt>Юридический адрес</dt>
+            <dd>
+              368789, Россия, Респ. Дагестан, Магарамкентский р-н,
+              с. Яраг-Казмаляр
+            </dd>
+          </div>
+          <div>
+            <dt>Домен сайта</dt>
+            <dd>loom-message.ru</dd>
+          </div>
+          <div>
+            <dt>Назначение</dt>
+            <dd>
+              Публичный сайт сервиса SMS / messaging уведомлений для продуктов
+              Intercity
+            </dd>
+          </div>
+        </dl>
+      </section>
+
+      <section id="contacts" class="section" aria-labelledby="contacts-title">
+        <h2 id="contacts-title">Контакты</h2>
+        <p class="section-lead">
+          По вопросам сервиса уведомлений и использования домена
+          <strong>loom-message.ru</strong> обращайтесь к оператору сайта.
+        </p>
+        <p class="contact-line">
+          Оператор: ИП Рзаханов Кемран Энверович · ИНН 052303902109
+        </p>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <p>
+        © <span id="year"></span> Loom Message · loom-message.ru · ИП Рзаханов
+        К. Э.
+      </p>
+    </footer>
+
+    <script>
+      document.getElementById("year").textContent = String(
+        new Date().getFullYear()
+      );
+    </script>
+  </body>
+</html>
