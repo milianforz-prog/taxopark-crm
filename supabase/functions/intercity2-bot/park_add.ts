@@ -173,6 +173,72 @@ export async function ensureShiftBalanceLimit(p: Park, driverId: string): Promis
   );
 }
 
+export type FleetWorkStatus = "working" | "not_working" | "fired";
+
+/** Дата YYYY-MM-DD в Europe/Moscow (для fire_date в Fleet). */
+function moscowDateYmd(d = new Date()): string {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Europe/Moscow",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(d);
+}
+
+/**
+ * Сменить work_status водителя в Fleet + CRM.
+ * Как в переносе водителей: GET профиля → PUT `profile.work_status`
+ * (+ `fire_date` при увольнении).
+ */
+export async function setDriverWorkStatus(
+  sb: SupabaseClient,
+  p: Park,
+  driverId: string,
+  workStatus: FleetWorkStatus,
+): Promise<{ workStatus: FleetWorkStatus; fireDate: string | null }> {
+  if (!["working", "not_working", "fired"].includes(workStatus)) {
+    throw new Error(`Неизвестный статус: ${workStatus}`);
+  }
+  const profile = await fleetJson(
+    p,
+    "GET",
+    `/v2/parks/contractors/driver-profile?contractor_profile_id=${encodeURIComponent(driverId)}`,
+  );
+  const prevProfile = { ...(profile?.profile || {}) };
+  const nextProfile: Record<string, unknown> = {
+    ...prevProfile,
+    work_status: workStatus,
+  };
+  let fireDate: string | null = null;
+  if (workStatus === "fired") {
+    fireDate = typeof prevProfile.fire_date === "string" && prevProfile.fire_date
+      ? String(prevProfile.fire_date)
+      : moscowDateYmd();
+    nextProfile.fire_date = fireDate;
+  } else if ("fire_date" in nextProfile) {
+    // Снятие увольнения / возврат в работу — fire_date убираем.
+    delete nextProfile.fire_date;
+  }
+  const body = { ...profile, profile: nextProfile };
+  const idem = `i2ws${driverId}${workStatus}${crypto.randomUUID()}`
+    .replace(/[^a-zA-Z0-9]/g, "")
+    .slice(0, 32);
+  await fleetJson(
+    p,
+    "PUT",
+    `/v2/parks/contractors/driver-profile?contractor_profile_id=${encodeURIComponent(driverId)}`,
+    body,
+    { "X-Idempotency-Token": idem },
+  );
+  const { error } = await sb.from("drivers").update({
+    work_status: workStatus,
+    updated_at: new Date().toISOString(),
+  }).eq("id", driverId).eq("park_id", p.id);
+  if (error) throw new Error(`CRM work_status: ${error.message}`);
+  console.log(`setDriverWorkStatus: ${driverId} → ${workStatus}` + (fireDate ? ` fire_date=${fireDate}` : ""));
+  return { workStatus, fireDate };
+}
+
 /**
  * Сменить условие работы водителя в Fleet + CRM (`work_rule_id` / `park_percent`).
  * Как `set_work_rule` в fleet.py: GET профиля → PUT с новым work_rule_id.

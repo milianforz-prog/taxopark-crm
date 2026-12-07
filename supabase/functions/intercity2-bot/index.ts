@@ -36,17 +36,26 @@ import {
   staffEndShift,
   staffHome,
   staffKeyboard,
+  staffLoyaltyRankMenu,
   staffPricesPage,
   staffReferralPage,
   staffReportPeriodPage,
   staffReportsHome,
   staffSection,
   staffShiftsPage,
+  staffStatusRankHome,
   staffTariffDriversPage,
   staffTariffsHome,
   staffTeamPage,
   staffVpnPage,
+  staffWorkStatusFireConfirm,
+  staffWorkStatusMenu,
   staffWorkingPage,
+  setDriverLoyaltyRank,
+  logDriverWorkStatusAction,
+  formatLoyaltyRank,
+  parseLoyaltyRank,
+  WORK_STATUS_LABEL,
   type StaffSection,
   type TariffRuleInfo,
   isFleetOnline,
@@ -73,11 +82,13 @@ import {
   listWorkRules,
   NEW_DRIVER_PARK_PERCENT,
   setDriverWorkPercent,
+  setDriverWorkStatus,
   SHIFT_BALANCE_FLOOR,
   SHIFT_OFF_PARK_PERCENT,
   SHIFT_ON_PARK_PERCENT,
   toFleetPhone,
   type EmploymentType,
+  type FleetWorkStatus,
   type TaxSystem,
 } from "./park_add.ts";
 import {
@@ -3306,6 +3317,100 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
     await answer(cq.id);
     const [text, kb] = await staffDriverCard(sb, p.id, data.slice(4));
     return edit(chat, msgId, text, kb);
+  }
+  if (data === "SDR") {
+    await answer(cq.id);
+    const [text, kb] = staffStatusRankHome();
+    return edit(chat, msgId, text, kb);
+  }
+  // SDWS|<driverId> [|working|not_working|fired [|ok]]
+  if (data.startsWith("SDWS|")) {
+    const parts = data.split("|");
+    const driverId = parts[1] || "";
+    const statusRaw = parts[2] || "";
+    const confirm = parts[3] || "";
+    if (!driverId) {
+      await answer(cq.id, "Нет id", true);
+      return;
+    }
+    if (!statusRaw) {
+      await answer(cq.id);
+      const [text, kb] = await staffWorkStatusMenu(sb, p.id, driverId);
+      return edit(chat, msgId, text, kb);
+    }
+    if (!["working", "not_working", "fired"].includes(statusRaw)) {
+      await answer(cq.id, "Неизвестный статус", true);
+      return;
+    }
+    const nextStatus = statusRaw as FleetWorkStatus;
+    const { data: drv } = await sb.from("drivers")
+      .select("id, last_name, first_name, middle_name, work_status")
+      .eq("id", driverId).eq("park_id", p.id).maybeSingle();
+    if (!drv) {
+      await answer(cq.id, "Не найден", true);
+      return;
+    }
+    const name = [drv.last_name, drv.first_name, drv.middle_name].filter(Boolean).join(" ") || "—";
+    if (nextStatus === "fired" && confirm !== "ok") {
+      await answer(cq.id);
+      const [text, kb] = staffWorkStatusFireConfirm(driverId, name);
+      return edit(chat, msgId, text, kb);
+    }
+    if (drv.work_status === nextStatus) {
+      await answer(cq.id, "Уже так");
+      const [text, kb] = await staffWorkStatusMenu(sb, p.id, driverId);
+      return edit(chat, msgId, text, kb);
+    }
+    await answer(cq.id, "Меняю статус…");
+    try {
+      const from = (drv.work_status as string | null) || null;
+      await setDriverWorkStatus(sb, p, driverId, nextStatus);
+      await logDriverWorkStatusAction(sb, p.id, driverId, from, nextStatus, staff.id);
+      const [card, kb] = await staffDriverCard(sb, p.id, driverId);
+      return edit(
+        chat,
+        msgId,
+        `✅ Статус: <b>${esc(WORK_STATUS_LABEL[from || ""] || from || "—")}</b> → ` +
+          `<b>${esc(WORK_STATUS_LABEL[nextStatus])}</b>\n\n` + card,
+        kb,
+      );
+    } catch (e) {
+      console.error("staff work_status:", e);
+      return send(chat, `❌ Статус: ${esc(String(e).slice(0, 280))}`);
+    }
+  }
+  // SDWR|<driverId> [|expert|champion|legend|none]
+  if (data.startsWith("SDWR|")) {
+    const parts = data.split("|");
+    const driverId = parts[1] || "";
+    const rankRaw = parts[2] || "";
+    if (!driverId) {
+      await answer(cq.id, "Нет id", true);
+      return;
+    }
+    if (!rankRaw) {
+      await answer(cq.id);
+      const [text, kb] = await staffLoyaltyRankMenu(sb, p.id, driverId);
+      return edit(chat, msgId, text, kb);
+    }
+    const nextRank = parseLoyaltyRank(rankRaw);
+    if (rankRaw !== "none" && nextRank == null) {
+      await answer(cq.id, "Неизвестный ранг", true);
+      return;
+    }
+    await answer(cq.id, "Ставлю ранг…");
+    try {
+      const { from, to } = await setDriverLoyaltyRank(sb, p.id, driverId, nextRank, staff.id);
+      const [card, kb] = await staffDriverCard(sb, p.id, driverId);
+      const changed = from !== to;
+      const head = changed
+        ? `✅ Ранг: <b>${esc(formatLoyaltyRank(from))}</b> → <b>${esc(formatLoyaltyRank(to))}</b>`
+        : `Ранг уже <b>${esc(formatLoyaltyRank(to))}</b>`;
+      return edit(chat, msgId, `${head}\n\n${card}`, kb);
+    } catch (e) {
+      console.error("staff loyalty_rank:", e);
+      return send(chat, `❌ Ранг: ${esc(String(e).slice(0, 280))}`);
+    }
   }
   if (data === "SSY") {
     await answer(cq.id, "Синхронизирую…");

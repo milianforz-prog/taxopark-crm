@@ -273,6 +273,38 @@ export const CITY_LABEL: Record<"spb" | "msk" | "other", string> = {
   other: "Другой город → СПб",
 };
 
+/** Ранги лояльности Яндекс Про (учёт в CRM парка; API Яндекс их не пишет). */
+export const LOYALTY_RANKS = ["expert", "champion", "legend"] as const;
+export type LoyaltyRank = (typeof LOYALTY_RANKS)[number];
+export const LOYALTY_RANK_LABEL: Record<LoyaltyRank, string> = {
+  expert: "Эксперт",
+  champion: "Чемпион",
+  legend: "Легенда",
+};
+export const LOYALTY_RANK_ORDER: Record<LoyaltyRank, number> = {
+  expert: 1,
+  champion: 2,
+  legend: 3,
+};
+
+export const WORK_STATUS_LABEL: Record<string, string> = {
+  working: "работает",
+  not_working: "не работает",
+  fired: "уволен",
+};
+
+export function formatLoyaltyRank(rank: string | null | undefined): string {
+  if (!rank) return "нет";
+  return LOYALTY_RANK_LABEL[rank as LoyaltyRank] || String(rank);
+}
+
+export function parseLoyaltyRank(raw: string | null | undefined): LoyaltyRank | null {
+  const v = String(raw || "").trim().toLowerCase();
+  if (!v || v === "none" || v === "clear" || v === "null") return null;
+  if ((LOYALTY_RANKS as readonly string[]).includes(v)) return v as LoyaltyRank;
+  return null;
+}
+
 /**
  * Страница списка водителей выбранного % для разового списания.
  * Полный список — через ⬅️/➡️ (Telegram ≤4096 символов / PAGE кнопок).
@@ -451,6 +483,7 @@ export async function staffSection(
       [btn(`🟢 На линии live (${c.drivers_working})`, "SW|0")],
       [btn(`🕐 Смены бота (${c.shifts_active})`, "SH|0")],
       [btn("📊 Тарифы / условия", "SF")],
+      [btn("📋 Статус / 🏅 Ранг", "SDR")],
       [backHome],
     ];
     return [text, kb];
@@ -716,10 +749,13 @@ export async function staffDriverCard(
   const ruleLine = data.work_rule_id
     ? `Условия: <b>${esc(pct)}</b> · work_rule <code>${esc(shortId(String(data.work_rule_id)))}</code>`
     : `Условия: <b>${esc(pct)}</b> · work_rule не задан`;
+  const ws = data.work_status || "—";
+  const wsLabel = WORK_STATUS_LABEL[ws] || ws;
   const text = [
     `🚕 <b>${esc(name)}</b>`,
     `Телефон: <b>${esc(data.phone || "—")}</b>`,
-    `Статус работы: <b>${esc(data.work_status || "—")}</b>`,
+    `Статус работы: <b>${esc(wsLabel)}</b> (<code>${esc(ws)}</code>)`,
+    `Ранг лояльности: <b>${esc(formatLoyaltyRank(data.loyalty_rank))}</b>`,
     `Онлайн (Fleet): <b>${esc(data.current_status || "—")}</b>`,
     ruleLine,
     `Баланс: <b>${Number(data.balance).toFixed(2)} ₽</b>`,
@@ -736,7 +772,10 @@ export async function staffDriverCard(
     `Договор: ${contract ? esc(contract.status) : "нет"}`,
     `<code>${esc(driverId)}</code>`,
   ].filter(Boolean).join("\n");
-  const backKb: Btn[][] = [[btn("⬅️ К списку", "SD|0")]];
+  const backKb: Btn[][] = [
+    [btn("📋 Статус", `SDWS|${driverId}`), btn("🏅 Ранг", `SDWR|${driverId}`)],
+    [btn("⬅️ К списку", "SD|0")],
+  ];
   if (data.work_rule_id) {
     backKb.push([btn("📊 Этот тариф", `SF|${data.work_rule_id}|0`)]);
   } else {
@@ -744,6 +783,151 @@ export async function staffDriverCard(
   }
   backKb.push([staffSectionBack("d")]);
   return [text, backKb];
+}
+
+/** Хаб: как менять статус / ранг — через поиск или карточку. */
+export function staffStatusRankHome(): [string, Btn[][]] {
+  const text = [
+    "📋 <b>Статус и ранг</b>",
+    "",
+    "• <b>Статус</b> (Fleet + CRM): работает / не работает / уволен.",
+    "• <b>Ранг</b> (учёт CRM): Эксперт → Чемпион → Легенда.",
+    "",
+    "Ранги Яндекс Про парк через API не меняет — здесь учёт и прокачка на стороне парка.",
+    "Откройте карточку водителя (поиск или список) → «📋 Статус» / «🏅 Ранг».",
+  ].join("\n");
+  const kb: Btn[][] = [
+    [btn("🔎 Найти водителя", "SDS")],
+    [btn("🚕 Все водители", "SD|0")],
+    [staffSectionBack("d")],
+  ];
+  return [text, kb];
+}
+
+export async function staffWorkStatusMenu(
+  sb: SupabaseClient,
+  parkId: string,
+  driverId: string,
+): Promise<[string, Btn[][]]> {
+  const { data } = await sb.from("drivers")
+    .select("id, last_name, first_name, middle_name, phone, work_status")
+    .eq("id", driverId).eq("park_id", parkId).maybeSingle();
+  if (!data) return ["Водитель не найден.", [[btn("⬅️", "SD|0")]]];
+  const name = [data.last_name, data.first_name, data.middle_name].filter(Boolean).join(" ") || "—";
+  const cur = data.work_status || "—";
+  const text = [
+    `📋 <b>Статус · ${esc(name)}</b>`,
+    `Телефон: ${esc(data.phone || "—")}`,
+    `Сейчас: <b>${esc(WORK_STATUS_LABEL[cur] || cur)}</b>`,
+    "",
+    "Смена уходит в Яндекс Fleet и CRM.",
+  ].join("\n");
+  const kb: Btn[][] = [
+    [btn(cur === "working" ? "✅ Работает" : "Работает", `SDWS|${driverId}|working`)],
+    [btn(cur === "not_working" ? "✅ Не работает" : "Не работает", `SDWS|${driverId}|not_working`)],
+    [btn(cur === "fired" ? "✅ Уволен" : "Уволен", `SDWS|${driverId}|fired`)],
+    [btn("⬅️ Карточка", `SDI|${driverId}`)],
+  ];
+  return [text, kb];
+}
+
+export function staffWorkStatusFireConfirm(driverId: string, name: string): [string, Btn[][]] {
+  const text = [
+    `⚠️ Уволить <b>${esc(name)}</b>?`,
+    "В Fleet станет <code>fired</code> (с fire_date), в CRM — тоже.",
+  ].join("\n");
+  return [text, [
+    [btn("✅ Да, уволить", `SDWS|${driverId}|fired|ok`)],
+    [btn("⬅️ Отмена", `SDWS|${driverId}`)],
+  ]];
+}
+
+export async function staffLoyaltyRankMenu(
+  sb: SupabaseClient,
+  parkId: string,
+  driverId: string,
+): Promise<[string, Btn[][]]> {
+  const { data } = await sb.from("drivers")
+    .select("id, last_name, first_name, middle_name, phone, loyalty_rank")
+    .eq("id", driverId).eq("park_id", parkId).maybeSingle();
+  if (!data) return ["Водитель не найден.", [[btn("⬅️", "SD|0")]]];
+  const name = [data.last_name, data.first_name, data.middle_name].filter(Boolean).join(" ") || "—";
+  const cur = data.loyalty_rank as string | null;
+  const text = [
+    `🏅 <b>Ранг · ${esc(name)}</b>`,
+    `Телефон: ${esc(data.phone || "—")}`,
+    `Сейчас: <b>${esc(formatLoyaltyRank(cur))}</b>`,
+    "",
+    "Прокачка: Эксперт → Чемпион → Легенда (учёт CRM).",
+    "Уровень в приложении Яндекс Про этим не меняется.",
+  ].join("\n");
+  const mark = (rank: LoyaltyRank, label: string) =>
+    cur === rank ? `✅ ${label}` : label;
+  const kb: Btn[][] = [
+    [btn(mark("expert", "Эксперт"), `SDWR|${driverId}|expert`)],
+    [btn(mark("champion", "Чемпион"), `SDWR|${driverId}|champion`)],
+    [btn(mark("legend", "Легенда"), `SDWR|${driverId}|legend`)],
+    [btn(cur ? "Сбросить ранг" : "· нет ранга ·", `SDWR|${driverId}|none`)],
+    [btn("⬅️ Карточка", `SDI|${driverId}`)],
+  ];
+  return [text, kb];
+}
+
+export async function setDriverLoyaltyRank(
+  sb: SupabaseClient,
+  parkId: string,
+  driverId: string,
+  rank: LoyaltyRank | null,
+  staffId?: string | null,
+): Promise<{ from: string | null; to: string | null }> {
+  const { data: row, error: readErr } = await sb.from("drivers")
+    .select("loyalty_rank")
+    .eq("id", driverId).eq("park_id", parkId).maybeSingle();
+  if (readErr) throw new Error(readErr.message);
+  if (!row) throw new Error("Водитель не найден в CRM");
+  const from = (row.loyalty_rank as string | null) || null;
+  const to = rank;
+  if (from === to) return { from, to };
+  const { error } = await sb.from("drivers").update({
+    loyalty_rank: to,
+    updated_at: new Date().toISOString(),
+  }).eq("id", driverId).eq("park_id", parkId);
+  if (error) throw new Error(`CRM loyalty_rank: ${error.message}`);
+  try {
+    await sb.from("i2_admin_actions").insert({
+      park_id: parkId,
+      driver_id: driverId,
+      staff_id: staffId || null,
+      action: "loyalty_rank",
+      from_value: from,
+      to_value: to,
+    });
+  } catch (e) {
+    console.error("i2_admin_actions loyalty_rank:", e);
+  }
+  return { from, to };
+}
+
+export async function logDriverWorkStatusAction(
+  sb: SupabaseClient,
+  parkId: string,
+  driverId: string,
+  fromValue: string | null,
+  toValue: string,
+  staffId?: string | null,
+): Promise<void> {
+  try {
+    await sb.from("i2_admin_actions").insert({
+      park_id: parkId,
+      driver_id: driverId,
+      staff_id: staffId || null,
+      action: "work_status",
+      from_value: fromValue,
+      to_value: toValue,
+    });
+  } catch (e) {
+    console.error("i2_admin_actions work_status:", e);
+  }
 }
 
 export async function staffDriverSearch(
