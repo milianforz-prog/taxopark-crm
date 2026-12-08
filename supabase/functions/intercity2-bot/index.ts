@@ -72,6 +72,7 @@ import {
   isBelowShiftBalanceFloor,
   listWorkRules,
   NEW_DRIVER_PARK_PERCENT,
+  parkPercentForCity,
   setDriverWorkPercent,
   SHIFT_BALANCE_FLOOR,
   SHIFT_OFF_PARK_PERCENT,
@@ -149,7 +150,14 @@ type Driver = {
   car: string | null; car_number: string | null; hire_date: string | null;
   car_brand?: string | null; car_model?: string | null;
   car_class?: string | null; car_class_source?: string | null;
+  city?: string | null; park_percent?: number | null;
 };
+
+type CityCode = "spb" | "msk" | "other";
+
+function parseCityCode(raw: string | null | undefined): CityCode {
+  return raw === "msk" || raw === "other" || raw === "spb" ? raw : "spb";
+}
 
 const BRAND_PAGE = 10;
 const MODEL_PAGE = 8;
@@ -956,6 +964,9 @@ async function shiftConfirmScreen(
     return { error: `Цена для класса «${offer.label}» не задана — спросите диспетчера` };
   }
   d = await refresh(p, d);
+  const city = parseCityCode(d.city);
+  const shiftPct = parkPercentForCity(city);
+  const cityLabel = CITY_LABEL[city];
   const until = new Date(Date.now() + MIN_DAYS * 86400_000).toISOString();
   const after = d.balance - offer.price;
   const floorHint = after < 0
@@ -965,13 +976,17 @@ async function shiftConfirmScreen(
     `🛒 <b>Включить смену?</b>\n\n` +
     `🚗 ${esc(carLabel(car))}\n` +
     `🏷 Класс: <b>${esc(offer.label)}</b>\n` +
+    `🏙 Город: <b>${esc(cityLabel)}</b>\n` +
     `💳 Сегодня к оплате: <b>${money(offer.price)}</b> (1 из ${MIN_DAYS})\n` +
     `📅 Далее: каждый день в <b>00:00 МСК</b> ещё ${MIN_DAYS - 1} дней — цена смены\n` +
     `💰 Баланс: ${money(d.balance)} → ${money(after)}\n` +
-    `📊 Условия: <b>${SHIFT_ON_PARK_PERCENT}%</b> на время смены` +
+    `📊 Условия: <b>${shiftPct}%</b> на время смены` +
     floorHint + `\n` +
     `🔒 Отключить не раньше чем через <b>${MIN_DAYS} дней</b> — с ${fmt(until)}.`;
-  return [text, [[btn("✅ Оплатить и включить", "Y"), btn("❌ Отмена", "R")]]];
+  return [text, [
+    [btn("✅ Оплатить и включить", "Y"), btn("❌ Отмена", "R")],
+    [btn("🏙 Сменить город", "B")],
+  ]];
 }
 
 /** После появления в парке смена/VPN доступны; договор — по желанию позже. */
@@ -2079,6 +2094,32 @@ async function askCity(chat: number) {
     });
 }
 
+/** Город при «Включить смену»: СПб/другой → 6%, Москва → 8% (после оплаты). */
+function shiftCityKeyboard(): Btn[][] {
+  return [
+    [btn("🏙 Санкт-Петербург", "SCY|spb")],
+    [btn("🏙 Москва", "SCY|msk")],
+    [btn("Другой город → СПб", "SCY|other")],
+    [btn("⬅️ Назад", "R")],
+  ];
+}
+
+async function askShiftCity(
+  chat: number,
+  msgId?: number,
+): Promise<void> {
+  const text =
+    "🛒 <b>Включить смену</b>\n\n" +
+    "Выберите <b>город</b> работы.\n" +
+    "Условия после оплаты: СПб / другой → <b>6%</b>, Москва → <b>8%</b>.";
+  const kb = shiftCityKeyboard();
+  if (msgId != null) {
+    await edit(chat, msgId, text, kb);
+    return;
+  }
+  await send(chat, text, { inline_keyboard: kb });
+}
+
 async function notifyStaffNewApplication(
   appId: string,
   fullName: string,
@@ -2807,7 +2848,13 @@ async function onMessage(msg: any) {
     try {
       const cars = await findCarsByPlate(pOk, plate);
       if (!cars.length) {
-        await setDialog(tgId, "add_car_create", { plate, purpose });
+        await setDialog(tgId, "add_car_create", {
+          plate,
+          purpose,
+          ...(purpose === "shift"
+            ? { city: parseCityCode(String(dialog!.payload?.city || linked.driver.city || "spb")) }
+            : {}),
+        });
         return send(chat,
           `По «${esc(plate)}» в парке ничего не найдено.\n\n` +
           "Можно <b>завести новое авто</b> в Яндекс Про — бот спросит марку, год, цвет, VIN, СТС, КПП и топливо, " +
@@ -3862,13 +3909,33 @@ async function onCallback(cq: any) {
       return answer(cq.id, "Сначала нужен подписанный договор", true);
     }
     await answer(cq.id);
+    // Город и 6%/8% — только в этом флоу, не при «Уже работаю».
+    return askShiftCity(chat, msgId);
+  }
+
+  // город при «Включить смену» → далее выбор авто; % применится после оплаты
+  if (data.startsWith("SCY|")) {
+    const contract = await getContract(d.id);
+    if (!unlocked(link, contract)) {
+      return answer(cq.id, "Сначала нужен подписанный договор", true);
+    }
+    const city = parseCityCode(data.slice(4));
+    await answer(cq.id, CITY_LABEL[city]);
+    await sb.from("drivers").update({
+      city,
+      updated_at: new Date().toISOString(),
+    }).eq("id", d.id);
+    d = { ...d, city };
+    await setDialog(cq.from.id, "shift_city", { city });
     const [text, kb] = await shiftCarPickScreen(p, d);
     return edit(chat, msgId, text, kb);
   }
 
   if (data === "BS") {
     await answer(cq.id);
-    await setDialog(cq.from.id, "shift_car_search", {});
+    await setDialog(cq.from.id, "shift_car_search", {
+      city: parseCityCode(d.city),
+    });
     return send(chat, plateSearchPrompt(), driverKb(!!staff));
   }
 
@@ -3917,6 +3984,7 @@ async function onCallback(cq: any) {
       car_class: offer.carClass,
       price: offer.price,
       car_label: carLabel(car),
+      city: parseCityCode(d.city),
     });
     const [text, kb] = screen;
     return edit(chat, msgId, text, kb);
@@ -4075,7 +4143,13 @@ async function onCreateCarCallback(
     const plate = normalizePlate(String(payload.plate || ""));
     if (!plate) {
       await answer(cq.id, "Сначала введите госномер", true);
-      await setDialog(cq.from.id, purpose === "shift" ? "shift_car_search" : "add_car_plate", {});
+      await setDialog(
+        cq.from.id,
+        purpose === "shift" ? "shift_car_search" : "add_car_plate",
+        purpose === "shift"
+          ? { city: parseCityCode(String(payload.city || d.city || "spb")) }
+          : {},
+      );
       return send(chat, plateSearchPrompt(), driverKb(!!staff));
     }
     payload.purpose = purpose;
@@ -4290,6 +4364,7 @@ async function onCreateCarCallback(
         car_class: offer.carClass,
         price: offer.price,
         car_label: carLabel(car),
+        city: parseCityCode(String(payload.city || d.city || "spb")),
       });
       const [text, kb] = screen;
       return edit(chat, msgId,
@@ -4454,13 +4529,23 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
     driverPatch.car_class = carClass;
     driverPatch.car_class_source = "catalog";
   }
+  // Город мог выбрать на шаге SCY|; fallback — уже сохранённый drivers.city.
+  const dialogCity = parseCityCode(
+    String(dialog.payload.city || d.city || "spb"),
+  );
+  if (d.city !== dialogCity) {
+    driverPatch.city = dialogCity;
+  }
   await sb.from("drivers").update(driverPatch).eq("id", d.id);
-  let workPctNote = `${SHIFT_ON_PARK_PERCENT}%`;
+  d = { ...d, city: dialogCity };
+  // Москва → 8% («8 смена»), СПб/другой → 6% («6 смена»). Только после оплаты смены.
+  const shiftPct = parkPercentForCity(dialogCity);
+  let workPctNote = `${shiftPct}%`;
   try {
-    await setDriverWorkPercent(sb, p, d.id, SHIFT_ON_PARK_PERCENT, { preferShift: true });
+    await setDriverWorkPercent(sb, p, d.id, shiftPct, { preferShift: true });
   } catch (e) {
     console.error("shift on work rule:", d.id, e);
-    workPctNote = `${SHIFT_ON_PARK_PERCENT}% (не удалось сменить в Fleet — диспетчер)`;
+    workPctNote = `${shiftPct}% (не удалось сменить в Fleet — диспетчер)`;
   }
   await clearDialog(cq.from.id);
   const [text, kb] = await cabinet(p, d, link);

@@ -100,10 +100,11 @@ export function parseWorkRulePercent(name: string): number | null {
 }
 
 /**
- * Legacy: город → % для старых сценариев.
- * Новые водители всегда на {@link NEW_DRIVER_PARK_PERCENT} (3%), не через эту функцию.
+ * % условий на активной смене по городу: Москва → 8%, СПб / другой → 6%.
+ * Применяется только при «Включить смену» (не при привязке «Уже работаю»).
+ * Новые водители до смены — всегда {@link NEW_DRIVER_PARK_PERCENT} (3%).
  */
-export function parkPercentForCity(city: "spb" | "msk" | "other"): number {
+export function parkPercentForCity(city: "spb" | "msk" | "other" | string | null | undefined): number {
   return city === "msk" ? 8 : 6;
 }
 
