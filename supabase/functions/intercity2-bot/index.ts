@@ -3575,8 +3575,11 @@ async function onCallback(cq: any) {
   const linked = await linkedDriver(cq.from.id);
   const staff = await loadStaff(sb, cq.from.id, linked?.link.phone || linked?.driver.phone);
 
-  // админ-колбэки (S…) — только сотрудникам, профиль водителя не обязателен
-  if (data === "S" || data.startsWith("SM|") || data.startsWith("SC") || data.startsWith("SV") || data.startsWith("SH") ||
+  // админ-колбэки (S…) — только сотрудникам, профиль водителя не обязателен.
+  // Не ловить SCY| (выбор города при «Включить смену» у обычного водителя).
+  if (data === "S" || data.startsWith("SM|") ||
+      data.startsWith("SC|") || data.startsWith("SCR|") || data.startsWith("SCI|") || data.startsWith("SCU|") ||
+      data.startsWith("SV") || data.startsWith("SH") ||
       data === "SHRF" || data.startsWith("SW") ||
       data === "SP" || data.startsWith("SPE") || data.startsWith("SA") || data.startsWith("SD") ||
       data.startsWith("SR|") || data.startsWith("SRN|") || data.startsWith("SRE|") ||
