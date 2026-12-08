@@ -2111,7 +2111,7 @@ async function askShiftCity(
   const text =
     "🛒 <b>Включить смену</b>\n\n" +
     "Выберите <b>город</b> работы.\n" +
-    "Условия после оплаты: СПб / другой → <b>6%</b>, Москва → <b>8%</b>.";
+    "Если вы в другом городе — выбирайте Санкт-Петербург.";
   const kb = shiftCityKeyboard();
   if (msgId != null) {
     await edit(chat, msgId, text, kb);
