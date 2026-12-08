@@ -1,5 +1,5 @@
 // Telegram-бот парка «Интерсити 2» (отдельный от driver-bot).
-// Смена · регистрация с трудовым договором · VPN 500 ₽/мес.
+// Смена · регистрация с трудовым договором · VPN 300 ₽/мес.
 // Деплой/setWebhook не входят в эту задачу — только код.
 import { createClient } from "jsr:@supabase/supabase-js@2";
 import { defaultContractDates, type ContractFields } from "./contract/employer.ts";
@@ -121,7 +121,7 @@ import {
 
 const FLEET = "https://fleet-api.taxi.yandex.net";
 const MIN_DAYS = 6;
-const VPN_PRICE = 500;
+const VPN_PRICE = 300;
 /** Плата за подключение нового водителя (path=new) при approve заявки. */
 const CONNECT_FEE = 3000;
 const TZ = "Europe/Moscow";
