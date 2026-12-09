@@ -196,6 +196,84 @@ export async function listShiftWorkRules(park: Park): Promise<Array<{
     .sort((a, b) => (a.percent ?? 99) - (b.percent ?? 99));
 }
 
+export type ShiftRosterDriver = {
+  id: string;
+  last_name: string | null;
+  first_name: string | null;
+  middle_name: string | null;
+  phone: string | null;
+  work_status: string | null;
+  rule_name: string;
+};
+
+/**
+ * Водители с подключённой сменой: work rule со словом «смена»,
+ * work_status working/not_working. Не путать со статусом «на линии».
+ * Фильтр Fleet по work_rule_id, без выгрузки всего парка.
+ */
+export async function loadFleetShiftRoster(
+  fleetPost: (p: Park, path: string, body: unknown) => Promise<any>,
+  park: Park,
+): Promise<{ summary: string; drivers: ShiftRosterDriver[] }> {
+  const rules = await listShiftWorkRules(park);
+  const drivers: ShiftRosterDriver[] = [];
+  const parts: string[] = [];
+  for (const rule of rules) {
+    let offset = 0;
+    let total = 0;
+    while (true) {
+      const resp = await fleetPost(park, "/v1/parks/driver-profiles/list", {
+        query: {
+          park: {
+            id: park.fleet_park_id,
+            driver_profile: {
+              work_rule_id: [rule.id],
+              work_status: ["working", "not_working"],
+            },
+          },
+        },
+        fields: {
+          driver_profile: [
+            "id", "first_name", "last_name", "middle_name", "phones",
+            "work_status", "work_rule_id",
+          ],
+        },
+        limit: 1000,
+        offset,
+      });
+      const page = resp.driver_profiles ?? [];
+      total = Number(resp.total ?? total);
+      for (const item of page) {
+        const dp = item.driver_profile ?? {};
+        if (!dp.id) continue;
+        drivers.push({
+          id: String(dp.id),
+          last_name: dp.last_name ?? null,
+          first_name: dp.first_name ?? null,
+          middle_name: dp.middle_name ?? null,
+          phone: dp.phones?.[0] ?? null,
+          work_status: dp.work_status ?? null,
+          rule_name: rule.name,
+        });
+      }
+      offset += page.length;
+      if (!page.length || offset >= (resp.total ?? 0)) break;
+    }
+    parts.push(`${rule.name}: ${total}`);
+  }
+  drivers.sort((a, b) => {
+    const byRule = a.rule_name.localeCompare(b.rule_name, "ru");
+    if (byRule) return byRule;
+    const na = [a.last_name, a.first_name, a.middle_name].filter(Boolean).join(" ");
+    const nb = [b.last_name, b.first_name, b.middle_name].filter(Boolean).join(" ");
+    return na.localeCompare(nb, "ru");
+  });
+  return {
+    summary: parts.length ? parts.join(" · ") : "в парке нет условий со словом «смена»",
+    drivers,
+  };
+}
+
 type FleetShiftDriver = {
   id: string;
   last_name: string | null;

@@ -456,12 +456,12 @@ export async function staffSection(
       "🚕 <b>Водители</b>",
       `CRM: <b>${c.drivers_total}</b> · на линии <b>${c.drivers_working}</b> · смены бота <b>${c.shifts_active}</b>`,
       "",
-      "Список, live, смены и тарифы.",
+      "«Подключённые смены» — условие Fleet со словом «смена», не статус на линии.",
     ].join("\n");
     const kb: Btn[][] = [
       [btn(`🚕 Все (${c.drivers_total})`, "SD|0")],
       [btn(`🟢 На линии live (${c.drivers_working})`, "SW|0")],
-      [btn(`🕐 Смены бота (${c.shifts_active})`, "SH|0")],
+      [btn("🕐 Подключённые смены", "SH|0")],
       [btn("📊 Тарифы / условия", "SF")],
       [backHome],
     ];
@@ -1308,6 +1308,85 @@ export async function staffShiftsPage(
       );
       kb.push([btn(`ℹ️ ${String(name).slice(0, 28)}`, `SDI|${row.driver_id}`)]);
       if (canEnd) kb.push([btn(`⛔ Снять · ${String(name).slice(0, 20)}`, `SHE|${row.id}`)]);
+    }
+  }
+  const nav: Btn[] = [];
+  if (page > 0) nav.push(btn("⬅️", `SHB|${page - 1}`));
+  if (from + PAGE < total) nav.push(btn("➡️", `SHB|${page + 1}`));
+  if (nav.length) kb.push(nav);
+  kb.push([staffSectionBack("d")]);
+  return [lines.join("\n"), kb];
+}
+
+/** Список водителей на условии Fleet «смена» (как импорт смен Интерсити 2), не «на линии». */
+export async function staffShiftRosterPage(
+  sb: SupabaseClient,
+  parkId: string,
+  page: number,
+  drivers: Array<{
+    id: string;
+    last_name: string | null;
+    first_name: string | null;
+    middle_name: string | null;
+    phone: string | null;
+    work_status: string | null;
+    rule_name: string;
+  }>,
+  summary: string,
+): Promise<[string, Btn[][]]> {
+  const from = Math.max(0, page) * PAGE;
+  const total = drivers.length;
+  const pageRows = drivers.slice(from, from + PAGE);
+  const ids = pageRows.map((d) => d.id);
+  const botByDriver = new Map<string, {
+    id: string;
+    price: number;
+    started_at: string;
+    min_end_at: string;
+    charge_count: number;
+    next_charge_at: string | null;
+  }>();
+  if (ids.length) {
+    const { data } = await sb.from("shifts")
+      .select("id, driver_id, price, started_at, min_end_at, charge_count, next_charge_at")
+      .eq("park_id", parkId)
+      .eq("status", "active")
+      .in("driver_id", ids);
+    for (const row of data || []) {
+      botByDriver.set(String(row.driver_id), {
+        id: String(row.id),
+        price: Number(row.price),
+        started_at: String(row.started_at),
+        min_end_at: String(row.min_end_at),
+        charge_count: Number(row.charge_count || 0),
+        next_charge_at: row.next_charge_at ? String(row.next_charge_at) : null,
+      });
+    }
+  }
+  const lines = [
+    `🕐 <b>Подключённые смены</b> · стр. ${Math.max(0, page) + 1}`,
+    "Условие работы Fleet, в названии которого есть «смена».",
+    "Это не статус «на линии» (free / busy / in_order).",
+    `Всего: <b>${total}</b>`,
+    esc(summary),
+    "",
+  ];
+  const kb: Btn[][] = [
+    [btn("🔄 Обновить из Fleet", "SH|0")],
+    [btn("🕐 Смены, включённые в боте", "SHB|0")],
+  ];
+  if (!pageRows.length) {
+    lines.push("На условиях «смена» никого нет.");
+  } else {
+    for (const row of pageRows) {
+      const name = [row.last_name, row.first_name, row.middle_name].filter(Boolean).join(" ") || "без имени";
+      const bot = botByDriver.get(row.id);
+      lines.push(`• ${esc(name)} · ${esc(row.phone || "—")}`);
+      lines.push(
+        `  ${esc(row.rule_name)} · ${esc(row.work_status || "—")}` +
+          (bot ? ` · в боте ${Math.round(bot.price)} ₽/день` : ""),
+      );
+      kb.push([btn(`ℹ️ ${name.slice(0, 28)}`, `SDI|${row.id}`)]);
     }
   }
   const nav: Btn[] = [];

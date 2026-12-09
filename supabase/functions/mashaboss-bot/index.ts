@@ -41,6 +41,7 @@ import {
   staffReportPeriodPage,
   staffReportsHome,
   staffSection,
+  staffShiftRosterPage,
   staffShiftsPage,
   staffTariffDriversPage,
   staffTariffsHome,
@@ -119,6 +120,7 @@ import {
 import {
   formatImportReport,
   importActiveFleetShifts,
+  loadFleetShiftRoster,
   type ImportResult,
 } from "./import_shifts.ts";
 
@@ -3212,11 +3214,26 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
     const [text, kb] = await staffVpnPage(sb, page);
     return edit(chat, msgId, text, kb);
   }
-  if (data.startsWith("SH|")) {
+  if (data.startsWith("SHB|")) {
     await answer(cq.id);
     const page = Number(data.split("|")[1] || 0);
     const [text, kb] = await staffShiftsPage(sb, p.id, page);
     return edit(chat, msgId, text, kb);
+  }
+  if (data.startsWith("SH|")) {
+    const page = Number(data.split("|")[1] || 0);
+    await answer(cq.id, "Смены…");
+    try {
+      const roster = await loadFleetShiftRoster(fleet, p);
+      const [text, kb] = await staffShiftRosterPage(sb, p.id, page, roster.drivers, roster.summary);
+      return edit(chat, msgId, text, kb);
+    } catch (e) {
+      console.error("shift roster:", e);
+      const [text, kb] = await staffShiftsPage(sb, p.id, 0);
+      return edit(chat, msgId,
+        `⚠️ Список смен Fleet не удался: ${esc(String(e).slice(0, 200))}\n\n` + text,
+        kb);
+    }
   }
   if (data === "SHRF") {
     await answer(cq.id, "Обновляю статусы…");
