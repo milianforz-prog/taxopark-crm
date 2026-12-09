@@ -4924,8 +4924,19 @@ async function countDeferredPending(): Promise<number> {
   return count ?? 0;
 }
 
+/** Остановлено до выполнения: 3% и 1500 ₽ не ставим. */
+async function processDeferredPercent3Charge(_p: Park) {
+  return {
+    ok: true,
+    skipped: "cancelled",
+    percent_set: 0,
+    charged: 0,
+    errors: 0,
+  };
+}
+
 /** Условие 3% (не «смена») и разовое списание 1500 ₽, как в Интерсити 2. */
-async function processDeferredPercent3Charge(p: Park) {
+async function _processDeferredPercent3Charge_disabled(p: Park) {
   if (p.id !== MB_PARK_ONLY) throw new Error("wrong park");
   const now = Date.now();
   const queued = await (async () => {

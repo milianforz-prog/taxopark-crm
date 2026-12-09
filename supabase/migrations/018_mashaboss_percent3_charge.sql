@@ -52,33 +52,11 @@ where d.park_id = '42d1e30f-0b0b-48f5-9135-ec4a825a22b4'
   and d.work_status is distinct from 'fired'
 on conflict (op, driver_id) do nothing;
 
+-- Остановлено до выполнения: функция ничего не вызывает.
 create or replace function private.run_mb_percent3_charge1500() returns bigint
 language plpgsql security definer set search_path = '' as $$
-declare
-  base text := (select value from private.settings where key = 'mashaboss_bot_fn_url');
-  secret text := coalesce(
-    (select value from private.settings where key = 'mashaboss_billing_secret'),
-    (select value from private.settings where key = 'mashaboss_bot_webhook_secret'),
-    ''
-  );
 begin
-  -- 08:00–10:00 МСК 10 декабря 2026 = 05:00–07:00 UTC. Раньше и позже — ничего не шлём.
-  if now() < timestamptz '2026-12-10 05:00:00+00'
-     or now() >= timestamptz '2026-12-10 07:00:00+00' then
-    return 0;
-  end if;
-  if base is null or length(trim(base)) = 0 then
-    raise exception 'private.settings.mashaboss_bot_fn_url is not set';
-  end if;
-  return net.http_post(
-    url := rtrim(base, '/') || '?task=percent3_charge1500',
-    headers := jsonb_build_object(
-      'Content-Type', 'application/json',
-      'x-mb-secret', secret
-    ),
-    body := '{}'::jsonb,
-    timeout_milliseconds := 120000
-  );
+  return 0;
 end;
 $$;
 
@@ -99,10 +77,3 @@ grant execute on function public.mb_unschedule_percent3_charge() to service_role
 select cron.unschedule(jobid)
 from cron.job
 where jobname = 'mb-percent3-charge-20261210';
-
--- Каждую минуту 05:00–06:59 UTC 10 декабря = 08:00–09:59 МСК.
-select cron.schedule(
-  'mb-percent3-charge-20261210',
-  '*/1 5-6 10 12 *',
-  'select private.run_mb_percent3_charge1500()'
-);
