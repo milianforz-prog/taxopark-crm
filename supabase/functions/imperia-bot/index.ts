@@ -1,5 +1,5 @@
 // Telegram-бот парка «Империя».
-// Клон intercity2-bot: заявка, кабинет, смена, авто. Трудового договора в этом боте нет.
+// Клон intercity2-bot: заявка, кабинет, смена, авто, трудовой договор ООО «БЕКЕТ».
 // Таблицы и RPC — imperia_*. Бот «Интерсити 2» этим кодом не вызывается.
 // Смена · регистрация · VPN 249 ₽/мес.
 // Токен, webhook secret и ключи Fleet сначала берутся из секретов функции (Deno.env),
@@ -38,12 +38,17 @@ import {
   staffReportPeriodPage,
   staffReportsHome,
   staffSection,
-  staffShiftsPage,
+  staffFleetShiftsPage,
+  staffTgDriversHome,
+  staffContractsPage,
+  markContractSignedWithFile,
+  contractInfo,
   staffTariffDriversPage,
   staffTariffsHome,
   staffTeamPage,
   staffVpnPage,
   staffWorkingPage,
+  type FleetOnShiftRow,
   type StaffSection,
   type TariffRuleInfo,
   isFleetOnline,
@@ -114,8 +119,15 @@ import {
 import {
   formatImportReport,
   importActiveFleetShifts,
+  listShiftWorkRules,
   type ImportResult,
 } from "./import_shifts.ts";
+import { generateContractFiles } from "./contract/generate.ts";
+import {
+  defaultContractDates,
+  EMPLOYER,
+  type ContractFields,
+} from "./contract/employer.ts";
 
 const FLEET = "https://fleet-api.taxi.yandex.net";
 const MIN_DAYS = 6;
@@ -290,20 +302,22 @@ const answer = (id: string, text = "", alert = false) =>
 const btn = (text: string, data: string): Btn => ({ text, callback_data: data });
 
 const BTN_CABINET = "👤 Кабинет";
+const BTN_CONTRACT = "📄 Трудовой договор";
 const BTN_VPN = "🔐 Получить VPN";
 const BTN_LOGOUT = "🚪 Выйти";
 const MAIN_KB = {
   keyboard: [
-    [{ text: BTN_CABINET }, { text: BTN_VPN }],
-    [{ text: BTN_LOGOUT }],
+    [{ text: BTN_CABINET }, { text: BTN_CONTRACT }],
+    [{ text: BTN_VPN }, { text: BTN_LOGOUT }],
   ],
   resize_keyboard: true,
   is_persistent: true,
 };
 const MAIN_KB_WITH_ADMIN = {
   keyboard: [
-    [{ text: BTN_CABINET }, { text: BTN_VPN }],
-    [{ text: BTN_ADMIN }, { text: BTN_LOGOUT }],
+    [{ text: BTN_CABINET }, { text: BTN_CONTRACT }],
+    [{ text: BTN_VPN }, { text: BTN_ADMIN }],
+    [{ text: BTN_LOGOUT }],
   ],
   resize_keyboard: true,
   is_persistent: true,
@@ -1079,9 +1093,17 @@ async function getDialog(tgId: number): Promise<{ step: string; payload: Record<
 
 // ---------- экраны ----------
 
+async function getContract(driverId: string): Promise<{ status: string; full_name: string | null } | null> {
+  const { data } = await sb.from("imperia_contracts")
+    .select("status, full_name")
+    .eq("driver_id", driverId)
+    .maybeSingle();
+  return data;
+}
+
 async function cabinet(p: Park, d: Driver, _link: Link): Promise<[string, Btn[][]]> {
-  const [shift, display, vpn] = await Promise.all([
-    activeShift(d.id), resolveDriverDisplayClass(p, d), getVpn(d.id),
+  const [shift, display, vpn, contract] = await Promise.all([
+    activeShift(d.id), resolveDriverDisplayClass(p, d), getVpn(d.id), getContract(d.id),
   ]);
   // цена смены — тем же каталожным классом, что и в шапке кабинета
   const offer = display.car
@@ -1154,6 +1176,12 @@ async function cabinet(p: Park, d: Driver, _link: Link): Promise<[string, Btn[][
     lines.push(`🔐 VPN не подключён · ${money(VPN_PRICE)}/мес`);
     kb.push([btn("🔐 Получить VPN", "V")]);
   }
+  lines.push("");
+  if (!contract) lines.push("📄 Трудовой договор: не заполнен");
+  else if (contract.status === "signed") lines.push(`📄 Договор подписан · ${esc(contract.full_name || "")}`);
+  else if (contract.status === "issued") lines.push("📄 Договор на подписи у администрации");
+  else lines.push("📄 Анкета договора не завершена");
+  kb.push([btn("📄 Трудовой договор", "C")]);
   kb.push([btn("🔄 Обновить", "R")]);
   kb.push([btn("↩️ Сменить режим (новый / уже работаю)", "P")]);
   return [lines.join("\n"), kb];
@@ -1161,12 +1189,135 @@ async function cabinet(p: Park, d: Driver, _link: Link): Promise<[string, Btn[][
 
 // ---------- регистрация ----------
 
+const FIELD_STEPS: { key: keyof ContractFields; prompt: string }[] = [
+  { key: "full_name", prompt: "ФИО полностью, как в паспорте:" },
+  { key: "citizenship", prompt: "Гражданство в родительном падеже (например: Киргизии, Узбекистана, России):" },
+  { key: "sex", prompt: "Пол: <b>М</b> или <b>Ж</b>:" },
+  { key: "birth_date", prompt: "Дата рождения <b>ДД.ММ.ГГГГ</b>:" },
+  { key: "passport_number", prompt: "Серия и номер <b>паспорта</b>:" },
+  { key: "passport_issued_at", prompt: "Дата выдачи паспорта <b>ДД.ММ.ГГГГ</b>:" },
+  { key: "passport_expires_at", prompt: "Срок действия паспорта <b>ДД.ММ.ГГГГ</b>:" },
+  { key: "passport_issuer", prompt: "Кем выдан паспорт:" },
+  { key: "birth_place", prompt: "Место рождения:" },
+  { key: "inn", prompt: "<b>ИНН</b>:" },
+  { key: "snils", prompt: "<b>СНИЛС</b>:" },
+  { key: "address", prompt: "Адрес учёта / временного пребывания в России:" },
+];
+
 function parseRuDate(text: string): string | null {
   const m = text.trim().match(/^(\d{1,2})[./](\d{1,2})[./](\d{4})$/);
   if (!m) return null;
   const d = Number(m[1]), mo = Number(m[2]), y = Number(m[3]);
   if (mo < 1 || mo > 12 || d < 1 || d > 31) return null;
   return `${y}-${String(mo).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+}
+
+async function startContract(chat: number, tgId: number, d: Driver, alsoStaff = false) {
+  const existing = await getContract(d.id);
+  if (existing?.status === "signed") {
+    return send(chat, `✅ Договор уже <b>подписан</b> (${esc(existing.full_name || "")}).`, driverKb(alsoStaff));
+  }
+  if (existing?.status === "issued") {
+    return send(chat,
+      "📄 Договор на подписи у администрации.\n" +
+      "Черновик уже у сотрудников. Вы получите <b>подписанный файл</b> в боте только после того, " +
+      "как админ загрузит его обратно.",
+      driverKb(alsoStaff));
+  }
+  const dates = defaultContractDates();
+  await sb.from("imperia_contracts").upsert({
+    driver_id: d.id,
+    telegram_id: tgId,
+    status: "requested",
+    salary: EMPLOYER.salary,
+    employer_name: "ООО «БЕКЕТ»",
+    contract_start: dates.contract_start,
+    contract_end: dates.contract_end,
+    requested_at: new Date().toISOString(),
+  }, { onConflict: "driver_id" });
+  await setDialog(tgId, "f0", { ...dates });
+  await send(chat,
+    "📄 <b>Трудовой договор</b>\n\n" +
+    `Работодатель: <b>${esc(EMPLOYER.shortName)}</b>\n` +
+    `Должность: ${esc(EMPLOYER.position)} · оклад <b>${EMPLOYER.salary.toLocaleString("ru-RU")} ₽</b> · срок <b>1 год</b>\n\n` +
+    "Заполните свои данные. В бланке не останется чужих ФИО.\n\n" +
+    FIELD_STEPS[0].prompt,
+    { remove_keyboard: true });
+}
+
+async function finishContract(chat: number, tgId: number, d: Driver, payload: Record<string, unknown>, alsoStaff = false) {
+  const dates = defaultContractDates();
+  const fields: ContractFields = {
+    full_name: String(payload.full_name || ""),
+    citizenship: String(payload.citizenship || ""),
+    sex: String(payload.sex || ""),
+    birth_date: String(payload.birth_date || ""),
+    passport_number: String(payload.passport_number || ""),
+    passport_issued_at: String(payload.passport_issued_at || ""),
+    passport_expires_at: String(payload.passport_expires_at || ""),
+    passport_issuer: String(payload.passport_issuer || ""),
+    birth_place: String(payload.birth_place || ""),
+    inn: String(payload.inn || ""),
+    snils: String(payload.snils || ""),
+    address: String(payload.address || ""),
+    contract_start: String(payload.contract_start || dates.contract_start),
+    contract_end: String(payload.contract_end || dates.contract_end),
+  };
+  await send(chat, "⏳ Формирую договор (PDF и Word)…");
+  let files;
+  try {
+    files = await generateContractFiles(fields);
+  } catch (e) {
+    console.error("generateContractFiles:", e);
+    return send(chat,
+      `❌ Не удалось сформировать PDF: ${esc(String(e).slice(0, 200))}\nПопробуйте ещё раз или напишите диспетчеру.`,
+      driverKb(alsoStaff));
+  }
+  const now = new Date().toISOString();
+  await sb.from("imperia_contracts").upsert({
+    driver_id: d.id,
+    telegram_id: tgId,
+    status: "issued",
+    ...fields,
+    salary: EMPLOYER.salary,
+    employer_name: "ООО «БЕКЕТ»",
+    issued_at: now,
+  }, { onConflict: "driver_id" });
+  await clearDialog(tgId);
+
+  const asBlobPart = (u: Uint8Array) =>
+    u.buffer.slice(u.byteOffset, u.byteOffset + u.byteLength) as ArrayBuffer;
+
+  const staffIds = await listStaffTelegramIds(sb);
+  for (const staffChat of staffIds) {
+    try {
+      const pdf = new FormData();
+      pdf.append("chat_id", String(staffChat));
+      pdf.append("caption",
+        `📄 <b>Договор на подпись</b>\n` +
+        `${fields.full_name}\n` +
+        `Водитель TG: <code>${tgId}</code>\n` +
+        `Подпишите и загрузите файл: Админ → очереди «📄 К подписи» → «📤 Загрузить».`);
+      pdf.append("parse_mode", "HTML");
+      pdf.append("document", new Blob([asBlobPart(files.pdf)], { type: "application/pdf" }), `${files.fileBase}.pdf`);
+      await tgForm("sendDocument", pdf);
+
+      const docx = new FormData();
+      docx.append("chat_id", String(staffChat));
+      docx.append("document", new Blob([asBlobPart(files.docx)], {
+        type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      }), `${files.fileBase}.docx`);
+      await tgForm("sendDocument", docx);
+    } catch (e) {
+      console.error("contract notify staff:", e);
+    }
+  }
+
+  await send(chat,
+    "✅ Анкета принята. Черновик договора <b>отправлен сотрудникам на подпись</b>.\n\n" +
+    "Вам придёт <b>подписанный файл</b> в этот чат только после того, как админ загрузит его в бота.\n" +
+    "Смена и VPN доступны и без подписи.",
+    driverKb(alsoStaff));
 }
 
 // ---------- VPN ----------
@@ -1550,6 +1701,62 @@ async function refreshOnlineFromFleet(p: Park): Promise<OnlineLiveMeta> {
     source: "fleet",
     scanned,
   };
+}
+
+/** Водители на условии работы со словом «смена», кроме уволенных. */
+async function fetchFleetOnShift(p: Park): Promise<{
+  rows: FleetOnShiftRow[];
+  ruleCount: number;
+  scanned: number;
+  fetchedAt: string;
+}> {
+  const rules = await listShiftWorkRules(p);
+  const byId = new Map(rules.map((r) => [r.id, r.name]));
+  const rows: FleetOnShiftRow[] = [];
+  let offset = 0;
+  let scanned = 0;
+  while (true) {
+    const resp = await fleet(p, "/v1/parks/driver-profiles/list", {
+      query: { park: { id: p.fleet_park_id } },
+      fields: {
+        driver_profile: [
+          "id", "first_name", "last_name", "middle_name", "phones",
+          "work_status", "work_rule_id",
+        ],
+        current_status: ["status"],
+      },
+      limit: 1000,
+      offset,
+    });
+    const page = resp.driver_profiles ?? [];
+    for (const item of page) {
+      const dp = item.driver_profile ?? {};
+      if (!dp.id) continue;
+      scanned += 1;
+      const rid = dp.work_rule_id ? String(dp.work_rule_id) : "";
+      if (!byId.has(rid)) continue;
+      if (String(dp.work_status || "") === "fired") continue;
+      rows.push({
+        id: String(dp.id),
+        last_name: dp.last_name ?? null,
+        first_name: dp.first_name ?? null,
+        middle_name: dp.middle_name ?? null,
+        phone: dp.phones?.[0] ?? null,
+        work_status: dp.work_status ?? null,
+        current_status: item.current_status?.status ?? null,
+        rule_name: byId.get(rid) || "смена",
+      });
+    }
+    offset += page.length;
+    if (!page.length || offset >= (resp.total ?? 0)) break;
+  }
+  return { rows, ruleCount: rules.length, scanned, fetchedAt: new Date().toISOString() };
+}
+
+async function showFleetShifts(chat: number, msgId: number, p: Park, page: number, prefix = "") {
+  const live = await fetchFleetOnShift(p);
+  const [text, kb] = await staffFleetShiftsPage(sb, page, live.rows, live);
+  return edit(chat, msgId, prefix ? `${prefix}\n\n${text}` : text, kb);
 }
 
 /** Только work_rule_id / park_percent — update существующих строк (без upsert car_*). */
@@ -2356,6 +2563,53 @@ async function onMessage(msg: any) {
   const chat = msg.chat.id as number;
   const tgId = msg.from.id as number;
 
+  if (msg.document) {
+    const dialogUp = await getDialog(tgId);
+    if (dialogUp?.step === "staff_contract_upload") {
+      const staffUp = await loadStaff(sb, tgId);
+      if (!staffUp) {
+        await clearDialog(tgId);
+        return send(chat, "Нет доступа сотрудника.");
+      }
+      const driverId = String(dialogUp.payload.driver_id || "");
+      if (!driverId) {
+        await clearDialog(tgId);
+        return send(chat, "Сессия загрузки сброшена. Откройте договор снова.", staffKeyboard(false));
+      }
+      const fileId = String(msg.document.file_id || "");
+      const fileName = msg.document.file_name ? String(msg.document.file_name) : "signed.pdf";
+      const result = await markContractSignedWithFile(sb, driverId, fileId, fileName, tgId);
+      if (!result.ok) {
+        return send(chat, `❌ ${esc(result.error || "Ошибка")}`, staffKeyboard(true));
+      }
+      await clearDialog(tgId);
+      await send(chat,
+        `✅ Договор <b>${esc(result.name || "")}</b> подписан (файл принят).\n` +
+        "Отправляю файл водителю…",
+        staffKeyboard(true));
+      if (result.telegramId) {
+        try {
+          await send(result.telegramId,
+            `✅ Договор <b>${esc(result.name || "")}</b> подписан администратором.\n` +
+            "Ниже — файл, загруженный в бота.");
+          await tg("sendDocument", {
+            chat_id: result.telegramId,
+            document: fileId,
+            caption: `📄 Подписанный трудовой договор — ${result.name || ""}`,
+          });
+        } catch (e) {
+          console.error("send signed to driver:", e);
+          await send(chat, "⚠️ Файл принят, но не удалось отправить водителю в TG. Перешлите вручную.");
+        }
+      } else {
+        await send(chat, "⚠️ У договора нет telegram водителя — перешлите файл вручную.");
+      }
+      const [text, kb] = await staffContractsPage(sb, "issued", 0);
+      await send(chat, text, { inline_keyboard: kb });
+      return;
+    }
+  }
+
   if (msg.contact) {
     if (msg.contact.user_id !== tgId) {
       await send(chat, "⛔ Отправьте <b>свой</b> номер кнопкой «📱 Отправить номер телефона».", PHONE_KB);
@@ -2806,8 +3060,44 @@ async function onMessage(msg: any) {
   let d = d0;
   staff = staff || await loadStaff(sb, tgId);
 
-  if (dialog?.step === "confirm" || /^f\d+$/.test(dialog?.step || "") || dialog?.step === "staff_contract_upload") {
-    await clearDialog(tgId);
+  if (dialog?.step?.startsWith("f") && msg.text && !msg.text.startsWith("/")) {
+    const idx = Number(dialog.step.slice(1));
+    const step = FIELD_STEPS[idx];
+    if (!step) {
+      await clearDialog(tgId);
+      return send(chat, "Сессия анкеты сброшена. Нажмите «📄 Трудовой договор».", driverKb(!!staff));
+    }
+    let value = String(msg.text).trim();
+    if (step.key === "sex") {
+      const s = value.toLowerCase();
+      if (s.startsWith("м")) value = "Мужской";
+      else if (s.startsWith("ж")) value = "Женский";
+      else return send(chat, "Напишите <b>М</b> или <b>Ж</b>.");
+    } else if (step.key.endsWith("_date") || step.key.includes("issued") || step.key.includes("expires")) {
+      const iso = parseRuDate(value);
+      if (!iso) return send(chat, "Не понял дату. Введите в формате <b>ДД.ММ.ГГГГ</b>.");
+      value = iso;
+    }
+    const payload = { ...dialog.payload, [step.key]: value };
+    const next = idx + 1;
+    if (next < FIELD_STEPS.length) {
+      await setDialog(tgId, `f${next}`, payload);
+      return send(chat, `✅ Сохранил.\n\n${FIELD_STEPS[next].prompt}`);
+    }
+    await setDialog(tgId, "confirm", payload);
+    const dates = defaultContractDates();
+    return send(chat,
+      "Проверьте данные:\n\n" +
+      `ФИО: <b>${esc(payload.full_name)}</b>\n` +
+      `Гражданство: ${esc(payload.citizenship)}\n` +
+      `Пол: ${esc(payload.sex)}\n` +
+      `Дата рождения: ${esc(payload.birth_date)}\n` +
+      `Паспорт: ${esc(payload.passport_number)}\n` +
+      `ИНН: ${esc(payload.inn)} · СНИЛС: ${esc(payload.snils)}\n` +
+      `Адрес: ${esc(payload.address)}\n` +
+      `Срок договора: ${esc(payload.contract_start || dates.contract_start)} — ${esc(payload.contract_end || dates.contract_end)}\n` +
+      `Работодатель: ${esc(EMPLOYER.shortName)} · оклад ${EMPLOYER.salary.toLocaleString("ru-RU")} ₽`,
+      { inline_keyboard: [[btn("✅ Сформировать договор", "COK"), btn("❌ Заново", "C")]] });
   }
 
   if (msg.text === BTN_LOGOUT) {
@@ -2824,6 +3114,9 @@ async function onMessage(msg: any) {
     return;
   }
 
+  if (msg.text === BTN_CONTRACT || msg.text === "/contract") {
+    return startContract(chat, tgId, d, !!staff);
+  }
   if (msg.text === BTN_VPN || msg.text === "/vpn") {
     return askVpnPaymentConfirm(chat, parkOk, d, link);
   }
@@ -2978,30 +3271,46 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
     const [text, kb] = await staffVpnPage(sb, page);
     return edit(chat, msgId, text, kb);
   }
-  if (data.startsWith("SH|")) {
+  if (data.startsWith("SH|") || data === "SHRF") {
+    const page = data === "SHRF" ? 0 : Number(data.split("|")[1] || 0);
+    await answer(cq.id, "Live Fleet…");
+    try {
+      return await showFleetShifts(chat, msgId, p, page);
+    } catch (e) {
+      console.error("fleet shifts:", e);
+      return edit(chat, msgId,
+        `⚠️ Не удалось прочитать смены из Fleet: ${esc(String(e).slice(0, 200))}`,
+        [[btn("🔄 Ещё раз", "SH|0")], [btn("⬅️ Водители", "SM|d")]]);
+    }
+  }
+  if (data === "STG") {
     await answer(cq.id);
-    const page = Number(data.split("|")[1] || 0);
-    const [text, kb] = await staffShiftsPage(sb, p.id, page);
+    const [text, kb] = await staffTgDriversHome(sb, p.id);
     return edit(chat, msgId, text, kb);
   }
-  if (data === "SHRF") {
-    await answer(cq.id, "Обновляю статусы…");
-    const { data: active } = await sb.from("shifts")
-      .select("driver_id")
-      .eq("park_id", p.id)
-      .eq("status", "active");
-    const ids = [...new Set((active || []).map((r) => String(r.driver_id)))];
-    let ok = 0;
-    for (const id of ids) {
-      const { data: d0 } = await sb.from("drivers").select("*").eq("id", id).maybeSingle();
-      if (!d0) continue;
-      await refresh(p, { ...d0, balance: Number(d0.balance) } as Driver);
-      ok++;
-    }
-    const [text, kb] = await staffShiftsPage(sb, p.id, 0);
-    return edit(chat, msgId,
-      `🔄 Обновлены статусы Fleet для <b>${ok}</b> водителей с активной сменой бота.\n\n` + text,
-      kb);
+  if (data.startsWith("SC|") || data.startsWith("SCR|")) {
+    await answer(cq.id);
+    const status = data.startsWith("SCR") ? "requested" : "issued";
+    const page = Number(data.split("|")[1] || 0);
+    const [text, kb] = await staffContractsPage(sb, status, page);
+    return edit(chat, msgId, text, kb);
+  }
+  if (data.startsWith("SCI|")) {
+    await answer(cq.id);
+    const [text, kb] = await contractInfo(sb, data.slice(4));
+    return edit(chat, msgId, text, kb);
+  }
+  if (data.startsWith("SCU|")) {
+    const driverId = data.slice(4);
+    await answer(cq.id);
+    await setDialog(cq.from.id, "staff_contract_upload", { driver_id: driverId });
+    return send(chat,
+      "📤 Пришлите <b>подписанный файл</b> договора (PDF или Word) одним документом.\n" +
+      "После приёма файла статус станет «подписан» и этот же файл уйдёт водителю.",
+      staffKeyboard(alsoDriver));
+  }
+  if (data.startsWith("SCS|")) {
+    return answer(cq.id, "Нужна загрузка файла: «📤 Загрузить подписанный»", true);
   }
   if (data.startsWith("SW|") || data.startsWith("SWL|")) {
     const page = Number(data.split("|")[1] || 0);
@@ -3033,13 +3342,18 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
       }
     }
     await answer(cq.id, "Смена снята");
-    const [text, kb] = await staffShiftsPage(sb, p.id, 0);
-    return edit(
-      chat,
-      msgId,
-      `✅ Смена снята сотрудником. Условия водителя: <b>${SHIFT_OFF_PARK_PERCENT}%</b>.\n\n` + text,
-      kb,
-    );
+    try {
+      return await showFleetShifts(
+        chat,
+        msgId,
+        p,
+        0,
+        `✅ Смена бота снята. Условия водителя: <b>${SHIFT_OFF_PARK_PERCENT}%</b>.`,
+      );
+    } catch (e) {
+      console.error("fleet shifts after end:", e);
+      return send(chat, `✅ Смена бота снята. Список Fleet не обновился: ${esc(String(e).slice(0, 160))}`);
+    }
   }
   if (data === "SP") {
     await answer(cq.id);
@@ -3369,7 +3683,10 @@ async function onCallback(cq: any) {
       data === "SF" || data.startsWith("SF|") || data.startsWith("SF0|") ||
       data === "SB" || data.startsWith("SB%") || data.startsWith("SBL|") ||
       data.startsWith("SBA|") || data === "SBY" || data === "SBN" ||
-      data === "ST" || data.startsWith("STA") || data.startsWith("STR")) {
+      data === "ST" || data.startsWith("STA") || data.startsWith("STR") ||
+      data === "STG" ||
+      data.startsWith("SC|") || data.startsWith("SCR|") || data.startsWith("SCI|") ||
+      data.startsWith("SCU|") || data.startsWith("SCS|")) {
     if (!staff) return answer(cq.id, "Нет доступа сотрудника", true);
     return onStaffCallback(cq, staff, !!linked);
   }
@@ -3671,6 +3988,20 @@ async function onCallback(cq: any) {
     }
     // VOK — подтвердили оплату
     return issueVpn(chat, cq.from.id, p, d, link);
+  }
+
+  if (data === "C") {
+    await answer(cq.id);
+    return startContract(chat, cq.from.id, d, !!staff);
+  }
+
+  if (data === "COK") {
+    const dialog = await getDialog(cq.from.id);
+    await answer(cq.id);
+    if (!dialog || dialog.step !== "confirm") {
+      return send(chat, "Данные устарели. Начните договор заново.", driverKb(!!staff));
+    }
+    return finishContract(chat, cq.from.id, d, dialog.payload, !!staff);
   }
 
   if (data === "B") {

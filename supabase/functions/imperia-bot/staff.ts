@@ -142,6 +142,8 @@ type Counts = {
   regs_new: number;
   /** Привязки imperia_telegram с path=existing («Уже работаю»). */
   regs_existing: number;
+  contracts_issued: number;
+  contracts_requested: number;
 };
 
 /** Count park drivers among given ids (no FK embed — imperia_* не ссылаются на drivers в схеме). */
@@ -172,6 +174,7 @@ async function counts(sb: SupabaseClient, parkId: string): Promise<Counts> {
     vpnOff, shifts, apps,
     driversTotal, driversActive, driversFired, driversOnline,
     vpnActiveRows, tgRows, regNewRows, regExistingRows,
+    contractsIssued, contractsRequested,
   ] = await Promise.all([
     sb.from("imperia_vpn").select("id", { count: "exact", head: true }).eq("status", "disabled"),
     sb.from("shifts").select("id", { count: "exact", head: true }).eq("park_id", parkId).eq("status", "active"),
@@ -185,6 +188,8 @@ async function counts(sb: SupabaseClient, parkId: string): Promise<Counts> {
     sb.from("imperia_telegram").select("driver_id"),
     sb.from("imperia_telegram").select("driver_id").eq("path", "new"),
     sb.from("imperia_telegram").select("driver_id").eq("path", "existing"),
+    sb.from("imperia_contracts").select("id", { count: "exact", head: true }).eq("status", "issued"),
+    sb.from("imperia_contracts").select("id", { count: "exact", head: true }).eq("status", "requested"),
   ]);
 
   const vpnIds = [...new Set((vpnActiveRows.data || []).map((r) => String(r.driver_id)).filter(Boolean))];
@@ -210,6 +215,8 @@ async function counts(sb: SupabaseClient, parkId: string): Promise<Counts> {
     tg_linked,
     regs_new,
     regs_existing,
+    contracts_issued: contractsIssued.count ?? 0,
+    contracts_requested: contractsRequested.count ?? 0,
   };
 }
 
@@ -362,8 +369,8 @@ function homeHeaderStats(c: Counts, staff: Staff): string[] {
     if (keys.length >= 4) break;
     if (n > 0) keys.push(label);
   }
-  if (keys.length < 3 || (keys.length < 4 && !keys.some((k) => k.startsWith("🕐")))) {
-    keys.push(`🕐 <b>${c.shifts_active}</b>`);
+  if (keys.length < 4) {
+    keys.push(`📲 <b>${c.regs_new + c.regs_existing}</b>`);
   }
   return [
     `🛠 <b>Админ</b> · ${role}`,
@@ -417,6 +424,8 @@ export async function staffSection(
       [c.regs_new, `📲 Новые через бота (${c.regs_new})`, "SRN|0"],
       [c.regs_existing, `✅ Уже в парке (${c.regs_existing})`, "SRE|0"],
       [c.vpn_disabled, `🔐 VPN проблемы (${c.vpn_disabled})`, "SV|0"],
+      [c.contracts_issued, `📄 К подписи (${c.contracts_issued})`, "SC|0"],
+      [c.contracts_requested, `📄 Анкета договора (${c.contracts_requested})`, "SCR|0"],
     ];
     let shown = 0;
     for (const [n, label, data] of queueBtns) {
@@ -432,14 +441,16 @@ export async function staffSection(
   if (section === "d") {
     const text = [
       "🚕 <b>Водители</b>",
-      `CRM: <b>${c.drivers_total}</b> · на линии <b>${c.drivers_working}</b> · смены бота <b>${c.shifts_active}</b>`,
+      `CRM: <b>${c.drivers_total}</b> · на линии <b>${c.drivers_working}</b>`,
+      `Через ТГ-бота: новые <b>${c.regs_new}</b> · действующие <b>${c.regs_existing}</b>`,
       "",
-      "Список, live, смены и тарифы.",
+      "Список, кто на линии, кто на смене в Яндексе и кто зашёл через бота.",
     ].join("\n");
     const kb: Btn[][] = [
       [btn(`🚕 Все (${c.drivers_total})`, "SD|0")],
       [btn(`🟢 На линии live (${c.drivers_working})`, "SW|0")],
-      [btn(`🕐 Смены бота (${c.shifts_active})`, "SH|0")],
+      [btn("🕐 На смене в Яндексе", "SH|0")],
+      [btn(`📲 Через ТГ-бота (${c.regs_new + c.regs_existing})`, "STG")],
       [btn("📊 Тарифы / условия", "SF")],
       [backHome],
     ];
@@ -657,7 +668,7 @@ export async function staffDriversPage(
   const lines = [
     `🚕 <b>Водители парка</b> · стр. ${page + 1}`,
     `Всего <b>${c.drivers_total}</b> · активных <b>${c.drivers_active}</b> · увол. <b>${c.drivers_fired}</b>`,
-    `online <b>${c.drivers_working}</b> · TG <b>${c.tg_linked}</b> · VPN on <b>${c.vpn_active}</b> · смены <b>${c.shifts_active}</b>`,
+    `online <b>${c.drivers_working}</b> · TG <b>${c.tg_linked}</b> · VPN on <b>${c.vpn_active}</b> · через бота <b>${c.regs_new + c.regs_existing}</b>`,
     "",
   ];
   const kb: Btn[][] = [
@@ -843,11 +854,11 @@ export async function staffBotRegsPage(
   const totalPages = Math.max(1, Math.ceil(total / PAGE) || 1);
 
   const title = path === "new"
-    ? "📲 Новые через бота"
-    : "✅ Уже в парке, зашли в бот";
+    ? "🆕 Новые, подключённые через ТГ-бота"
+    : "✅ Действующие, зашли в ТГ-бот";
   const hint = path === "new"
-    ? "Водители, прошедшие «🆕 Новый водитель» (path=new)."
-    : "Уже работали в парке и открыли кабинет через «✅ Уже работаю» (path=existing). Без платы 3000 ₽.";
+    ? "Прошли «🆕 Новый водитель» и привязали Telegram."
+    : "Уже работали в парке и зашли через «✅ Уже работаю».";
 
   const lines = [
     `<b>${title}</b>`,
@@ -875,10 +886,10 @@ export async function staffBotRegsPage(
   if (from + PAGE < total) nav.push(btn("➡️", `${cbPrefix}|${safePage + 1}`));
   if (nav.length) kb.push(nav);
   kb.push([
-    btn("📲 Новые", "SRN|0"),
-    btn("✅ Existing", "SRE|0"),
+    btn("🆕 Новые", "SRN|0"),
+    btn("✅ Действующие", "SRE|0"),
   ]);
-  kb.push([staffSectionBack("q")]);
+  kb.push([btn("⬅️ Через ТГ-бота", "STG"), staffSectionBack("q")]);
   return [lines.join("\n"), kb];
 }
 
@@ -1132,64 +1143,100 @@ export async function staffVpnPage(
   return [lines.join("\n"), kb];
 }
 
-export async function staffShiftsPage(
+export type FleetOnShiftRow = {
+  id: string;
+  last_name: string | null;
+  first_name: string | null;
+  middle_name: string | null;
+  phone: string | null;
+  work_status: string | null;
+  current_status: string | null;
+  rule_name: string;
+};
+
+/** Кто на условии «смена» в Fleet прямо сейчас, не только оплатившие смену в боте. */
+export async function staffFleetShiftsPage(
   sb: SupabaseClient,
-  parkId: string,
   page: number,
+  rows: FleetOnShiftRow[],
+  meta: { fetchedAt: string; ruleCount: number; scanned: number },
 ): Promise<[string, Btn[][]]> {
-  const from = page * PAGE;
-  const { data, count } = await sb.from("shifts")
-    .select("id, driver_id, price, started_at, min_end_at, status, charge_count, next_charge_at", { count: "exact" })
-    .eq("park_id", parkId)
-    .eq("status", "active")
-    .order("started_at", { ascending: false })
-    .range(from, from + PAGE - 1);
-  const total = count ?? 0;
+  const safePage = Math.max(0, Math.floor(page) || 0);
+  const onlineFirst = [...rows].sort((a, b) => {
+    const oa = isFleetOnline(a.current_status) ? 0 : 1;
+    const ob = isFleetOnline(b.current_status) ? 0 : 1;
+    if (oa !== ob) return oa - ob;
+    const na = [a.last_name, a.first_name].filter(Boolean).join(" ");
+    const nb = [b.last_name, b.first_name].filter(Boolean).join(" ");
+    return na.localeCompare(nb, "ru");
+  });
+  const total = onlineFirst.length;
+  const from = safePage * PAGE;
+  const slice = onlineFirst.slice(from, from + PAGE);
+  const when = meta.fetchedAt ? fmt(meta.fetchedAt) : "";
   const lines = [
-    `🕐 <b>Активные смены бота</b> · стр. ${page + 1}`,
-    `Всего с включённой сменой: <b>${total}</b>`,
-    "Водители, которые оплатили и включили смену в боте.",
-    "Статусы Fleet — после «🔄 Синк» или точечного обновления.",
+    `🕐 <b>На смене в Яндексе</b> · стр. ${safePage + 1}`,
+    `Сейчас на условии «смена»: <b>${total}</b>`,
+    "Live Fleet: название work rule содержит «смена».",
+    "Это не фильтр «смены бота» — в списке все такие водители парка, не только оплатившие смену в боте.",
+    `Источник: Fleet${when ? ` · ${when}` : ""} · условий ${meta.ruleCount} · профилей ${meta.scanned}.`,
     "",
   ];
   const kb: Btn[][] = [
-    [btn("🔄 Обновить статусы этих смен", "SHRF")],
+    [btn("🔄 Обновить из Fleet", "SH|0")],
     [btn("🟢 На линии live", "SW|0")],
   ];
-  if (!data?.length) {
-    lines.push("Список пуст — никто не включил смену через бота.");
+  if (!meta.ruleCount) {
+    lines.push("В Fleet нет условий работы со словом «смена» в названии.");
+  } else if (!slice.length) {
+    lines.push("Сейчас никого на условии «смена» (уволенные не показаны).");
   } else {
-    const ids = data.map((r) => r.driver_id);
-    const { data: drivers } = await sb.from("drivers")
-      .select("id, last_name, first_name, middle_name, phone, current_status, work_status")
-      .in("id", ids);
-    const byId = new Map((drivers || []).map((d) => [d.id, d]));
-    for (const row of data) {
-      const d = byId.get(row.driver_id);
-      const name = d
-        ? [d.last_name, d.first_name, d.middle_name].filter(Boolean).join(" ") || "без имени"
-        : await driverLabel(sb, row.driver_id);
-      const canEnd = Date.now() >= Date.parse(row.min_end_at);
-      const fleetSt = d?.current_status || "—";
-      const online = FLEET_ONLINE.includes(fleetSt as typeof FLEET_ONLINE[number]) ? "🟢" : "⚫";
-      const charged = Math.min(6, Math.max(0, Number(row.charge_count || 0)));
-      lines.push(`• ${online} ${esc(name)} · ${esc(d?.phone || "—")}`);
+    const ids = slice.map((r) => r.id);
+    const { data: botShifts } = await sb.from("shifts")
+      .select("id, driver_id, min_end_at, price")
+      .eq("status", "active")
+      .in("driver_id", ids);
+    const botByDriver = new Map((botShifts || []).map((s) => [String(s.driver_id), s]));
+    for (const row of slice) {
+      const name = [row.last_name, row.first_name, row.middle_name].filter(Boolean).join(" ") || "без имени";
+      const online = isFleetOnline(row.current_status) ? "🟢" : "⚫";
       lines.push(
-        `  смена ${Math.round(Number(row.price))} ₽/день · с ${fmt(row.started_at)}` +
-          ` · оплачено ${charged}/6` +
-          (row.next_charge_at ? ` · след. ${fmt(row.next_charge_at)}` : "") +
-          ` · Fleet: <b>${esc(fleetSt)}</b>`,
+        `• ${online} ${esc(name)} · ${esc(row.phone || "—")}`,
       );
-      kb.push([btn(`ℹ️ ${String(name).slice(0, 28)}`, `SDI|${row.driver_id}`)]);
-      if (canEnd) kb.push([btn(`⛔ Снять · ${String(name).slice(0, 20)}`, `SHE|${row.id}`)]);
+      lines.push(
+        `  ${esc(row.rule_name)} · Fleet: <b>${esc(row.current_status || "offline")}</b>` +
+          ` · ${esc(row.work_status || "—")}`,
+      );
+      const bot = botByDriver.get(row.id);
+      if (bot) lines.push(`  в боте смена тоже включена · ${Math.round(Number(bot.price || 0))} ₽/день`);
+      kb.push([btn(`ℹ️ ${String(name).slice(0, 28)}`, `SDI|${row.id}`)]);
+      if (bot && Date.now() >= Date.parse(String(bot.min_end_at || ""))) {
+        kb.push([btn(`⛔ Снять смену бота · ${String(name).slice(0, 16)}`, `SHE|${bot.id}`)]);
+      }
     }
   }
   const nav: Btn[] = [];
-  if (page > 0) nav.push(btn("⬅️", `SH|${page - 1}`));
-  if (from + PAGE < total) nav.push(btn("➡️", `SH|${page + 1}`));
+  if (safePage > 0) nav.push(btn("⬅️", `SH|${safePage - 1}`));
+  if (from + PAGE < total) nav.push(btn("➡️", `SH|${safePage + 1}`));
   if (nav.length) kb.push(nav);
   kb.push([staffSectionBack("d")]);
   return [lines.join("\n"), kb];
+}
+
+export async function staffTgDriversHome(sb: SupabaseClient, parkId: string): Promise<[string, Btn[][]]> {
+  const c = await counts(sb, parkId);
+  const lines = [
+    "📲 <b>Водители, подключённые через ТГ-бота</b>",
+    `Новые: <b>${c.regs_new}</b> · действующие: <b>${c.regs_existing}</b>`,
+    "",
+    "Новые прошли «🆕 Новый водитель» и привязали Telegram.",
+    "Действующие уже были в парке и зашли через «✅ Уже работаю».",
+  ];
+  return [lines.join("\n"), [
+    [btn(`🆕 Новые (${c.regs_new})`, "SRN|0")],
+    [btn(`✅ Действующие (${c.regs_existing})`, "SRE|0")],
+    [staffSectionBack("d")],
+  ]];
 }
 
 /**
@@ -1242,7 +1289,7 @@ export async function staffWorkingPage(
   const kb: Btn[][] = [
     [btn("🔄 Live из Fleet", "SWL|0")],
     [btn("🔄 Полный синк водителей", "SSY")],
-    [btn("🕐 Смены бота", "SH|0")],
+    [btn("🕐 На смене в Яндексе", "SH|0")],
   ];
   if (!pageRows.length) {
     lines.push(
@@ -1494,4 +1541,103 @@ export async function removeStaffMember(
   const { error } = await sb.from("imperia_staff").update({ active: false }).eq("id", staffId);
   if (error) return { ok: false, error: error.message };
   return { ok: true };
+}
+
+export async function staffContractsPage(
+  sb: SupabaseClient,
+  status: "issued" | "requested",
+  page: number,
+): Promise<[string, Btn[][]]> {
+  const from = page * PAGE;
+  const { data, count } = await sb.from("imperia_contracts")
+    .select("id, driver_id, full_name, status, issued_at, requested_at", { count: "exact" })
+    .eq("status", status)
+    .order(status === "issued" ? "issued_at" : "requested_at", { ascending: false })
+    .range(from, from + PAGE - 1);
+  const total = count ?? 0;
+  const title = status === "issued"
+    ? "Договоры на подписи"
+    : "Анкеты договора";
+  if (!data?.length) {
+    return [`📄 <b>${title}</b>\n\nСписок пуст.`, [[staffSectionBack("q")]]];
+  }
+  const lines = [
+    `📄 <b>${title}</b> · стр. ${page + 1}`,
+    status === "issued"
+      ? "Подпишите PDF и загрузите файл — водитель получит его только после загрузки."
+      : "Анкета ещё не дошла до файла.",
+    "",
+  ];
+  const kb: Btn[][] = [];
+  for (const row of data) {
+    const label = row.full_name || await driverLabel(sb, row.driver_id);
+    lines.push(`• ${esc(label)}`);
+    kb.push([btn(`ℹ️ ${String(label).slice(0, 28)}`, `SCI|${row.driver_id}`)]);
+    if (status === "issued") {
+      kb.push([btn(`📤 Загрузить · ${String(label).slice(0, 18)}`, `SCU|${row.driver_id}`)]);
+    }
+  }
+  const nav: Btn[] = [];
+  const prefix = status === "issued" ? "SC" : "SCR";
+  if (page > 0) nav.push(btn("⬅️", `${prefix}|${page - 1}`));
+  if (from + PAGE < total) nav.push(btn("➡️", `${prefix}|${page + 1}`));
+  if (nav.length) kb.push(nav);
+  kb.push([staffSectionBack("q")]);
+  return [lines.join("\n"), kb];
+}
+
+export async function markContractSignedWithFile(
+  sb: SupabaseClient,
+  driverId: string,
+  fileId: string,
+  fileName: string | null,
+  staffTelegramId: number,
+): Promise<{ ok: boolean; name?: string; telegramId?: number; error?: string }> {
+  const { data: before } = await sb.from("imperia_contracts")
+    .select("full_name, status, telegram_id")
+    .eq("driver_id", driverId).maybeSingle();
+  if (!before) return { ok: false, error: "Договор не найден" };
+  if (before.status === "signed") return { ok: false, error: "Уже подписан" };
+  if (!fileId) return { ok: false, error: "Нет файла" };
+  const { error } = await sb.from("imperia_contracts").update({
+    status: "signed",
+    signed_at: new Date().toISOString(),
+    signed_file_id: fileId,
+    signed_file_name: fileName,
+    signed_by_telegram_id: staffTelegramId,
+  }).eq("driver_id", driverId).in("status", ["requested", "issued"]);
+  if (error) return { ok: false, error: error.message };
+  return {
+    ok: true,
+    name: before.full_name || undefined,
+    telegramId: before.telegram_id ? Number(before.telegram_id) : undefined,
+  };
+}
+
+export async function contractInfo(
+  sb: SupabaseClient,
+  driverId: string,
+): Promise<[string, Btn[][]]> {
+  const { data } = await sb.from("imperia_contracts").select("*").eq("driver_id", driverId).maybeSingle();
+  if (!data) return ["Договор не найден.", [[btn("⬅️", "SC|0")]]];
+  const text = [
+    `📄 <b>${esc(data.full_name || await driverLabel(sb, driverId))}</b>`,
+    `Статус: <b>${esc(data.status)}</b>`,
+    `Работодатель: ООО «БЕКЕТ»`,
+    data.citizenship ? `Гражданство: ${esc(data.citizenship)}` : "",
+    data.passport_number ? `Паспорт: ${esc(data.passport_number)}` : "",
+    data.address ? `Адрес: ${esc(data.address)}` : "",
+    "",
+    data.status === "issued"
+      ? "Черновик у сотрудников. Загрузите подписанный файл — его получит водитель."
+      : data.status === "signed"
+      ? `Подписан${data.signed_file_name ? `: ${esc(data.signed_file_name)}` : ""}.`
+      : "Анкета ещё заполняется.",
+  ].filter(Boolean).join("\n");
+  const kb: Btn[][] = [];
+  if (data.status === "issued" || data.status === "requested") {
+    kb.push([btn("📤 Загрузить подписанный файл", `SCU|${driverId}`)]);
+  }
+  kb.push([btn("⬅️ К списку", data.status === "issued" ? "SC|0" : "SCR|0")]);
+  return [text, kb];
 }
