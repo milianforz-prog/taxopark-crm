@@ -4880,159 +4880,195 @@ async function processShiftBilling(p: Park): Promise<{ charged: number; ended: n
   return { charged, ended, skipped };
 }
 
-// ---------- 3% и разовое 1500 ₽ в 08:00 МСК 10 декабря 2026 ----------
-// Fleet не умеет отложить списание и смену work_rule. Задача cron вызывает это
-// только в окне 05:00–07:00 UTC. Раньше функция ничего не пишет в Fleet.
+// ---------- 6/8 смена → 3% и 1500 ₽ в 08:00 МСК 10 декабря 2026 ----------
+// Только парк Маша Босс. Fleet не принимает время, поэтому cron вызывает это
+// не раньше 2026-12-10 05:00 UTC (08:00 МСК) и не позже 08:00 UTC.
 
 const MB_PARK_ONLY = "42d1e30f-0b0b-48f5-9135-ec4a825a22b4";
-const DEFERRED_OP = "percent3_charge1500_20261210";
+const DEFERRED_OP = "shift68_to3_charge1500_20261210";
 const DEFERRED_START_MS = Date.parse("2026-12-10T05:00:00.000Z");
-const DEFERRED_END_MS = Date.parse("2026-12-10T07:00:00.000Z");
-const DEFERRED_PERCENT = 3;
+const DEFERRED_END_MS = Date.parse("2026-12-10T08:00:00.000Z");
 const DEFERRED_AMOUNT = 1500;
-const DEFERRED_BATCH = 20;
+const DEFERRED_BATCH = 12;
 const DEFERRED_MAX_ATTEMPTS = 3;
+const DEFERRED_SEED_ID = "__seed__";
 
-async function seedDeferredOps(parkId: string) {
-  const page = 1000;
-  for (let from = 0; ; from += page) {
-    const { data, error } = await sb.from("drivers")
-      .select("id")
-      .eq("park_id", parkId)
-      .or("work_status.is.null,work_status.neq.fired")
-      .range(from, from + page - 1);
-    if (error) throw new Error(error.message);
-    const rows = data ?? [];
-    if (!rows.length) break;
-    const { error: upErr } = await sb.from("mb_deferred_fleet_ops").upsert(
-      rows.map((r) => ({ op: DEFERRED_OP, driver_id: r.id, park_id: parkId })),
-      { onConflict: "op,driver_id", ignoreDuplicates: true },
-    );
-    if (upErr) throw new Error(upErr.message);
-    if (rows.length < page) break;
-  }
+function shift68Kind(name: string): "from6" | "from8" | "already3" | null {
+  const pct = parseWorkRulePercent(name);
+  const shift = /смена/i.test(name);
+  if (shift && pct === 6) return "from6";
+  if (shift && pct === 8) return "from8";
+  if (!shift && pct === 3) return "already3";
+  return null;
 }
 
-async function countDeferredPending(): Promise<number> {
-  const { count, error } = await sb.from("mb_deferred_fleet_ops")
+async function listIdsOnRule(p: Park, ruleId: string): Promise<string[]> {
+  const ids: string[] = [];
+  let offset = 0;
+  for (;;) {
+    const resp = await fleet(p, "/v1/parks/driver-profiles/list", {
+      query: {
+        park: {
+          id: p.fleet_park_id,
+          driver_profile: { work_rule_id: [ruleId] },
+        },
+      },
+      fields: { driver_profile: ["id"] },
+      limit: 1000,
+      offset,
+    });
+    const page = resp.driver_profiles ?? [];
+    for (const item of page) {
+      const id = String(item?.driver_profile?.id || "");
+      if (id) ids.push(id);
+    }
+    const total = Number(resp.total ?? 0);
+    offset += page.length;
+    if (!page.length || offset >= total) break;
+  }
+  return ids;
+}
+
+async function seedShift68(p: Park) {
+  const { data: seeded, error: seedErr } = await sb.from("mb_deferred_fleet_ops")
+    .select("driver_id")
+    .eq("op", DEFERRED_OP)
+    .eq("park_id", p.id)
+    .eq("driver_id", DEFERRED_SEED_ID)
+    .maybeSingle();
+  if (seedErr) throw new Error(seedErr.message);
+  if (seeded) return;
+
+  const rules = await listWorkRules(p);
+  const byDriver = new Map<string, "from6" | "from8" | "already3">();
+  for (const rule of rules) {
+    const kind = shift68Kind(String(rule.name || ""));
+    if (!kind || !rule.id) continue;
+    const ids = await listIdsOnRule(p, String(rule.id));
+    for (const id of ids) {
+      const prev = byDriver.get(id);
+      if (prev === "from6" || prev === "from8") continue;
+      byDriver.set(id, kind);
+    }
+  }
+  const rows = [...byDriver.entries()].map(([driver_id, source]) => ({
+    op: DEFERRED_OP,
+    driver_id,
+    park_id: p.id,
+    source,
+    percent_ok: source === "already3",
+    charge_ok: false,
+    attempts: 0,
+  }));
+  for (let i = 0; i < rows.length; i += 400) {
+    const { error } = await sb.from("mb_deferred_fleet_ops").upsert(rows.slice(i, i + 400), {
+      onConflict: "op,driver_id",
+      ignoreDuplicates: true,
+    });
+    if (error) throw new Error(error.message);
+  }
+  const { error: markErr } = await sb.from("mb_deferred_fleet_ops").upsert({
+    op: DEFERRED_OP,
+    driver_id: DEFERRED_SEED_ID,
+    park_id: p.id,
+    source: "seed",
+    percent_ok: true,
+    charge_ok: true,
+    attempts: 0,
+  }, { onConflict: "op,driver_id" });
+  if (markErr) throw new Error(markErr.message);
+}
+
+async function countShift68(
+  source: string[] | null,
+  extra: { percentOk?: boolean; chargeOk?: boolean; pendingAttempts?: boolean },
+): Promise<number> {
+  let q = sb.from("mb_deferred_fleet_ops")
     .select("driver_id", { count: "exact", head: true })
     .eq("op", DEFERRED_OP)
     .eq("park_id", MB_PARK_ONLY)
-    .lt("attempts", DEFERRED_MAX_ATTEMPTS)
-    .or("percent_ok.eq.false,charge_ok.eq.false");
+    .neq("driver_id", DEFERRED_SEED_ID);
+  if (source) q = q.in("source", source);
+  if (extra.percentOk != null) q = q.eq("percent_ok", extra.percentOk);
+  if (extra.chargeOk != null) q = q.eq("charge_ok", extra.chargeOk);
+  if (extra.pendingAttempts) q = q.lt("attempts", DEFERRED_MAX_ATTEMPTS);
+  const { count, error } = await q;
   if (error) throw new Error(error.message);
   return count ?? 0;
 }
 
-/** Остановлено до выполнения: 3% и 1500 ₽ не ставим. */
-async function processDeferredPercent3Charge(_p: Park) {
-  return {
-    ok: true,
-    skipped: "cancelled",
-    percent_set: 0,
-    charged: 0,
-    errors: 0,
-  };
-}
-
-/** Условие 3% (не «смена») и разовое списание 1500 ₽, как в Интерсити 2. */
-async function _processDeferredPercent3Charge_disabled(p: Park) {
-  if (p.id !== MB_PARK_ONLY) throw new Error("wrong park");
+/** Сначала 6/8 смена → 3%, затем 1500 ₽ всем, кто на 3%. До 08:00 МСК — пустой выход. */
+async function processDeferredPercent3Charge(p: Park) {
+  if (p.id !== MB_PARK_ONLY) {
+    return { ok: false, skipped: "wrong_park", switched: 0, charged: 0, errors: 0 };
+  }
   const now = Date.now();
-  const queued = await (async () => {
-    const { count, error } = await sb.from("mb_deferred_fleet_ops")
-      .select("driver_id", { count: "exact", head: true })
-      .eq("op", DEFERRED_OP)
-      .eq("park_id", MB_PARK_ONLY);
-    if (error) throw new Error(error.message);
-    return count ?? 0;
-  })();
   if (now < DEFERRED_START_MS || now >= DEFERRED_END_MS) {
     return {
       ok: true,
       skipped: now < DEFERRED_START_MS ? "before_0800_msk" : "after_window",
       at: "2026-12-10T08:00:00+03:00",
-      queued,
-      percent_set: 0,
+      switched: 0,
       charged: 0,
       errors: 0,
     };
   }
 
-  await seedDeferredOps(p.id);
-  const { data: pending, error: pendErr } = await sb.from("mb_deferred_fleet_ops")
-    .select("driver_id, percent_ok, charge_ok, attempts")
+  await seedShift68(p);
+  const switchesLeft = await countShift68(["from6", "from8"], {
+    percentOk: false,
+    pendingAttempts: true,
+  });
+  const switching = switchesLeft > 0;
+  let q = sb.from("mb_deferred_fleet_ops")
+    .select("driver_id, source, percent_ok, charge_ok, attempts")
     .eq("op", DEFERRED_OP)
     .eq("park_id", MB_PARK_ONLY)
+    .neq("driver_id", DEFERRED_SEED_ID)
     .lt("attempts", DEFERRED_MAX_ATTEMPTS)
-    .or("percent_ok.eq.false,charge_ok.eq.false")
     .limit(DEFERRED_BATCH);
+  q = switching
+    ? q.in("source", ["from6", "from8"]).eq("percent_ok", false)
+    : q.eq("charge_ok", false).or("source.eq.already3,percent_ok.eq.true");
+  const { data: pending, error: pendErr } = await q;
   if (pendErr) throw new Error(pendErr.message);
-  const batch = pending ?? [];
-  const ids = batch.map((r) => String(r.driver_id));
-  const balances = new Map<string, number>();
-  const statuses = new Map<string, string | null>();
-  if (ids.length) {
-    const { data: drivers, error: dErr } = await sb.from("drivers")
-      .select("id, balance, work_status")
-      .in("id", ids);
-    if (dErr) throw new Error(dErr.message);
-    for (const d of drivers ?? []) {
-      balances.set(String(d.id), Number(d.balance) || 0);
-      statuses.set(String(d.id), d.work_status ?? null);
-    }
-  }
 
-  let percentSet = 0;
+  let switched = 0;
   let charged = 0;
   let errors = 0;
-  const desc = `Разовое списание ${DEFERRED_PERCENT}% (бот Маша Босс), ${DEFERRED_AMOUNT.toFixed(2)} ₽`;
+  const desc = `Разовое списание 3% (бот Маша Босс), ${DEFERRED_AMOUNT.toFixed(2)} ₽`;
 
-  for (const row of batch) {
+  for (const row of pending ?? []) {
     const driverId = String(row.driver_id);
+    const source = String(row.source || "");
     let percentOk = !!row.percent_ok;
     let chargeOk = !!row.charge_ok;
     let attempts = Number(row.attempts) || 0;
     let lastError: string | null = null;
-    if (statuses.get(driverId) === "fired") {
-      attempts = DEFERRED_MAX_ATTEMPTS;
-      lastError = "fired";
-    } else try {
-      if (!percentOk) {
-        await setDriverWorkPercent(sb, p, driverId, DEFERRED_PERCENT, { preferShift: false });
+    try {
+      if (!percentOk && (source === "from6" || source === "from8")) {
+        await setDriverWorkPercent(sb, p, driverId, 3, { preferShift: false });
         percentOk = true;
-        percentSet++;
+        switched++;
+        attempts = 0;
       }
-      if (!chargeOk) {
-        const idem = fleetIdempotencyToken(`mb3c20261210${driverId}`);
+      if (!switching && percentOk && !chargeOk) {
+        const idem = fleetIdempotencyToken(`mb68150020261210${driverId}`);
         await chargeDriver(p, { id: driverId } as Driver, DEFERRED_AMOUNT, desc, idem);
         chargeOk = true;
         charged++;
-        const balance = balances.get(driverId);
-        if (balance != null) {
-          await sb.from("drivers").update({
-            balance: balance - DEFERRED_AMOUNT,
-          }).eq("id", driverId);
-        }
       }
     } catch (e) {
       const msg = String(e?.message || e).replace(/^Error:\s*/, "").slice(0, 200);
       lastError = msg;
       errors++;
-      console.error("deferred percent3:", driverId.slice(0, 8), msg.slice(0, 160));
+      attempts += 1;
+      console.error("shift68:", source, driverId.slice(0, 8), msg.slice(0, 160));
       if (/нет условия работы/i.test(msg)) {
-        return {
-          ok: false,
-          stopped: "no_3_percent_rule",
-          at: "2026-12-10T08:00:00+03:00",
-          queued,
-          percent_set: percentSet,
-          charged,
-          errors,
-        };
+        return { ok: false, stopped: "no_3_percent_rule", switched, charged, errors };
       }
     }
-    attempts += 1;
+    if (!lastError && percentOk && !chargeOk && switching) attempts = 0;
     const { error: updErr } = await sb.from("mb_deferred_fleet_ops").update({
       percent_ok: percentOk,
       charge_ok: chargeOk,
@@ -5040,27 +5076,40 @@ async function _processDeferredPercent3Charge_disabled(p: Park) {
       last_error: lastError,
       updated_at: new Date().toISOString(),
     }).eq("op", DEFERRED_OP).eq("driver_id", driverId);
-    if (updErr) console.error("deferred row:", driverId.slice(0, 8), updErr.message);
+    if (updErr) console.error("shift68 row:", driverId.slice(0, 8), updErr.message);
   }
 
-  const left = await countDeferredPending();
-  if (left === 0) {
-    const { error: unschedErr } = await sb.rpc("mb_unschedule_percent3_charge");
-    if (unschedErr) console.error("unschedule percent3:", unschedErr.message);
+  const leftSwitch = await countShift68(["from6", "from8"], {
+    percentOk: false,
+    pendingAttempts: true,
+  });
+  const { count: leftCharge, error: leftErr } = await sb.from("mb_deferred_fleet_ops")
+    .select("driver_id", { count: "exact", head: true })
+    .eq("op", DEFERRED_OP)
+    .eq("park_id", MB_PARK_ONLY)
+    .neq("driver_id", DEFERRED_SEED_ID)
+    .eq("charge_ok", false)
+    .lt("attempts", DEFERRED_MAX_ATTEMPTS)
+    .or("source.eq.already3,percent_ok.eq.true");
+  if (leftErr) throw new Error(leftErr.message);
+  if (leftSwitch === 0 && (leftCharge ?? 0) === 0) {
+    const { error: unschedErr } = await sb.rpc("mb_unschedule_shift68_to3");
+    if (unschedErr) console.error("unschedule shift68:", unschedErr.message);
   }
   console.log(
-    `deferred percent3: set=${percentSet} charged=${charged} errors=${errors} left=${left}`,
+    `shift68: switched=${switched} charged=${charged} errors=${errors} leftSwitch=${leftSwitch} leftCharge=${leftCharge ?? 0}`,
   );
   return {
     ok: true,
     at: "2026-12-10T08:00:00+03:00",
-    queued,
-    percent_set: percentSet,
+    switched,
     charged,
     errors,
-    left,
+    left_switch: leftSwitch,
+    left_charge: leftCharge ?? 0,
   };
 }
+
 
 // ---------- HTTP ----------
 
