@@ -38,7 +38,7 @@ import {
   staffReportPeriodPage,
   staffReportsHome,
   staffSection,
-  staffFleetShiftsPage,
+  staffOnShiftPage,
   staffTgDriversHome,
   staffContractsPage,
   markContractSignedWithFile,
@@ -48,7 +48,6 @@ import {
   staffTeamPage,
   staffVpnPage,
   staffWorkingPage,
-  type FleetOnShiftRow,
   type StaffSection,
   type TariffRuleInfo,
   isFleetOnline,
@@ -119,7 +118,6 @@ import {
 import {
   formatImportReport,
   importActiveFleetShifts,
-  listShiftWorkRules,
   type ImportResult,
 } from "./import_shifts.ts";
 import { generateContractFiles } from "./contract/generate.ts";
@@ -1770,59 +1768,8 @@ async function refreshOnlineFromFleet(p: Park): Promise<OnlineLiveMeta> {
   };
 }
 
-/** Водители на условии работы со словом «смена», кроме уволенных. */
-async function fetchFleetOnShift(p: Park): Promise<{
-  rows: FleetOnShiftRow[];
-  ruleCount: number;
-  scanned: number;
-  fetchedAt: string;
-}> {
-  const rules = await listShiftWorkRules(p);
-  const byId = new Map(rules.map((r) => [r.id, r.name]));
-  const rows: FleetOnShiftRow[] = [];
-  let offset = 0;
-  let scanned = 0;
-  while (true) {
-    const resp = await fleet(p, "/v1/parks/driver-profiles/list", {
-      query: { park: { id: p.fleet_park_id } },
-      fields: {
-        driver_profile: [
-          "id", "first_name", "last_name", "middle_name", "phones",
-          "work_status", "work_rule_id",
-        ],
-        current_status: ["status"],
-      },
-      limit: 1000,
-      offset,
-    });
-    const page = resp.driver_profiles ?? [];
-    for (const item of page) {
-      const dp = item.driver_profile ?? {};
-      if (!dp.id) continue;
-      scanned += 1;
-      const rid = dp.work_rule_id ? String(dp.work_rule_id) : "";
-      if (!byId.has(rid)) continue;
-      if (String(dp.work_status || "") === "fired") continue;
-      rows.push({
-        id: String(dp.id),
-        last_name: dp.last_name ?? null,
-        first_name: dp.first_name ?? null,
-        middle_name: dp.middle_name ?? null,
-        phone: dp.phones?.[0] ?? null,
-        work_status: dp.work_status ?? null,
-        current_status: item.current_status?.status ?? null,
-        rule_name: byId.get(rid) || "смена",
-      });
-    }
-    offset += page.length;
-    if (!page.length || offset >= (resp.total ?? 0)) break;
-  }
-  return { rows, ruleCount: rules.length, scanned, fetchedAt: new Date().toISOString() };
-}
-
-async function showFleetShifts(chat: number, msgId: number, p: Park, page: number, prefix = "") {
-  const live = await fetchFleetOnShift(p);
-  const [text, kb] = await staffFleetShiftsPage(sb, page, live.rows, live);
+async function showOnShift(chat: number, msgId: number, parkId: string, page: number, prefix = "") {
+  const [text, kb] = await staffOnShiftPage(sb, parkId, page);
   return edit(chat, msgId, prefix ? `${prefix}\n\n${text}` : text, kb);
 }
 
@@ -3340,15 +3287,8 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
   }
   if (data.startsWith("SH|") || data === "SHRF") {
     const page = data === "SHRF" ? 0 : Number(data.split("|")[1] || 0);
-    await answer(cq.id, "Live Fleet…");
-    try {
-      return await showFleetShifts(chat, msgId, p, page);
-    } catch (e) {
-      console.error("fleet shifts:", e);
-      return edit(chat, msgId,
-        `⚠️ Не удалось прочитать смены из Fleet: ${esc(String(e).slice(0, 200))}`,
-        [[btn("🔄 Ещё раз", "SH|0")], [btn("⬅️ Водители", "SM|d")]]);
-    }
+    await answer(cq.id);
+    return showOnShift(chat, msgId, p.id, page);
   }
   if (data === "STG") {
     await answer(cq.id);
@@ -3409,18 +3349,13 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
       }
     }
     await answer(cq.id, "Смена снята");
-    try {
-      return await showFleetShifts(
-        chat,
-        msgId,
-        p,
-        0,
-        `✅ Смена бота снята. Условия водителя: <b>${SHIFT_OFF_PARK_PERCENT}%</b>.`,
-      );
-    } catch (e) {
-      console.error("fleet shifts after end:", e);
-      return send(chat, `✅ Смена бота снята. Список Fleet не обновился: ${esc(String(e).slice(0, 160))}`);
-    }
+    return showOnShift(
+      chat,
+      msgId,
+      p.id,
+      0,
+      `✅ Смена бота снята. Условия водителя: <b>${SHIFT_OFF_PARK_PERCENT}%</b>.`,
+    );
   }
   if (data === "SP") {
     await answer(cq.id);
