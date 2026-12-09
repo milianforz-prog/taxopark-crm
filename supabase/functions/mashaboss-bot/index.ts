@@ -4691,6 +4691,18 @@ function taskSecretOk(secret: string): boolean {
   return !!secret && (secret === billing || (!!webhook && secret === webhook));
 }
 
+/** Секрет cron лежит в private.settings, не в env функции. */
+async function dbBillingSecretOk(secret: string): Promise<boolean> {
+  if (!secret) return false;
+  const { data, error } = await sb.rpc("mb_bot_billing_secret");
+  if (error) return false;
+  const expected = String(data ?? "").trim();
+  if (!expected || expected.length !== secret.length) return false;
+  let diff = 0;
+  for (let i = 0; i < expected.length; i++) diff |= expected.charCodeAt(i) ^ secret.charCodeAt(i);
+  return diff === 0;
+}
+
 async function processShiftReport() {
   const p = await park();
   if (!p) throw new Error("no park");
@@ -4868,6 +4880,177 @@ async function processShiftBilling(p: Park): Promise<{ charged: number; ended: n
   return { charged, ended, skipped };
 }
 
+// ---------- 3% и разовое 1500 ₽ в 08:00 МСК 10 декабря 2026 ----------
+// Fleet не умеет отложить списание и смену work_rule. Задача cron вызывает это
+// только в окне 05:00–07:00 UTC. Раньше функция ничего не пишет в Fleet.
+
+const MB_PARK_ONLY = "42d1e30f-0b0b-48f5-9135-ec4a825a22b4";
+const DEFERRED_OP = "percent3_charge1500_20261210";
+const DEFERRED_START_MS = Date.parse("2026-12-10T05:00:00.000Z");
+const DEFERRED_END_MS = Date.parse("2026-12-10T07:00:00.000Z");
+const DEFERRED_PERCENT = 3;
+const DEFERRED_AMOUNT = 1500;
+const DEFERRED_BATCH = 20;
+const DEFERRED_MAX_ATTEMPTS = 3;
+
+async function seedDeferredOps(parkId: string) {
+  const page = 1000;
+  for (let from = 0; ; from += page) {
+    const { data, error } = await sb.from("drivers")
+      .select("id")
+      .eq("park_id", parkId)
+      .or("work_status.is.null,work_status.neq.fired")
+      .range(from, from + page - 1);
+    if (error) throw new Error(error.message);
+    const rows = data ?? [];
+    if (!rows.length) break;
+    const { error: upErr } = await sb.from("mb_deferred_fleet_ops").upsert(
+      rows.map((r) => ({ op: DEFERRED_OP, driver_id: r.id, park_id: parkId })),
+      { onConflict: "op,driver_id", ignoreDuplicates: true },
+    );
+    if (upErr) throw new Error(upErr.message);
+    if (rows.length < page) break;
+  }
+}
+
+async function countDeferredPending(): Promise<number> {
+  const { count, error } = await sb.from("mb_deferred_fleet_ops")
+    .select("driver_id", { count: "exact", head: true })
+    .eq("op", DEFERRED_OP)
+    .eq("park_id", MB_PARK_ONLY)
+    .lt("attempts", DEFERRED_MAX_ATTEMPTS)
+    .or("percent_ok.eq.false,charge_ok.eq.false");
+  if (error) throw new Error(error.message);
+  return count ?? 0;
+}
+
+/** Условие 3% (не «смена») и разовое списание 1500 ₽, как в Интерсити 2. */
+async function processDeferredPercent3Charge(p: Park) {
+  if (p.id !== MB_PARK_ONLY) throw new Error("wrong park");
+  const now = Date.now();
+  const queued = await (async () => {
+    const { count, error } = await sb.from("mb_deferred_fleet_ops")
+      .select("driver_id", { count: "exact", head: true })
+      .eq("op", DEFERRED_OP)
+      .eq("park_id", MB_PARK_ONLY);
+    if (error) throw new Error(error.message);
+    return count ?? 0;
+  })();
+  if (now < DEFERRED_START_MS || now >= DEFERRED_END_MS) {
+    return {
+      ok: true,
+      skipped: now < DEFERRED_START_MS ? "before_0800_msk" : "after_window",
+      at: "2026-12-10T08:00:00+03:00",
+      queued,
+      percent_set: 0,
+      charged: 0,
+      errors: 0,
+    };
+  }
+
+  await seedDeferredOps(p.id);
+  const { data: pending, error: pendErr } = await sb.from("mb_deferred_fleet_ops")
+    .select("driver_id, percent_ok, charge_ok, attempts")
+    .eq("op", DEFERRED_OP)
+    .eq("park_id", MB_PARK_ONLY)
+    .lt("attempts", DEFERRED_MAX_ATTEMPTS)
+    .or("percent_ok.eq.false,charge_ok.eq.false")
+    .limit(DEFERRED_BATCH);
+  if (pendErr) throw new Error(pendErr.message);
+  const batch = pending ?? [];
+  const ids = batch.map((r) => String(r.driver_id));
+  const balances = new Map<string, number>();
+  const statuses = new Map<string, string | null>();
+  if (ids.length) {
+    const { data: drivers, error: dErr } = await sb.from("drivers")
+      .select("id, balance, work_status")
+      .in("id", ids);
+    if (dErr) throw new Error(dErr.message);
+    for (const d of drivers ?? []) {
+      balances.set(String(d.id), Number(d.balance) || 0);
+      statuses.set(String(d.id), d.work_status ?? null);
+    }
+  }
+
+  let percentSet = 0;
+  let charged = 0;
+  let errors = 0;
+  const desc = `Разовое списание ${DEFERRED_PERCENT}% (бот Маша Босс), ${DEFERRED_AMOUNT.toFixed(2)} ₽`;
+
+  for (const row of batch) {
+    const driverId = String(row.driver_id);
+    let percentOk = !!row.percent_ok;
+    let chargeOk = !!row.charge_ok;
+    let attempts = Number(row.attempts) || 0;
+    let lastError: string | null = null;
+    if (statuses.get(driverId) === "fired") {
+      attempts = DEFERRED_MAX_ATTEMPTS;
+      lastError = "fired";
+    } else try {
+      if (!percentOk) {
+        await setDriverWorkPercent(sb, p, driverId, DEFERRED_PERCENT, { preferShift: false });
+        percentOk = true;
+        percentSet++;
+      }
+      if (!chargeOk) {
+        const idem = fleetIdempotencyToken(`mb3c20261210${driverId}`);
+        await chargeDriver(p, { id: driverId } as Driver, DEFERRED_AMOUNT, desc, idem);
+        chargeOk = true;
+        charged++;
+        const balance = balances.get(driverId);
+        if (balance != null) {
+          await sb.from("drivers").update({
+            balance: balance - DEFERRED_AMOUNT,
+          }).eq("id", driverId);
+        }
+      }
+    } catch (e) {
+      const msg = String(e?.message || e).replace(/^Error:\s*/, "").slice(0, 200);
+      lastError = msg;
+      errors++;
+      console.error("deferred percent3:", driverId.slice(0, 8), msg.slice(0, 160));
+      if (/нет условия работы/i.test(msg)) {
+        return {
+          ok: false,
+          stopped: "no_3_percent_rule",
+          at: "2026-12-10T08:00:00+03:00",
+          queued,
+          percent_set: percentSet,
+          charged,
+          errors,
+        };
+      }
+    }
+    attempts += 1;
+    const { error: updErr } = await sb.from("mb_deferred_fleet_ops").update({
+      percent_ok: percentOk,
+      charge_ok: chargeOk,
+      attempts,
+      last_error: lastError,
+      updated_at: new Date().toISOString(),
+    }).eq("op", DEFERRED_OP).eq("driver_id", driverId);
+    if (updErr) console.error("deferred row:", driverId.slice(0, 8), updErr.message);
+  }
+
+  const left = await countDeferredPending();
+  if (left === 0) {
+    const { error: unschedErr } = await sb.rpc("mb_unschedule_percent3_charge");
+    if (unschedErr) console.error("unschedule percent3:", unschedErr.message);
+  }
+  console.log(
+    `deferred percent3: set=${percentSet} charged=${charged} errors=${errors} left=${left}`,
+  );
+  return {
+    ok: true,
+    at: "2026-12-10T08:00:00+03:00",
+    queued,
+    percent_set: percentSet,
+    charged,
+    errors,
+    left,
+  };
+}
+
 // ---------- HTTP ----------
 
 Deno.serve(async (req) => {
@@ -4904,7 +5087,8 @@ Deno.serve(async (req) => {
   // Внутренние задачи (cron / ручной вызов).
   if (
     task === "vpn_billing" || task === "shift_report" || task === "shift_billing" ||
-    task === "import_active_shifts" || task === "referral_settle"
+    task === "import_active_shifts" || task === "referral_settle" ||
+    task === "percent3_charge1500"
   ) {
     try {
       await ensureBotSettings();
@@ -4912,7 +5096,10 @@ Deno.serve(async (req) => {
       return new Response("not configured", { status: 500 });
     }
     const secret = req.headers.get("x-mb-secret") || "";
-    if (!taskSecretOk(secret)) return new Response("forbidden", { status: 403 });
+    const allowed = taskSecretOk(secret) || (
+      task === "percent3_charge1500" && await dbBillingSecretOk(secret)
+    );
+    if (!allowed) return new Response("forbidden", { status: 403 });
     try {
       if (task === "vpn_billing") {
         const p = await park();
@@ -4933,6 +5120,14 @@ Deno.serve(async (req) => {
         if (!p) return new Response("no park", { status: 500 });
         const result = await processReferralSettle(p);
         return new Response(JSON.stringify({ ok: true, ...result }), {
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (task === "percent3_charge1500") {
+        const p = await park();
+        if (!p) return new Response("no park", { status: 500 });
+        const result = await processDeferredPercent3Charge(p);
+        return new Response(JSON.stringify(result), {
           headers: { "Content-Type": "application/json" },
         });
       }
