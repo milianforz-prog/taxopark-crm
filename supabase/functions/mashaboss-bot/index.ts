@@ -4560,11 +4560,26 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
     kb);
 }
 
+function envTrim(name: string): string {
+  return (Deno.env.get(name) || "").trim();
+}
+
 async function ensureBotSettings() {
   if (settings) return;
+  let token = "";
+  let webhookSecret = "";
   const { data, error } = await sb.rpc("mb_bot_settings").single();
-  if (error || !data) throw new Error("not configured");
-  settings = data as { token: string; webhook_secret: string };
+  if (!error && data) {
+    const row = data as { token?: string | null; webhook_secret?: string | null };
+    token = String(row.token ?? "").trim();
+    webhookSecret = String(row.webhook_secret ?? "").trim();
+  }
+  // В private.settings ключей может не быть: Алексей кладёт их в секреты функции.
+  // Фактические имена env: mashaboss_bot_token, mashaboss_bot_webhook_secret.
+  if (!token) token = envTrim("mashaboss_bot_token");
+  if (!webhookSecret) webhookSecret = envTrim("mashaboss_bot_webhook_secret");
+  if (!token || !webhookSecret) throw new Error("not configured");
+  settings = { token, webhook_secret: webhookSecret };
 }
 
 function taskSecretOk(secret: string): boolean {

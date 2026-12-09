@@ -62,8 +62,8 @@ Deep-link: `t.me/<bot>?start=ref_<code>`.
 
 | key | назначение |
 |-----|------------|
-| `mashaboss_bot_token` | токен бота от BotFather |
-| `mashaboss_bot_webhook_secret` | `secret_token` webhook и запасной секрет cron |
+| `mashaboss_bot_token` | токен бота от BotFather. Если ключа в таблице нет, бот читает секрет функции `mashaboss_bot_token` |
+| `mashaboss_bot_webhook_secret` | `secret_token` webhook и запасной секрет cron. Если ключа в таблице нет — секрет функции с тем же именем |
 | `mashaboss_billing_secret` | опционально, для `x-mb-secret` |
 | `mashaboss_bot_fn_url` | URL Edge Function после деплоя |
 | `mashaboss_park_id` | UUID парка, если имя не содержит «маша босс» |
@@ -79,6 +79,8 @@ Webhook Telegram: `https://<project>.supabase.co/functions/v1/mashaboss-bot`
 | переменная | назначение |
 |------------|------------|
 | `SUPABASE_URL` / `SUPABASE_SERVICE_ROLE_KEY` | как у других функций |
+| `mashaboss_bot_token` | токен BotFather, если его нет в `private.settings` |
+| `mashaboss_bot_webhook_secret` | webhook secret, если его нет в `private.settings` |
 | `MASHABOSS_BILLING_SECRET` | секрет cron, если не берётся из settings |
 | `MASHABOSS_VPN_REMARK_PREFIX` | префикс клиента VPN, по умолчанию `mashaboss` |
 | `VPN_PROVIDER` | `stub` или `hiddify` (общее имя с Интерсити 2) |
