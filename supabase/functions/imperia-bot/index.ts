@@ -392,6 +392,30 @@ async function park(): Promise<Park | null> {
       name = String(first.name || name);
     }
   }
+  // Секреты Fleet живут в окружении функции. Локальный parks.id нужен кабинету:
+  // без него openStaffHome пишет «парк не настроен» или считает по пустому uuid.
+  if (!id && fleetParkId) {
+    const { data: created } = await sb.from("parks").insert({
+      name: "Империя",
+      fleet_park_id: fleetParkId,
+      active: true,
+    }).select("id, name").maybeSingle();
+    if (created?.id) {
+      id = String(created.id);
+      name = String(created.name || name);
+    } else {
+      const { data: again } = await sb.from("parks")
+        .select("id, name")
+        .eq("fleet_park_id", fleetParkId)
+        .maybeSingle();
+      if (again?.id) {
+        id = String(again.id);
+        name = String(again.name || name);
+        await sb.from("parks").update({ active: true }).eq("id", id);
+      }
+    }
+  }
+  if (!id) return null;
   return { id, name, fleet_park_id: fleetParkId, client_id: clientId, api_key: apiKey };
 }
 
@@ -4529,6 +4553,27 @@ Deno.serve(async (req) => {
     const result = await registerTelegramWebhook();
     const status = result === "ok" ? 200 : result === "not configured" ? 500 : 502;
     return new Response(result === "ok" ? "ok" : result, { status });
+  }
+
+  // Только флаги: значения секретов и id парка не возвращаются.
+  if (task === "park_status") {
+    const env = !!(
+      envTrim("IMPERIA_FLEET_PARK_ID") &&
+      envTrim("IMPERIA_FLEET_CLIENT_ID") &&
+      envTrim("IMPERIA_FLEET_API_KEY")
+    );
+    let resolved = false;
+    let localId = false;
+    try {
+      const p = await park();
+      resolved = !!p?.fleet_park_id && !!p.client_id && !!p.api_key;
+      localId = /^[0-9a-f-]{36}$/i.test(p?.id || "");
+    } catch {
+      resolved = false;
+    }
+    return new Response(JSON.stringify({ env, resolved, local_id: localId }), {
+      headers: { "Content-Type": "application/json" },
+    });
   }
 
   // Внутренние задачи (cron / ручной вызов).
