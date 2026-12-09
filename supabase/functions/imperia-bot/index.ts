@@ -123,6 +123,7 @@ import {
   type ImportResult,
 } from "./import_shifts.ts";
 import { generateContractFiles } from "./contract/generate.ts";
+import { AVATAR_JPEG_B64 } from "./brand/avatar_b64.ts";
 import {
   defaultContractDates,
   EMPLOYER,
@@ -217,6 +218,72 @@ async function getBotUsername(): Promise<string | null> {
     console.error("getBotUsername:", e);
   }
   return null;
+}
+
+function avatarJpeg(): Uint8Array {
+  const bin = atob(AVATAR_JPEG_B64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+/** Имя, описание, команды и аватар. Токен не логируется. */
+async function applyBotBrand(): Promise<{
+  ok: boolean;
+  steps: Record<string, boolean>;
+  username: string | null;
+  title: string | null;
+  short: string | null;
+}> {
+  await ensureBotSettings();
+  const title = "Империя";
+  const short = "Таксопарк «Империя»: смена, кабинет, договор";
+  const description = [
+    "Таксопарк «Империя».",
+    "",
+    "Новый водитель или уже работаете в парке — нажмите /start.",
+    "Здесь заявка в парк, кабинет, смена, VPN и трудовой договор.",
+  ].join("\n");
+  const steps: Record<string, boolean> = {};
+  const nameRes = await tg("setMyName", { name: title });
+  steps.name = !!nameRes?.ok;
+  const shortRes = await tg("setMyShortDescription", { short_description: short });
+  steps.short = !!shortRes?.ok;
+  const descRes = await tg("setMyDescription", { description });
+  steps.description = !!descRes?.ok;
+  const cmdRes = await tg("setMyCommands", {
+    commands: [
+      { command: "start", description: "Главное меню" },
+      { command: "admin", description: "Кабинет сотрудника" },
+      { command: "contract", description: "Трудовой договор" },
+      { command: "vpn", description: "Получить VPN" },
+    ],
+  });
+  steps.commands = !!cmdRes?.ok;
+
+  const jpeg = avatarJpeg();
+  const form = new FormData();
+  form.append("photo", JSON.stringify({ type: "static", photo: "attach://avatar" }));
+  const part = jpeg.buffer.slice(jpeg.byteOffset, jpeg.byteOffset + jpeg.byteLength) as ArrayBuffer;
+  form.append("avatar", new Blob([part], { type: "image/jpeg" }), "avatar.jpg");
+  const photoRes = await fetch(`https://api.telegram.org/bot${settings!.token}/setMyProfilePhoto`, {
+    method: "POST",
+    body: form,
+  });
+  const photoJson = await photoRes.json();
+  if (!photoJson.ok) console.error("setMyProfilePhoto:", photoJson.description);
+  steps.photo = !!photoJson.ok;
+
+  const me = await tg("getMe", {});
+  const gotName = await tg("getMyName", {});
+  const gotShort = await tg("getMyShortDescription", {});
+  return {
+    ok: !!(steps.name && steps.short && steps.description && steps.photo && steps.commands),
+    steps,
+    username: me?.result?.username ? String(me.result.username) : null,
+    title: gotName?.result?.name ? String(gotName.result.name) : null,
+    short: gotShort?.result?.short_description ? String(gotShort.result.short_description) : null,
+  };
 }
 
 /** Достаёт referral из payload диалога / start-параметра. */
@@ -4884,6 +4951,21 @@ Deno.serve(async (req) => {
     const result = await registerTelegramWebhook();
     const status = result === "ok" ? 200 : result === "not configured" ? 500 : 502;
     return new Response(result === "ok" ? "ok" : result, { status });
+  }
+
+  if (task === "brand") {
+    try {
+      const result = await applyBotBrand();
+      return new Response(JSON.stringify(result), {
+        status: result.ok ? 200 : 502,
+        headers: { "Content-Type": "application/json" },
+      });
+    } catch (e) {
+      console.error("brand:", e);
+      const msg = String(e?.message || e);
+      const status = msg.includes("not configured") ? 500 : 502;
+      return new Response(status === 500 ? "not configured" : "brand failed", { status });
+    }
   }
 
   // Только флаги: значения секретов и id парка не возвращаются.
