@@ -211,6 +211,38 @@ export type ShiftRosterDriver = {
  * work_status working/not_working. Не путать со статусом «на линии».
  * Фильтр Fleet по work_rule_id, без выгрузки всего парка.
  */
+/** Счётчик экрана «Водители»: все на work rule «смена», без выгрузки профилей. */
+export async function countFleetShiftRoster(
+  fleetPost: (p: Park, path: string, body: unknown) => Promise<any>,
+  park: Park,
+): Promise<{ total: number; summary: string }> {
+  const rules = await listShiftWorkRules(park);
+  const parts: string[] = [];
+  let total = 0;
+  for (const rule of rules) {
+    const resp = await fleetPost(park, "/v1/parks/driver-profiles/list", {
+      query: {
+        park: {
+          id: park.fleet_park_id,
+          driver_profile: {
+            work_rule_id: [rule.id],
+            work_status: ["working", "not_working"],
+          },
+        },
+      },
+      fields: { driver_profile: ["id"] },
+      limit: 1,
+    });
+    const n = Number(resp.total ?? 0);
+    total += n;
+    if (n > 0) parts.push(`${rule.name}: ${n}`);
+  }
+  return {
+    total,
+    summary: parts.length ? parts.join(" · ") : "нет водителей на условиях «смена»",
+  };
+}
+
 export async function loadFleetShiftRoster(
   fleetPost: (p: Park, path: string, body: unknown) => Promise<any>,
   park: Park,

@@ -419,6 +419,7 @@ export async function staffSection(
   parkId: string,
   staff: Staff,
   section: StaffSection,
+  fleetShifts?: { total: number; summary: string } | null,
 ): Promise<[string, Btn[][]]> {
   if (section === "t") return staffTeamPage(sb, staff);
 
@@ -452,16 +453,21 @@ export async function staffSection(
   }
 
   if (section === "d") {
+    const shiftTotal = fleetShifts ? fleetShifts.total : c.shifts_active;
+    const shiftLine = fleetShifts
+      ? `смены <b>${shiftTotal}</b>`
+      : `смены бота <b>${c.shifts_active}</b>`;
     const text = [
       "🚕 <b>Водители</b>",
-      `CRM: <b>${c.drivers_total}</b> · на линии <b>${c.drivers_working}</b> · смены бота <b>${c.shifts_active}</b>`,
+      `CRM: <b>${c.drivers_total}</b> · на линии <b>${c.drivers_working}</b> · ${shiftLine}`,
+      fleetShifts ? fleetShifts.summary : "",
       "",
-      "«Подключённые смены» — условие Fleet со словом «смена», не статус на линии.",
-    ].join("\n");
+      "Смены — все водители на условии Fleet со словом «смена», не только строки бота.",
+    ].filter((line) => line !== undefined).join("\n");
     const kb: Btn[][] = [
       [btn(`🚕 Все (${c.drivers_total})`, "SD|0")],
       [btn(`🟢 На линии live (${c.drivers_working})`, "SW|0")],
-      [btn("🕐 Подключённые смены", "SH|0")],
+      [btn(`🕐 Смены парка (${shiftTotal})`, "SH|0")],
       [btn("📊 Тарифы / условия", "SF")],
       [backHome],
     ];
@@ -1364,9 +1370,9 @@ export async function staffShiftRosterPage(
     }
   }
   const lines = [
-    `🕐 <b>Подключённые смены</b> · стр. ${Math.max(0, page) + 1}`,
-    "Условие работы Fleet, в названии которого есть «смена».",
-    "Это не статус «на линии» (free / busy / in_order).",
+    `🕐 <b>Смены парка</b> · стр. ${Math.max(0, page) + 1}`,
+    "Все водители на условии Fleet со словом «смена» (6 смена, 8 смена).",
+    "Не только те, кто включил смену в боте, и не статус «на линии».",
     `Всего: <b>${total}</b>`,
     esc(summary),
     "",

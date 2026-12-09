@@ -120,6 +120,7 @@ import {
 import {
   formatImportReport,
   importActiveFleetShifts,
+  countFleetShiftRoster,
   loadFleetShiftRoster,
   type ImportResult,
 } from "./import_shifts.ts";
@@ -3065,7 +3066,16 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
       return answer(cq.id, "Неизвестный раздел", true);
     }
     await answer(cq.id);
-    const [text, kb] = await staffSection(sb, p.id, staff, section);
+    let fleetShifts: { total: number; summary: string } | null = null;
+    if (section === "d") {
+      try {
+        fleetShifts = await countFleetShiftRoster(fleet, p);
+      } catch (e) {
+        console.error("shift count:", e);
+        fleetShifts = { total: 0, summary: `Счёт смен Fleet не удался: ${String(e).slice(0, 160)}` };
+      }
+    }
+    const [text, kb] = await staffSection(sb, p.id, staff, section, fleetShifts);
     return edit(chat, msgId, text, kb);
   }
   if (data.startsWith("SA|")) {
