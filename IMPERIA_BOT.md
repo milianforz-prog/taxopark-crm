@@ -37,11 +37,13 @@
 
 Локальный `parks.id` по-прежнему нужен для водителей и кабинета. Если строки парка нет, функция ищет её по `fleet_park_id`, затем по имени.
 
-## Что уже подключено и почему `/start` молчит
+## Что уже подключено
 
-Функция `imperia-bot` выложена в Supabase (`verify_jwt` выключен) и читает токен, webhook secret и ключи Fleet из секретов функции. Миграция `017` применена, `imperia_bot_fn_url` указывает на `/functions/v1/imperia-bot`. В этом деплое выкладывалась только `imperia-bot`.
+Функция `imperia-bot` выложена в Supabase (`verify_jwt` выключен) и читает токен, webhook secret и ключи Fleet из секретов функции. Миграция `017` применена, `imperia_bot_fn_url` указывает на `/functions/v1/imperia-bot`.
 
-В секретах функции сейчас есть имя `IMPERIA_BOT_TOKEN`. Имен `IMPERIA_WEBHOOK_SECRET`, `IMPERIA_FLEET_PARK_ID`, `IMPERIA_FLEET_CLIENT_ID`, `IMPERIA_FLEET_API_KEY` ещё нет. `setWebhook` не вызывался: для него нужны оба значения в окружении функции. Ждём, пока эти секреты сохранят на странице Edge Functions → Secrets. После этого `POST /functions/v1/imperia-bot?task=set_webhook` поставит webhook и `/start` сможет ответить. Парк для первого приветствия не нужен; три fleet-секрета нужны для кабинета, смены и авто. Значения не печатаются.
+В секретах функции есть `IMPERIA_BOT_TOKEN` и `IMPERIA_WEBHOOK_SECRET`. `POST /functions/v1/imperia-bot?task=set_webhook` вернул `ok`: Telegram принял webhook на эту функцию. `/start` отвечает. Новому человеку бот пишет приветствие и предлагает выбрать режим. Уже привязанный водитель или сотрудник без ключей Fleet получит сообщение, что парк не настроен.
+
+Имён `IMPERIA_FLEET_PARK_ID`, `IMPERIA_FLEET_CLIENT_ID`, `IMPERIA_FLEET_API_KEY` в секретах функции ещё нет. Кабинет, смена и авто заработают после них. Значения не печатаются.
 
 ## Секреты (не коммитить и не печатать)
 
