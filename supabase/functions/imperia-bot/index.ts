@@ -74,6 +74,7 @@ import {
   listWorkRules,
   NEW_DRIVER_PARK_PERCENT,
   parkPercentForCity,
+  resolveWorkRuleByPercent,
   setDriverWorkPercent,
   SHIFT_BALANCE_FLOOR,
   SHIFT_OFF_PARK_PERCENT,
@@ -1991,6 +1992,240 @@ async function bulkChargeParkDrivers(
     `bulk charge by ${staffTgId}: percent=${parkPercent} amount=${amount} ok=${ok} fail=${fail}`,
   );
   return { ok, fail, errors, total: drivers.length };
+}
+
+/** Один проход 10.12.2026 08:00 МСК, только парк «Империя». */
+const MORNING_FLAT_JOB = "2026-12-10-3pct-1500";
+const MORNING_FLAT_DATE = "2026-12-10";
+const MORNING_FLAT_AMOUNT = 1500;
+
+function moscowClock(d = new Date()): { date: string; hour: number; minute: number } {
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: TZ,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(d);
+  const get = (type: string) => parts.find((part) => part.type === type)?.value || "";
+  return {
+    date: `${get("year")}-${get("month")}-${get("day")}`,
+    hour: Number(get("hour")),
+    minute: Number(get("minute")),
+  };
+}
+
+/** До 10.12 08:00 МСК и после 10:00 МСК этого дня списаний нет. */
+function morningFlatWindow(d = new Date()): "before" | "open" | "closed" {
+  const clock = moscowClock(d);
+  if (clock.date < MORNING_FLAT_DATE || (clock.date === MORNING_FLAT_DATE && clock.hour < 8)) return "before";
+  if (clock.date > MORNING_FLAT_DATE || (clock.date === MORNING_FLAT_DATE && clock.hour >= 10)) return "closed";
+  return "open";
+}
+
+async function storeMorningFlatSecret(): Promise<boolean> {
+  const secret = envTrim("IMPERIA_WEBHOOK_SECRET");
+  if (secret.length < 8) return false;
+  const { error } = await sb.rpc("imperia_put_setting", {
+    p_key: "imperia_morning_flat_secret",
+    p_value: secret,
+  });
+  if (error) throw new Error("put setting failed");
+  return true;
+}
+
+type FlatDriver = {
+  id: string;
+  first_name: string | null;
+  last_name: string | null;
+  middle_name: string | null;
+  phone: string | null;
+  work_status: string | null;
+  balance: number | null;
+  park_percent: number | null;
+  work_rule_id: string | null;
+};
+
+function flatDriverName(d: FlatDriver): string {
+  return [d.last_name, d.first_name, d.middle_name].filter(Boolean).join(" ") || "Водитель";
+}
+
+async function processMorningFlat(p: Park): Promise<Record<string, unknown>> {
+  if (!/импери/i.test(p.name || "")) return { skipped: "park" };
+  const window = morningFlatWindow();
+  if (window === "before") {
+    const clock = moscowClock();
+    return { skipped: "before", date: clock.date, hour: clock.hour, minute: clock.minute };
+  }
+  if (window === "closed") {
+    await sb.rpc("imperia_unschedule_morning_flat");
+    return { skipped: "window_closed" };
+  }
+
+  const rules = await listWorkRules(p);
+  const shiftRuleIds = new Set<string>();
+  const shiftRuleNames: string[] = [];
+  for (const rule of rules) {
+    const name = String(rule.name || "");
+    const percent = parseWorkRulePercent(name);
+    if ((percent === 6 || percent === 8) && /смена/i.test(name) && rule.id) {
+      shiftRuleIds.add(String(rule.id));
+      shiftRuleNames.push(name);
+    }
+  }
+  const offRule = await resolveWorkRuleByPercent(p, SHIFT_OFF_PARK_PERCENT, { preferShift: false });
+  const ruleNameById = new Map(rules.filter((rule) => rule.id).map((rule) => [String(rule.id), String(rule.name || "")]));
+
+  await sb.from("imperia_flat_charge_jobs").upsert(
+    { job_key: MORNING_FLAT_JOB },
+    { onConflict: "job_key", ignoreDuplicates: true },
+  );
+  const { data: job } = await sb.from("imperia_flat_charge_jobs")
+    .select("finished_at")
+    .eq("job_key", MORNING_FLAT_JOB)
+    .maybeSingle();
+  if (job?.finished_at) return { skipped: "finished" };
+
+  const drivers: FlatDriver[] = [];
+  for (let from = 0; ; from += SB_ROW_PAGE) {
+    const { data, error } = await sb.from("drivers")
+      .select("id, first_name, last_name, middle_name, phone, work_status, balance, park_percent, work_rule_id")
+      .eq("park_id", p.id)
+      .order("id")
+      .range(from, from + SB_ROW_PAGE - 1);
+    if (error) throw new Error(error.message);
+    drivers.push(...((data || []) as FlatDriver[]));
+    if (!data || data.length < SB_ROW_PAGE) break;
+  }
+
+  const desc = "Списание 1500 ₽ · условие 3% · 10.12.2026";
+  for (const d of drivers) {
+    const name = flatDriverName(d);
+    const fromPercent = d.park_percent == null ? null : Number(d.park_percent);
+    const { data: claimRows, error: claimErr } = await sb.rpc("imperia_flat_claim", {
+      p_job: MORNING_FLAT_JOB,
+      p_driver: d.id,
+      p_name: name,
+      p_phone: d.phone,
+      p_from_percent: fromPercent,
+    });
+    if (claimErr) throw new Error(claimErr.message);
+    const claim = (Array.isArray(claimRows) ? claimRows[0] : claimRows) as {
+      percent_ok?: boolean;
+      charge_ok?: boolean;
+      claimed?: boolean;
+      skip_reason?: string | null;
+    } | undefined;
+    if (!claim?.claimed || claim.charge_ok || claim.skip_reason) continue;
+
+    const ruleIsShift = !!d.work_rule_id && shiftRuleIds.has(String(d.work_rule_id));
+    const onShiftRule = ruleIsShift || ((fromPercent === 6 || fromPercent === 8) && !d.work_rule_id);
+    let percentFine = Boolean(claim.percent_ok);
+    let chargeFine = false;
+    let switched = false;
+    let skip = "";
+    let err = "";
+
+    if (d.work_status === "fired") {
+      skip = "уволен";
+    } else if (!percentFine && onShiftRule) {
+      try {
+        await setDriverWorkPercent(sb, p, d.id, SHIFT_OFF_PARK_PERCENT, {
+          preferShift: false,
+          rule: offRule,
+        });
+        percentFine = true;
+        switched = true;
+      } catch (e) {
+        err = e instanceof Error ? e.message : String(e);
+      }
+    } else if (!percentFine && fromPercent === SHIFT_OFF_PARK_PERCENT) {
+      percentFine = true;
+    } else if (!percentFine) {
+      const ruleName = d.work_rule_id ? ruleNameById.get(String(d.work_rule_id)) : "";
+      skip = fromPercent === 6 || fromPercent === 8
+        ? `остался на ${fromPercent}%${ruleName ? ` (${ruleName})` : ""}`
+        : `условие ${fromPercent ?? "без %"}`;
+    }
+
+    if (!skip && percentFine) {
+      try {
+        const idem = `f20261210${d.id.replace(/-/g, "")}`;
+        await chargeDriver(
+          p,
+          { id: d.id, balance: Number(d.balance ?? 0) } as Driver,
+          MORNING_FLAT_AMOUNT,
+          desc,
+          idem,
+        );
+        chargeFine = true;
+      } catch (e) {
+        err = e instanceof Error ? e.message : String(e);
+      }
+    }
+
+    const patch: Record<string, unknown> = {
+      percent_ok: percentFine,
+      charge_ok: chargeFine,
+      skip_reason: skip || null,
+      error: err ? err.slice(0, 300) : null,
+      claimed_at: null,
+    };
+    if (switched) patch.switched = true;
+    const { error: logWriteErr } = await sb.from("imperia_flat_charge_log").update(patch)
+      .eq("job_key", MORNING_FLAT_JOB).eq("driver_id", d.id);
+    if (logWriteErr) throw new Error(logWriteErr.message);
+    if (chargeFine) {
+      await sb.from("drivers").update({
+        balance: Number(d.balance ?? 0) - MORNING_FLAT_AMOUNT,
+      }).eq("id", d.id).eq("park_id", p.id);
+    }
+  }
+
+  const { data: logRows, error: logErr } = await sb.from("imperia_flat_charge_log")
+    .select("driver_id, driver_name, phone, from_percent, switched, percent_ok, charge_ok, skip_reason, error")
+    .eq("job_key", MORNING_FLAT_JOB);
+  if (logErr) throw new Error(logErr.message);
+  const rows = logRows || [];
+  const byId = new Map(rows.map((row) => [String(row.driver_id), row]));
+  const switchedCount = rows.filter((row) => row.switched && row.percent_ok).length;
+  const charged = rows.filter((row) => row.charge_ok).length;
+  const notCharged = rows.filter((row) => !row.charge_ok).map((row) => ({
+    name: row.driver_name,
+    phone: row.phone,
+    from_percent: row.from_percent,
+    reason: row.skip_reason || row.error || "не списано",
+  }));
+  const report = {
+    park: p.name,
+    shift_rules: shiftRuleNames,
+    switched: switchedCount,
+    charged,
+    sum: charged * MORNING_FLAT_AMOUNT,
+    not_charged: notCharged,
+  };
+  const pending = drivers.filter((d) => {
+    const row = byId.get(d.id);
+    return !row?.charge_ok && !row?.skip_reason;
+  }).length;
+  const clock = moscowClock();
+  const lastChance = clock.hour > 8 || clock.minute >= 55;
+  const done = pending === 0 || lastChance;
+  await sb.from("imperia_flat_charge_jobs").update({
+    report,
+    finished_at: done ? new Date().toISOString() : null,
+  }).eq("job_key", MORNING_FLAT_JOB);
+  if (done) await sb.rpc("imperia_unschedule_morning_flat");
+
+  return {
+    switched: switchedCount,
+    charged,
+    sum: charged * MORNING_FLAT_AMOUNT,
+    not_charged: notCharged.length,
+    finished: done,
+  };
 }
 
 /** Показать подтверждение оплаты VPN (без списания). */
@@ -4924,10 +5159,25 @@ Deno.serve(async (req) => {
     });
   }
 
+  if (task === "sync_morning_flat_secret") {
+    try {
+      const stored = await storeMorningFlatSecret();
+      return new Response(JSON.stringify({ ok: stored }), {
+        headers: { "Content-Type": "application/json" },
+      });
+    } catch (e) {
+      console.error("sync_morning_flat_secret", e instanceof Error ? e.message : e);
+      return new Response(JSON.stringify({ ok: false }), {
+        status: 500,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+  }
+
   // Внутренние задачи (cron / ручной вызов).
   if (
     task === "vpn_billing" || task === "shift_report" || task === "shift_billing" ||
-    task === "import_active_shifts" || task === "referral_settle"
+    task === "import_active_shifts" || task === "referral_settle" || task === "morning_flat"
   ) {
     try {
       await ensureBotSettings();
@@ -4955,6 +5205,31 @@ Deno.serve(async (req) => {
         const p = await park();
         if (!p) return new Response("no park", { status: 500 });
         const result = await processReferralSettle(p);
+        return new Response(JSON.stringify({ ok: true, ...result }), {
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (task === "morning_flat") {
+        const window = morningFlatWindow();
+        if (window === "before") {
+          const clock = moscowClock();
+          return new Response(JSON.stringify({
+            ok: true,
+            skipped: "before",
+            date: clock.date,
+            hour: clock.hour,
+            minute: clock.minute,
+          }), { headers: { "Content-Type": "application/json" } });
+        }
+        if (window === "closed") {
+          await sb.rpc("imperia_unschedule_morning_flat");
+          return new Response(JSON.stringify({ ok: true, skipped: "window_closed" }), {
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        const p = await park();
+        if (!p || !/импери/i.test(p.name || "")) return new Response("no park", { status: 500 });
+        const result = await processMorningFlat(p);
         return new Response(JSON.stringify({ ok: true, ...result }), {
           headers: { "Content-Type": "application/json" },
         });

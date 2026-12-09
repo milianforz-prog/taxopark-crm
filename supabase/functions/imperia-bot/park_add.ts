@@ -184,9 +184,9 @@ export async function setDriverWorkPercent(
   p: Park,
   driverId: string,
   percent: number,
-  opts?: { preferShift?: boolean },
+  opts?: { preferShift?: boolean; rule?: { id: string; name: string; percent: number } },
 ): Promise<{ workRuleId: string; workRuleName: string; percent: number }> {
-  const rule = await resolveWorkRuleByPercent(p, percent, opts);
+  const rule = opts?.rule ?? await resolveWorkRuleByPercent(p, percent, opts);
   const profile = await fleetJson(
     p,
     "GET",
