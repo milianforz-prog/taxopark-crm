@@ -124,6 +124,7 @@ import {
   loadFleetShiftRoster,
   type ImportResult,
 } from "./import_shifts.ts";
+import { PROFILE_JPEG_B64 } from "./profile_photo.ts";
 
 const FLEET = "https://fleet-api.taxi.yandex.net";
 const MIN_DAYS = 6;
@@ -279,6 +280,56 @@ async function tgForm(method: string, form: FormData) {
     body: form,
   });
   return res.json();
+}
+
+const BOT_DISPLAY_NAME = "Маша Босс";
+const BOT_DESCRIPTION =
+  "Бот таксопарка «Маша Босс». Кабинет водителя: смена, договор, VPN. Сотрудникам — очереди, водители и реферальная программа.";
+
+function serviceRoleOk(req: Request): boolean {
+  const auth = req.headers.get("authorization") || "";
+  const bearer = auth.slice(0, 7).toLowerCase() === "bearer " ? auth.slice(7).trim() : "";
+  const presented = (req.headers.get("x-profile-key") || bearer).trim();
+  const expected = [
+    Deno.env.get("SUPABASE_SERVICE_ROLE_KEY"),
+    Deno.env.get("SUPABASE_SECRET_KEY"),
+  ].map((v) => (v || "").trim()).filter(Boolean);
+  for (const key of expected) {
+    if (!presented || presented.length !== key.length) continue;
+    let diff = 0;
+    for (let i = 0; i < presented.length; i++) diff |= presented.charCodeAt(i) ^ key.charCodeAt(i);
+    if (diff === 0) return true;
+  }
+  return false;
+}
+
+/** Имя, описание и аватар бота. Токен не возвращается. */
+async function applyBotProfile() {
+  await ensureBotSettings();
+  const nameResp = await tg("setMyName", { name: BOT_DISPLAY_NAME });
+  const descResp = await tg("setMyDescription", { description: BOT_DESCRIPTION });
+  const bytes = Uint8Array.from(atob(PROFILE_JPEG_B64), (c) => c.charCodeAt(0));
+  const form = new FormData();
+  form.append("photo", JSON.stringify({ type: "static", photo: "attach://avatar" }));
+  form.append("avatar", new Blob([bytes], { type: "image/jpeg" }), "avatar.jpg");
+  const photoResp = await tgForm("setMyProfilePhoto", form);
+  const gotName = await tg("getMyName", {});
+  const gotDesc = await tg("getMyDescription", {});
+  const me = await tg("getMe", {});
+  const err = (r: { ok?: boolean; description?: string } | null) =>
+    r?.ok ? null : String(r?.description || "telegram error").slice(0, 180);
+  return {
+    ok: !!(nameResp?.ok && descResp?.ok && photoResp?.ok),
+    name_set: !!nameResp?.ok,
+    description_set: !!descResp?.ok,
+    photo_set: !!photoResp?.ok,
+    name: gotName?.result?.name ?? null,
+    description: gotDesc?.result?.description ?? null,
+    username: me?.result?.username ?? null,
+    name_error: err(nameResp),
+    description_error: err(descResp),
+    photo_error: err(photoResp),
+  };
 }
 
 const send = (chat: number, text: string, markup?: unknown) => {
@@ -4822,6 +4873,33 @@ async function processShiftBilling(p: Park): Promise<{ charged: number; ended: n
 Deno.serve(async (req) => {
   const url = new URL(req.url);
   const task = url.searchParams.get("task");
+
+  if (task === "bot_profile") {
+    try {
+      await ensureBotSettings();
+    } catch {
+      return new Response("not configured", { status: 500 });
+    }
+    const secret = req.headers.get("x-mb-secret") || "";
+    if (!taskSecretOk(secret) && !serviceRoleOk(req)) {
+      return new Response("forbidden", { status: 403 });
+    }
+    try {
+      const result = await applyBotProfile();
+      return new Response(JSON.stringify(result), {
+        headers: { "Content-Type": "application/json" },
+      });
+    } catch (e) {
+      console.error("bot_profile:", e);
+      return new Response(JSON.stringify({
+        ok: false,
+        error: String(e?.message || e).slice(0, 300),
+      }), {
+        status: 500,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+  }
 
   // Внутренние задачи (cron / ручной вызов).
   if (
