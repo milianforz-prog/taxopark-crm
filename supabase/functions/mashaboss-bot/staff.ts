@@ -366,8 +366,9 @@ function queueAttention(c: Counts): number {
 }
 
 /** Ключевые цифры шапки: роль + 3–4 метрики; нулевые очереди скрыты. */
-function homeHeaderStats(c: Counts, staff: Staff): string[] {
+function homeHeaderStats(c: Counts, staff: Staff, fleetShifts?: number | null): string[] {
   const role = staff.role === "owner" ? "владелец" : "менеджер";
+  const shiftCount = fleetShifts != null ? fleetShifts : c.shifts_active;
   const keys: string[] = [
     `🟢 <b>${c.drivers_working}</b>`,
     `🚕 <b>${c.drivers_total}</b>`,
@@ -383,7 +384,7 @@ function homeHeaderStats(c: Counts, staff: Staff): string[] {
     if (n > 0) keys.push(label);
   }
   if (keys.length < 3 || (keys.length < 4 && !keys.some((k) => k.startsWith("🕐")))) {
-    keys.push(`🕐 <b>${c.shifts_active}</b>`);
+    keys.push(`🕐 <b>${shiftCount}</b>`);
   }
   return [
     `🛠 <b>Админ</b> · ${role}`,
@@ -395,11 +396,12 @@ export async function staffHome(
   sb: SupabaseClient,
   parkId: string,
   staff: Staff,
+  fleetShifts?: number | null,
 ): Promise<[string, Btn[][]]> {
   const c = await counts(sb, parkId);
   const attn = queueAttention(c);
   const text = [
-    ...homeHeaderStats(c, staff),
+    ...homeHeaderStats(c, staff, fleetShifts),
     "",
     "Раздел:",
   ].join("\n");

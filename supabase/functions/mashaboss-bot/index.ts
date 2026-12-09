@@ -2469,10 +2469,19 @@ async function handleOtpCodeInput(
   return completeYandexPhoneAfterOtp(chat, tgId, result.phone, existingPath, staffByPhone, p);
 }
 
+async function parkShiftTotal(p: Park): Promise<number | null> {
+  try {
+    return (await countFleetShiftRoster(fleet, p)).total;
+  } catch (e) {
+    console.error("home shift count:", e);
+    return null;
+  }
+}
+
 async function openStaffHome(chat: number, staff: Staff, alsoDriver: boolean) {
   const p = await park();
   if (!p) return send(chat, "Парк «Маша Босс» не настроен.", staffKeyboard(alsoDriver));
-  const [text, kb] = await staffHome(sb, p.id, staff);
+  const [text, kb] = await staffHome(sb, p.id, staff, await parkShiftTotal(p));
   await send(chat, "🛠 Кабинет сотрудника 👇", staffKeyboard(alsoDriver));
   await send(chat, text, { inline_keyboard: kb });
 }
@@ -3057,7 +3066,7 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
 
   if (data === "S") {
     await answer(cq.id);
-    const [text, kb] = await staffHome(sb, p.id, staff);
+    const [text, kb] = await staffHome(sb, p.id, staff, await parkShiftTotal(p));
     return edit(chat, msgId, text, kb);
   }
   if (data.startsWith("SM|")) {
@@ -3543,7 +3552,7 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
   if (data === "SBN") {
     await clearDialog(cq.from.id);
     await answer(cq.id, "Отменено");
-    const [text, kb] = await staffHome(sb, p.id, staff);
+    const [text, kb] = await staffHome(sb, p.id, staff, await parkShiftTotal(p));
     return edit(chat, msgId, "❌ Разовое списание отменено.\n\n" + text, kb);
   }
   if (data === "SBY") {
@@ -3571,7 +3580,7 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
       const errBlock = report.errors.length
         ? "\n\nОшибки (до 15):\n" + report.errors.map((e) => `• ${esc(e)}`).join("\n")
         : "";
-      const [text, kb] = await staffHome(sb, p.id, staff);
+      const [text, kb] = await staffHome(sb, p.id, staff, await parkShiftTotal(p));
       return edit(chat, msgId,
         `💸 <b>Разовое списание ${money(amount)} · ${parkPercent}%</b>\n` +
         `К обработке: <b>${report.total}</b>\n` +
