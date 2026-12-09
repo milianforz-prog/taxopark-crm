@@ -2,8 +2,8 @@
 // Клон intercity2-bot: заявка, кабинет, смена, авто. Трудового договора в этом боте нет.
 // Таблицы и RPC — imperia_*. Бот «Интерсити 2» этим кодом не вызывается.
 // Смена · регистрация · VPN 249 ₽/мес.
-// Токен и ключи Fleet читаются из БД (private.settings / private.park_keys), не из репозитория.
-// Деплой/setWebhook не входят в эту задачу — только код.
+// Токен, webhook secret и ключи Fleet сначала берутся из секретов функции (Deno.env),
+// затем из БД (private.settings / private.park_keys). В репозитории значений нет.
 import { createClient } from "jsr:@supabase/supabase-js@2";
 import {
   addStaffMember,
@@ -349,11 +349,50 @@ const STATUS: Record<string, string> = { free: "🟢 свободен", busy: "�
 
 // ---------- данные ----------
 
+function envTrim(name: string): string {
+  return Deno.env.get(name)?.trim() || "";
+}
+
 async function park(): Promise<Park | null> {
+  let row: Park | null = null;
   const { data, error } = await sb.rpc("imperia_bot_park");
-  if (error) throw error;
-  const row = Array.isArray(data) ? data[0] : data;
-  return row ?? null;
+  if (!error) {
+    const found = Array.isArray(data) ? data[0] : data;
+    if (found?.id) row = found as Park;
+  }
+  const fleetParkId = envTrim("IMPERIA_FLEET_PARK_ID") || String(row?.fleet_park_id || "").trim();
+  const clientId = envTrim("IMPERIA_FLEET_CLIENT_ID") || String(row?.client_id || "").trim();
+  const apiKey = envTrim("IMPERIA_FLEET_API_KEY") || String(row?.api_key || "").trim();
+  if (!fleetParkId || !clientId || !apiKey) {
+    if (error && !row) throw error;
+    return null;
+  }
+  let id = row?.id ? String(row.id) : "";
+  let name = row?.name ? String(row.name) : "Империя";
+  if (!id) {
+    const { data: byFleet } = await sb.from("parks")
+      .select("id, name")
+      .eq("fleet_park_id", fleetParkId)
+      .eq("active", true)
+      .maybeSingle();
+    if (byFleet?.id) {
+      id = String(byFleet.id);
+      name = String(byFleet.name || name);
+    }
+  }
+  if (!id) {
+    const { data: byName } = await sb.from("parks")
+      .select("id, name")
+      .ilike("name", "%империя%")
+      .eq("active", true)
+      .limit(1);
+    const first = Array.isArray(byName) ? byName[0] : null;
+    if (first?.id) {
+      id = String(first.id);
+      name = String(first.name || name);
+    }
+  }
+  return { id, name, fleet_park_id: fleetParkId, client_id: clientId, api_key: apiKey };
 }
 
 async function fleet(p: Park, path: string, body: unknown, extra: Record<string, string> = {}) {
@@ -4253,13 +4292,46 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
 
 async function ensureBotSettings() {
   if (settings?.token && settings?.webhook_secret) return;
-  const { data, error } = await sb.rpc("imperia_bot_settings").single();
-  const token = data?.token ? String(data.token).trim() : "";
-  const webhook = data?.webhook_secret ? String(data.webhook_secret).trim() : "";
-  // Пустые строки из private.settings не считаются настройкой: иначе
-  // отсутствующий заголовок webhook совпадает с пустым секретом и запрос проходит.
-  if (error || !token || !webhook) throw new Error("not configured");
+  let token = envTrim("IMPERIA_BOT_TOKEN");
+  let webhook = envTrim("IMPERIA_WEBHOOK_SECRET");
+  if (!token || !webhook) {
+    const { data } = await sb.rpc("imperia_bot_settings").single();
+    if (!token && data?.token) token = String(data.token).trim();
+    if (!webhook && data?.webhook_secret) webhook = String(data.webhook_secret).trim();
+  }
+  // Пустая строка не считается секретом: иначе отсутствующий заголовок webhook
+  // совпадает с пустым секретом и запрос проходит.
+  if (!token || !webhook) throw new Error("not configured");
   settings = { token, webhook_secret: webhook };
+}
+
+/** setWebhook только из секретов функции. Значения не логируются. */
+async function registerTelegramWebhook(): Promise<"ok" | "not configured" | "failed"> {
+  const token = envTrim("IMPERIA_BOT_TOKEN");
+  const secret = envTrim("IMPERIA_WEBHOOK_SECRET");
+  const base = envTrim("SUPABASE_URL").replace(/\/$/, "");
+  if (!token || !secret || !base) return "not configured";
+  const res = await fetch(`https://api.telegram.org/bot${token}/setWebhook`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      url: `${base}/functions/v1/imperia-bot`,
+      secret_token: secret,
+      allowed_updates: ["message", "callback_query"],
+    }),
+  });
+  if (!res.ok) {
+    console.error("setWebhook http", res.status);
+    return "failed";
+  }
+  try {
+    const data = await res.json();
+    if (data?.ok === true) return "ok";
+  } catch {
+    /* тело ответа не логируем */
+  }
+  console.error("setWebhook rejected");
+  return "failed";
 }
 
 function taskSecretOk(secret: string): boolean {
@@ -4450,6 +4522,14 @@ async function processShiftBilling(p: Park): Promise<{ charged: number; ended: n
 Deno.serve(async (req) => {
   const url = new URL(req.url);
   const task = url.searchParams.get("task");
+
+  // Ставит webhook из секретов функции. Без IMPERIA_BOT_TOKEN и
+  // IMPERIA_WEBHOOK_SECRET Telegram не вызывается.
+  if (task === "set_webhook") {
+    const result = await registerTelegramWebhook();
+    const status = result === "ok" ? 200 : result === "not configured" ? 500 : 502;
+    return new Response(result === "ok" ? "ok" : result, { status });
+  }
 
   // Внутренние задачи (cron / ручной вызов).
   if (

@@ -30,38 +30,32 @@
 | подключение нового водителя | **3000 ₽** |
 | VPN | **249 ₽**/мес |
 
-Парк в Fleet выбирается так:
+Парк в Fleet выбирается так. Ключи сначала из секретов функции, если пусто — из базы:
 
-- `public.parks.name ilike '%империя%'`, или
-- `private.settings` key `imperia_park_id` (uuid парка).
+- `IMPERIA_FLEET_PARK_ID`, `IMPERIA_FLEET_CLIENT_ID`, `IMPERIA_FLEET_API_KEY` (`Deno.env`);
+- иначе `public.parks` + `private.park_keys` (`parks.name ilike '%империя%'` или `private.settings.imperia_park_id`).
 
-Нужна строка `private.park_keys` этого парка. Функция читает `fleet_park_id`, `client_id`, `api_key` из БД, не из репозитория.
+Локальный `parks.id` по-прежнему нужен для водителей и кабинета. Если строки парка нет, функция ищет её по `fleet_park_id`, затем по имени.
 
 ## Что уже подключено и почему `/start` молчит
 
-Функция `imperia-bot` выложена в Supabase (`verify_jwt` выключен). Миграция `017` на проекте применена: таблицы `imperia_*` и четыре cron-задания есть. `private.settings.imperia_bot_fn_url` указывает на `/functions/v1/imperia-bot`. Бот «Интерсити 2» при этом не перевыкладывался.
+Функция `imperia-bot` выложена в Supabase (`verify_jwt` выключен) и читает токен, webhook secret и ключи Fleet из секретов функции. Миграция `017` применена, `imperia_bot_fn_url` указывает на `/functions/v1/imperia-bot`. В этом деплое выкладывалась только `imperia-bot`.
 
-`/start` всё равно молчит, потому что Telegram до функции не доходит и ответить ей нечем:
-
-- В `private.settings` нет непустых `imperia_bot_token` и `imperia_bot_webhook_secret`.
-- Webhook Telegram на эту функцию не установлен.
-- Активного парка с именем `ilike '%империя%'` нет, ключа `imperia_park_id` нет, строки `private.park_keys` для него нет. Для первого приветствия парк не нужен; он нужен для кабинета, смены и авто.
-
-Имена `IMPERIA_BOT_TOKEN`, `IMPERIA_WEBHOOK_SECRET`, `IMPERIA_FLEET_PARK_ID`, `IMPERIA_FLEET_CLIENT_ID`, `IMPERIA_FLEET_API_KEY` привязаны к приложению, но не лежат в этой среде и не в секретах Edge Functions. Строки и `setWebhook` отсюда не ставятся: значений нет, и печатать их нельзя. Пока токен и webhook secret пустые, функция отвечает `not configured` и сообщение в Telegram не отправляет. Пустой секрет запрос без заголовка не пропускает.
+В секретах функции сейчас есть имя `IMPERIA_BOT_TOKEN`. Имен `IMPERIA_WEBHOOK_SECRET`, `IMPERIA_FLEET_PARK_ID`, `IMPERIA_FLEET_CLIENT_ID`, `IMPERIA_FLEET_API_KEY` ещё нет. `setWebhook` не вызывался: для него нужны оба значения в окружении функции. Ждём, пока эти секреты сохранят на странице Edge Functions → Secrets. После этого `POST /functions/v1/imperia-bot?task=set_webhook` поставит webhook и `/start` сможет ответить. Парк для первого приветствия не нужен; три fleet-секрета нужны для кабинета, смены и авто. Значения не печатаются.
 
 ## Секреты (не коммитить и не печатать)
 
-Миграция секретные строки не вставляет. Их нужно записать в Supabase из уже привязанных env (только имена):
+Основное место — страница Supabase → Edge Functions → Secrets. Функция читает их через `Deno.env`. Если имя пустое, берётся запасной путь в базе. В репозиторий значения не попадают.
 
-| куда | key / колонка | env |
-|------|----------------|-----|
-| `private.settings` | `imperia_bot_token` | `IMPERIA_BOT_TOKEN` |
-| `private.settings` | `imperia_bot_webhook_secret` | `IMPERIA_WEBHOOK_SECRET` |
-| `public.parks.fleet_park_id` парка «Империя» | `fleet_park_id` | `IMPERIA_FLEET_PARK_ID` |
-| `private.park_keys` этого `park_id` | `client_id` | `IMPERIA_FLEET_CLIENT_ID` |
-| `private.park_keys` этого `park_id` | `api_key` | `IMPERIA_FLEET_API_KEY` |
+| `Deno.env` | запасной путь |
+|------------|----------------|
+| `IMPERIA_BOT_TOKEN` | `private.settings.imperia_bot_token` |
+| `IMPERIA_WEBHOOK_SECRET` | `private.settings.imperia_bot_webhook_secret` |
+| `IMPERIA_FLEET_PARK_ID` | `public.parks.fleet_park_id` |
+| `IMPERIA_FLEET_CLIENT_ID` | `private.park_keys.client_id` |
+| `IMPERIA_FLEET_API_KEY` | `private.park_keys.api_key` |
 
-Webhook Telegram на `POST /functions/v1/imperia-bot`. Заголовок `secret_token` — то же значение, что ушло в `imperia_bot_webhook_secret` из `IMPERIA_WEBHOOK_SECRET`.
+Webhook: `POST /functions/v1/imperia-bot?task=set_webhook`. Задача вызывает Telegram `setWebhook` только если в окружении функции уже есть непустые `IMPERIA_BOT_TOKEN` и `IMPERIA_WEBHOOK_SECRET`. Иначе отвечает `not configured` и Telegram не трогает. `secret_token` — значение `IMPERIA_WEBHOOK_SECRET`. URL собирается из `SUPABASE_URL`, чужой адрес из запроса не принимается.
 
 Остальные ключи `private.settings` (значений в репозитории нет):
 
@@ -74,7 +68,7 @@ Webhook Telegram на `POST /functions/v1/imperia-bot`. Заголовок `secr
 
 Запись сотрудника из бота «Интерсити 2» в `imperia_staff` не копируется. Whitelist пустой, пока не заполнены bootstrap-ключи.
 
-Cron (заголовок `x-imperia-secret`). URL функции уже записан; пока нет токена и webhook secret, задания получают `not configured`:
+Cron (заголовок `x-imperia-secret`). URL функции уже записан. Пока в окружении функции нет непустого webhook secret и запасная строка в `private.settings` тоже пустая, задания получают `not configured`:
 
 | job | расписание UTC | task |
 |-----|----------------|------|
@@ -85,4 +79,4 @@ Cron (заголовок `x-imperia-secret`). URL функции уже запи
 
 Ручной вызов: `POST /functions/v1/imperia-bot?task=shift_billing` (также `vpn_billing`, `shift_report`, `referral_settle`, `import_active_shifts`) с заголовком `x-imperia-secret`.
 
-Функция по желанию принимает env `IMPERIA_BILLING_SECRET` как ещё один секрет этих task. Он не обязателен: достаточно webhook secret из `private.settings`. SMS и VPN-панель — те же имена env, что у `intercity2-bot` (`SMS_RU_*`, `VPN_*`), без отдельных значений в этом репозитории.
+Функция по желанию принимает env `IMPERIA_BILLING_SECRET` как ещё один секрет этих task. Он не обязателен: достаточно webhook secret из окружения функции или из `private.settings`. SMS и VPN-панель — те же имена env, что у `intercity2-bot` (`SMS_RU_*`, `VPN_*`), без отдельных значений в этом репозитории.
