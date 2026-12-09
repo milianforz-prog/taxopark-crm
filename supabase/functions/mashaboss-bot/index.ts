@@ -2054,8 +2054,10 @@ async function processVpnBilling(p: Park) {
 async function askPhone(chat: number) {
   await send(chat,
     "👋 <b>Бот парка «Маша Босс»</b>\n\n" +
-    "Выберите режим. Сотрудникам из whitelist достаточно /start (или отправить контакт).",
-    { remove_keyboard: true });
+    "Сотрудникам из whitelist: нажмите «📱 Отправить номер телефона».\n" +
+    "Это должен быть номер этого Telegram, не текст. Кабинет откроется сразу, дальше хватит /start.\n\n" +
+    "Водителям — кнопки в следующем сообщении.",
+    PHONE_KB);
   const [text, kb] = pathChoiceText("Водитель");
   await send(chat, text, { inline_keyboard: kb });
 }
