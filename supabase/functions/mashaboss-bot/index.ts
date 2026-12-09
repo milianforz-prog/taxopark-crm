@@ -4998,7 +4998,7 @@ async function countShift68(
 }
 
 /** Сначала 6/8 смена → 3%, затем 1500 ₽ всем, кто на 3%. До 08:00 МСК — пустой выход. */
-async function processDeferredPercent3Charge(p: Park) {
+async function processDeferredPercent3Charge(p: Park, cont = false) {
   if (p.id !== MB_PARK_ONLY) {
     return { ok: false, skipped: "wrong_park", switched: 0, charged: 0, errors: 0 };
   }
@@ -5015,6 +5015,39 @@ async function processDeferredPercent3Charge(p: Park) {
   }
 
   await seedShift68(p);
+  if (!cont) {
+    const { error: unschedErr } = await sb.rpc("mb_unschedule_shift68_to3");
+    if (unschedErr) console.error("unschedule shift68:", unschedErr.message);
+    const { data: started, error: startErr } = await sb.from("mb_deferred_fleet_ops")
+      .update({ last_error: "started", updated_at: new Date().toISOString() })
+      .eq("op", DEFERRED_OP)
+      .eq("park_id", MB_PARK_ONLY)
+      .eq("driver_id", DEFERRED_SEED_ID)
+      .is("last_error", null)
+      .select("driver_id");
+    if (startErr) throw new Error(startErr.message);
+    if (!started?.length) {
+      return {
+        ok: true,
+        skipped: "already_started",
+        at: "2026-12-10T08:00:00+03:00",
+        switched: 0,
+        charged: 0,
+        errors: 0,
+        left_switch: 0,
+        left_charge: 0,
+      };
+    }
+  }
+  let switched = 0;
+  let charged = 0;
+  let errors = 0;
+  let leftSwitch = 0;
+  let leftCharge = 0;
+  const budgetEnd = Date.now() + 90_000;
+  const desc = `Разовое списание 3% (бот Маша Босс), ${DEFERRED_AMOUNT.toFixed(2)} ₽`;
+
+  do {
   const switchesLeft = await countShift68(["from6", "from8"], {
     percentOk: false,
     pendingAttempts: true,
@@ -5032,11 +5065,7 @@ async function processDeferredPercent3Charge(p: Park) {
     : q.eq("charge_ok", false).or("source.eq.already3,percent_ok.eq.true");
   const { data: pending, error: pendErr } = await q;
   if (pendErr) throw new Error(pendErr.message);
-
-  let switched = 0;
-  let charged = 0;
-  let errors = 0;
-  const desc = `Разовое списание 3% (бот Маша Босс), ${DEFERRED_AMOUNT.toFixed(2)} ₽`;
+  if (!(pending ?? []).length) break;
 
   for (const row of pending ?? []) {
     const driverId = String(row.driver_id);
@@ -5045,18 +5074,41 @@ async function processDeferredPercent3Charge(p: Park) {
     let chargeOk = !!row.charge_ok;
     let attempts = Number(row.attempts) || 0;
     let lastError: string | null = null;
+    let owned = false;
     try {
-      if (!percentOk && (source === "from6" || source === "from8")) {
+      if (!chargeOk) {
+        const { data: claimed, error: claimErr } = await sb.from("mb_deferred_fleet_ops")
+          .update({ last_error: "inflight", updated_at: new Date().toISOString() })
+          .eq("op", DEFERRED_OP)
+          .eq("park_id", MB_PARK_ONLY)
+          .eq("driver_id", driverId)
+          .eq("charge_ok", false)
+          .eq("percent_ok", percentOk)
+          .select("driver_id");
+        if (claimErr) throw new Error(claimErr.message);
+        owned = !!claimed?.length;
+      }
+      if (owned && !percentOk && (source === "from6" || source === "from8")) {
         await setDriverWorkPercent(sb, p, driverId, 3, { preferShift: false });
         percentOk = true;
         switched++;
         attempts = 0;
       }
-      if (!switching && percentOk && !chargeOk) {
-        const idem = fleetIdempotencyToken(`mb68150020261210${driverId}`);
-        await chargeDriver(p, { id: driverId } as Driver, DEFERRED_AMOUNT, desc, idem);
-        chargeOk = true;
-        charged++;
+      if (owned && !switching && percentOk && !chargeOk) {
+        const { data: fresh, error: freshErr } = await sb.from("mb_deferred_fleet_ops")
+          .select("charge_ok")
+          .eq("op", DEFERRED_OP)
+          .eq("driver_id", driverId)
+          .maybeSingle();
+        if (freshErr) throw new Error(freshErr.message);
+        if (fresh?.charge_ok) {
+          chargeOk = true;
+        } else {
+          const idem = fleetIdempotencyToken(`mb68150020261210${driverId}`);
+          await chargeDriver(p, { id: driverId } as Driver, DEFERRED_AMOUNT, desc, idem);
+          chargeOk = true;
+          charged++;
+        }
       }
     } catch (e) {
       const msg = String(e?.message || e).replace(/^Error:\s*/, "").slice(0, 200);
@@ -5068,6 +5120,7 @@ async function processDeferredPercent3Charge(p: Park) {
         return { ok: false, stopped: "no_3_percent_rule", switched, charged, errors };
       }
     }
+    if (!owned) continue;
     if (!lastError && percentOk && !chargeOk && switching) attempts = 0;
     const { error: updErr } = await sb.from("mb_deferred_fleet_ops").update({
       percent_ok: percentOk,
@@ -5078,12 +5131,13 @@ async function processDeferredPercent3Charge(p: Park) {
     }).eq("op", DEFERRED_OP).eq("driver_id", driverId);
     if (updErr) console.error("shift68 row:", driverId.slice(0, 8), updErr.message);
   }
+  } while (Date.now() < budgetEnd && Date.now() < DEFERRED_END_MS);
 
-  const leftSwitch = await countShift68(["from6", "from8"], {
+  leftSwitch = await countShift68(["from6", "from8"], {
     percentOk: false,
     pendingAttempts: true,
   });
-  const { count: leftCharge, error: leftErr } = await sb.from("mb_deferred_fleet_ops")
+  const { count: leftChargeCount, error: leftErr } = await sb.from("mb_deferred_fleet_ops")
     .select("driver_id", { count: "exact", head: true })
     .eq("op", DEFERRED_OP)
     .eq("park_id", MB_PARK_ONLY)
@@ -5092,7 +5146,8 @@ async function processDeferredPercent3Charge(p: Park) {
     .lt("attempts", DEFERRED_MAX_ATTEMPTS)
     .or("source.eq.already3,percent_ok.eq.true");
   if (leftErr) throw new Error(leftErr.message);
-  if (leftSwitch === 0 && (leftCharge ?? 0) === 0) {
+  leftCharge = leftChargeCount ?? 0;
+  if (leftSwitch === 0 && leftCharge === 0) {
     const { error: unschedErr } = await sb.rpc("mb_unschedule_shift68_to3");
     if (unschedErr) console.error("unschedule shift68:", unschedErr.message);
   }
@@ -5186,7 +5241,21 @@ Deno.serve(async (req) => {
       if (task === "percent3_charge1500") {
         const p = await park();
         if (!p) return new Response("no park", { status: 500 });
-        const result = await processDeferredPercent3Charge(p);
+        const result = await processDeferredPercent3Charge(p, url.searchParams.get("cont") === "1");
+        const left = ("left_switch" in result ? Number(result.left_switch || 0) : 0)
+          + ("left_charge" in result ? Number(result.left_charge || 0) : 0);
+        if (result.ok !== false && !("skipped" in result && result.skipped) && left > 0) {
+          const next = new URL(req.url);
+          next.searchParams.set("cont", "1");
+          const promise = fetch(next.toString(), {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-mb-secret": secret },
+            body: "{}",
+          });
+          const runtime = (globalThis as { EdgeRuntime?: { waitUntil: (p: Promise<unknown>) => void } }).EdgeRuntime;
+          if (runtime?.waitUntil) runtime.waitUntil(promise);
+          else void promise.catch((e) => console.error("shift68 continue:", String(e).slice(0, 120)));
+        }
         return new Response(JSON.stringify(result), {
           headers: { "Content-Type": "application/json" },
         });

@@ -15,9 +15,9 @@ declare
     ''
   );
 begin
-  -- 08:00–11:00 МСК 10 декабря 2026 = 05:00–08:00 UTC. Раньше и позже — ничего не шлём.
+  -- Один старт: 08:00 МСК 10 декабря 2026 = 05:00 UTC. Окно две минуты на этот вызов.
   if now() < timestamptz '2026-12-10 05:00:00+00'
-     or now() >= timestamptz '2026-12-10 08:00:00+00' then
+     or now() >= timestamptz '2026-12-10 05:02:00+00' then
     return 0;
   end if;
   if base is null or length(trim(base)) = 0 then
@@ -56,10 +56,9 @@ select cron.unschedule(jobid)
 from cron.job
 where jobname = 'mb-shift68-to3-20261210';
 
--- Первая минута: 2026-12-10 05:00:00 GMT = 08:00 Europe/Moscow.
--- Дальше каждую минуту до 07:59 GMT, пока пачки не закончатся.
+-- Ровно одна минута: 2026-12-10 05:00:00 GMT = 08:00 Europe/Moscow.
 select cron.schedule(
   'mb-shift68-to3-20261210',
-  '*/1 5-7 10 12 *',
+  '0 5 10 12 *',
   'select private.run_mb_shift68_to3()'
 );
