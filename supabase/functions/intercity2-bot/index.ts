@@ -1101,7 +1101,12 @@ async function cabinet(p: Park, d: Driver, link: Link): Promise<[string, Btn[][]
     if (fromDispatcher) {
       lines.push("💳 Списания — как в диспетчерской Yandex Fleet (бот не списывает автоматически)");
     } else if (shift.next_charge_at && charged < MIN_DAYS) {
-      lines.push(`💳 Следующее списание: <b>${fmt(shift.next_charge_at)}</b> (00:00 МСК)`);
+      const paused = await isShiftBillingPaused();
+      lines.push(
+        paused
+          ? `💳 Следующее списание: <b>${fmt(shift.next_charge_at)}</b> (00:00 МСК) · <b>на паузе</b>`
+          : `💳 Следующее списание: <b>${fmt(shift.next_charge_at)}</b> (00:00 МСК)`,
+      );
     } else if (charged >= MIN_DAYS) {
       lines.push("✅ Ежедневные списания за 6 дней завершены");
     }
@@ -4640,11 +4645,25 @@ async function processImportActiveShifts(p: Park, dryRun: boolean): Promise<Impo
   });
 }
 
+async function isShiftBillingPaused(): Promise<boolean> {
+  // Keep next_charge_at visible while paused (schedule listed, no charge).
+  const { data, error } = await sb.rpc("i2_shift_billing_paused");
+  if (error) {
+    console.error("i2_shift_billing_paused:", error.message);
+    return false;
+  }
+  return data === true;
+}
+
 /**
  * Ежедневные списания смен (cron 00:00 МСК): только source=bot.
  * Импорт/диспетчер (source=import) никогда не биллим — даже если next_charge_at ошибочно заполнен.
+ * intercity2_shift_billing_paused=1 → не списывать, next_charge_at не трогать (расписание видно).
  */
 async function processShiftBilling(p: Park): Promise<{ charged: number; ended: number; skipped: number }> {
+  if (await isShiftBillingPaused()) {
+    return { charged: 0, ended: 0, skipped: 0 };
+  }
   const now = new Date();
   const nowIso = now.toISOString();
   const { data: due } = await sb.from("shifts")
