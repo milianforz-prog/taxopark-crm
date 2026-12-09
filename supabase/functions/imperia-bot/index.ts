@@ -4252,10 +4252,14 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
 }
 
 async function ensureBotSettings() {
-  if (settings) return;
+  if (settings?.token && settings?.webhook_secret) return;
   const { data, error } = await sb.rpc("imperia_bot_settings").single();
-  if (error || !data) throw new Error("not configured");
-  settings = data as { token: string; webhook_secret: string };
+  const token = data?.token ? String(data.token).trim() : "";
+  const webhook = data?.webhook_secret ? String(data.webhook_secret).trim() : "";
+  // Пустые строки из private.settings не считаются настройкой: иначе
+  // отсутствующий заголовок webhook совпадает с пустым секретом и запрос проходит.
+  if (error || !token || !webhook) throw new Error("not configured");
+  settings = { token, webhook_secret: webhook };
 }
 
 function taskSecretOk(secret: string): boolean {

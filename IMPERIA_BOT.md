@@ -37,9 +37,21 @@
 
 Нужна строка `private.park_keys` этого парка. Функция читает `fleet_park_id`, `client_id`, `api_key` из БД, не из репозитория.
 
+## Что уже подключено и почему `/start` молчит
+
+Функция `imperia-bot` выложена в Supabase (`verify_jwt` выключен). Миграция `017` на проекте применена: таблицы `imperia_*` и четыре cron-задания есть. `private.settings.imperia_bot_fn_url` указывает на `/functions/v1/imperia-bot`. Бот «Интерсити 2» при этом не перевыкладывался.
+
+`/start` всё равно молчит, потому что Telegram до функции не доходит и ответить ей нечем:
+
+- В `private.settings` нет непустых `imperia_bot_token` и `imperia_bot_webhook_secret`.
+- Webhook Telegram на эту функцию не установлен.
+- Активного парка с именем `ilike '%империя%'` нет, ключа `imperia_park_id` нет, строки `private.park_keys` для него нет. Для первого приветствия парк не нужен; он нужен для кабинета, смены и авто.
+
+Имена `IMPERIA_BOT_TOKEN`, `IMPERIA_WEBHOOK_SECRET`, `IMPERIA_FLEET_PARK_ID`, `IMPERIA_FLEET_CLIENT_ID`, `IMPERIA_FLEET_API_KEY` привязаны к приложению, но не лежат в этой среде и не в секретах Edge Functions. Строки и `setWebhook` отсюда не ставятся: значений нет, и печатать их нельзя. Пока токен и webhook secret пустые, функция отвечает `not configured` и сообщение в Telegram не отправляет. Пустой секрет запрос без заголовка не пропускает.
+
 ## Секреты (не коммитить и не печатать)
 
-Миграция строки не вставляет. После деплоя их нужно записать в Supabase из уже привязанных env (только имена):
+Миграция секретные строки не вставляет. Их нужно записать в Supabase из уже привязанных env (только имена):
 
 | куда | key / колонка | env |
 |------|----------------|-----|
@@ -62,7 +74,7 @@ Webhook Telegram на `POST /functions/v1/imperia-bot`. Заголовок `secr
 
 Запись сотрудника из бота «Интерсити 2» в `imperia_staff` не копируется. Whitelist пустой, пока не заполнены bootstrap-ключи.
 
-Cron (заголовок `x-imperia-secret`), пока `imperia_bot_fn_url` пустой, завершается ошибкой:
+Cron (заголовок `x-imperia-secret`). URL функции уже записан; пока нет токена и webhook secret, задания получают `not configured`:
 
 | job | расписание UTC | task |
 |-----|----------------|------|
