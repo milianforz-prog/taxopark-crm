@@ -49,7 +49,9 @@ import {
   staffWorkingPage,
   type StaffSection,
   type TariffRuleInfo,
+  FLEET_LIVE_STATUS,
   isFleetOnline,
+  onlineOnOrder,
   summarizeOnline,
   type CarClass,
   type OnlineDriverRow,
@@ -354,7 +356,14 @@ function nextMoscowMidnight(from = new Date()): Date {
   ) - mskMin * 60_000);
 }
 const fullName = (d: Driver) => [d.last_name, d.first_name, d.middle_name].filter(Boolean).join(" ") || "Водитель";
-const STATUS: Record<string, string> = { free: "🟢 свободен", busy: "🟡 занят", in_order: "🚖 на заказе", offline: "⚫ офлайн" };
+const STATUS: Record<string, string> = {
+  free: "🟢 свободен",
+  busy: "🟡 занят",
+  in_order: "🚖 на заказе",
+  in_order_free: "🚖 на заказе",
+  in_order_busy: "🚖 на заказе",
+  offline: "⚫ офлайн",
+};
 const CONTRACT_STATUS: Record<string, string> = {
   requested: "запрошен",
   issued: "выдан",
@@ -1571,8 +1580,8 @@ function shiftChargeIdempotency(shiftId: string, when = new Date()): string {
 }
 
 /**
- * Live «на линии»: статусы из Fleet → CRM, список free/busy/in_order.
- * Дешевле полного синка: только профиль + current_status + авто.
+ * Live «на линии»: только online-статусы Fleet, без выгрузки всего парка.
+ * `in_order` в фильтр не кладём — API его больше не принимает.
  */
 async function refreshOnlineFromFleet(p: Park): Promise<OnlineLiveMeta> {
   const statusRows: Record<string, unknown>[] = [];
@@ -1581,7 +1590,12 @@ async function refreshOnlineFromFleet(p: Park): Promise<OnlineLiveMeta> {
   let scanned = 0;
   while (true) {
     const resp = await fleet(p, "/v1/parks/driver-profiles/list", {
-      query: { park: { id: p.fleet_park_id } },
+      query: {
+        park: {
+          id: p.fleet_park_id,
+          current_status: { status: [...FLEET_LIVE_STATUS] },
+        },
+      },
       fields: {
         driver_profile: ["id", "first_name", "last_name", "middle_name", "phones", "work_status"],
         current_status: ["status", "status_updated_at"],
@@ -3373,7 +3387,7 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
       return edit(chat, msgId,
         `🔄 Синк из Fleet: загружено <b>${result.count}</b> (это «всего» в CRM, включая уволенных).\n` +
         `🟢 На линии: <b>${result.online}</b> ` +
-        `(своб. ${result.byStatus.free} · занят ${result.byStatus.busy} · заказ ${result.byStatus.in_order}).\n` +
+        `(своб. ${result.byStatus.free} · занят ${result.byStatus.busy} · заказ ${onlineOnOrder(result.byStatus)}).\n` +
         `🏷 Класс: catalog lock — sync <b>не перезаписывает</b> car_class.\n` +
         `🔧 Починено незалоченных: <b>${repaired}</b> (Kia Rio → эконом и т.п.).\n` +
         `📚 Классификатор СПб: ${catMeta.models} моделей` +

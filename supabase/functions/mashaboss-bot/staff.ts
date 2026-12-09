@@ -20,8 +20,11 @@ const TZ = "Europe/Moscow";
 /**
  * «На линии» в диспетчерской Яндекс = current_status online.
  * Не путать с work_status=working (весь штат парка).
+ * Fleet больше не отдаёт in_order: на заказе это in_order_free / in_order_busy.
  */
-export const FLEET_ONLINE = ["free", "busy", "in_order"] as const;
+export const FLEET_ONLINE = ["free", "busy", "in_order", "in_order_free", "in_order_busy"] as const;
+/** Статусы, которые принимает фильтр driver-profiles/list. `in_order` API уже не парсит. */
+export const FLEET_LIVE_STATUS = ["free", "busy", "in_order_free", "in_order_busy"] as const;
 export type FleetOnlineStatus = (typeof FLEET_ONLINE)[number];
 
 export type OnlineDriverRow = {
@@ -45,18 +48,27 @@ export type OnlineLiveMeta = {
   scanned?: number;
 };
 
-const ONLINE_RANK: Record<string, number> = { in_order: 0, busy: 1, free: 2 };
+const ONLINE_RANK: Record<string, number> = {
+  in_order: 0, in_order_busy: 0, in_order_free: 1, busy: 2, free: 3,
+};
 
 export function isFleetOnline(status: string | null | undefined): status is FleetOnlineStatus {
   return !!status && (FLEET_ONLINE as readonly string[]).includes(status);
 }
 
 export function summarizeOnline(rows: OnlineDriverRow[]): Record<FleetOnlineStatus, number> {
-  const by: Record<FleetOnlineStatus, number> = { free: 0, busy: 0, in_order: 0 };
+  const by: Record<FleetOnlineStatus, number> = {
+    free: 0, busy: 0, in_order: 0, in_order_free: 0, in_order_busy: 0,
+  };
   for (const row of rows) {
     if (isFleetOnline(row.current_status)) by[row.current_status] += 1;
   }
   return by;
+}
+
+/** На заказе: старый in_order и актуальные in_order_free / in_order_busy. */
+export function onlineOnOrder(by: Record<FleetOnlineStatus, number>): number {
+  return (by.in_order || 0) + (by.in_order_free || 0) + (by.in_order_busy || 0);
 }
 
 export function sortOnlineDrivers(rows: OnlineDriverRow[]): OnlineDriverRow[] {
@@ -212,7 +224,7 @@ async function counts(sb: SupabaseClient, parkId: string): Promise<Counts> {
     drivers_total: driversTotal.count ?? 0,
     drivers_active: driversActive.count ?? 0,
     drivers_fired: driversFired.count ?? 0,
-    drivers_working: driversOnline.count ?? 0, // online free/busy/in_order
+    drivers_working: driversOnline.count ?? 0, // free/busy/in_order_*
     tg_linked,
     regs_new,
     regs_existing,
@@ -1307,7 +1319,7 @@ export async function staffShiftsPage(
 }
 
 /**
- * Водители «на линии» = current_status free/busy/in_order
+ * Водители «на линии» = free / busy / in_order / in_order_free / in_order_busy
  * (как счётчик online в диспетчерской; не весь work_status=working).
  * Предпочтительно передать live из Fleet; иначе — снимок CRM.
  */
@@ -1345,8 +1357,8 @@ export async function staffWorkingPage(
   const lines = [
     `🟢 <b>На линии (Яндекс online)</b> · стр. ${page + 1}`,
     `Всего: <b>${total}</b>` +
-      ` · свободен <b>${by.free}</b> · занят <b>${by.busy}</b> · на заказе <b>${by.in_order}</b>`,
-    "Как «на линии» в диспетчерской: current_status free / busy / in_order",
+      ` · свободен <b>${by.free}</b> · занят <b>${by.busy}</b> · на заказе <b>${onlineOnOrder(by)}</b>`,
+    "Как «на линии» в диспетчерской: free / busy / in_order_free / in_order_busy",
     "(не весь work_status=working и не только «выполняют заказ»).",
     source === "fleet"
       ? `Источник: <b>live Fleet</b>${when ? ` · ${when}` : ""}${scanned != null ? ` · профилей ${scanned}` : ""}.`
