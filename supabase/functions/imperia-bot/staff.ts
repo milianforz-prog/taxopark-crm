@@ -129,8 +129,6 @@ export async function loadStaff(
 }
 
 type Counts = {
-  contracts_issued: number;
-  contracts_requested: number;
   vpn_disabled: number;
   vpn_active: number;
   shifts_active: number;
@@ -171,12 +169,10 @@ async function countParkDriverIds(
 
 async function counts(sb: SupabaseClient, parkId: string): Promise<Counts> {
   const [
-    issued, requested, vpnOff, shifts, apps,
+    vpnOff, shifts, apps,
     driversTotal, driversActive, driversFired, driversOnline,
     vpnActiveRows, tgRows, regNewRows, regExistingRows,
   ] = await Promise.all([
-    sb.from("imperia_contracts").select("id", { count: "exact", head: true }).eq("status", "issued"),
-    sb.from("imperia_contracts").select("id", { count: "exact", head: true }).eq("status", "requested"),
     sb.from("imperia_vpn").select("id", { count: "exact", head: true }).eq("status", "disabled"),
     sb.from("shifts").select("id", { count: "exact", head: true }).eq("park_id", parkId).eq("status", "active"),
     sb.from("imperia_park_applications").select("id", { count: "exact", head: true }).eq("status", "pending"),
@@ -203,8 +199,6 @@ async function counts(sb: SupabaseClient, parkId: string): Promise<Counts> {
   ]);
 
   return {
-    contracts_issued: issued.count ?? 0,
-    contracts_requested: requested.count ?? 0,
     vpn_disabled: vpnOff.count ?? 0,
     vpn_active,
     shifts_active: shifts.count ?? 0,
@@ -350,7 +344,7 @@ export function staffSectionBack(section: StaffSection): Btn {
 }
 
 function queueAttention(c: Counts): number {
-  return c.apps_pending + c.contracts_issued + c.contracts_requested + c.vpn_disabled;
+  return c.apps_pending + c.vpn_disabled;
 }
 
 /** Ключевые цифры шапки: роль + 3–4 метрики; нулевые очереди скрыты. */
@@ -362,8 +356,6 @@ function homeHeaderStats(c: Counts, staff: Staff): string[] {
   ];
   const queueKeys: Array<[number, string]> = [
     [c.apps_pending, `🆕 <b>${c.apps_pending}</b>`],
-    [c.contracts_issued, `📄 <b>${c.contracts_issued}</b>`],
-    [c.contracts_requested, `📝 <b>${c.contracts_requested}</b>`],
     [c.vpn_disabled, `🔐 <b>${c.vpn_disabled}</b>`],
   ];
   for (const [n, label] of queueKeys) {
@@ -416,7 +408,7 @@ export async function staffSection(
   if (section === "q") {
     const lines = [
       "📋 <b>Очереди</b>",
-      "Заявки, регистрации, договоры, VPN.",
+      "Заявки, регистрации, VPN.",
       "",
     ];
     const kb: Btn[][] = [];
@@ -424,8 +416,6 @@ export async function staffSection(
       [c.apps_pending, `🆕 Заявки в парк (${c.apps_pending})`, "SA|0"],
       [c.regs_new, `📲 Новые через бота (${c.regs_new})`, "SRN|0"],
       [c.regs_existing, `✅ Уже в парке (${c.regs_existing})`, "SRE|0"],
-      [c.contracts_issued, `📄 К подписи (${c.contracts_issued})`, "SC|0"],
-      [c.contracts_requested, `📝 Запрошены (${c.contracts_requested})`, "SCR|0"],
       [c.vpn_disabled, `🔐 VPN проблемы (${c.vpn_disabled})`, "SV|0"],
     ];
     let shown = 0;
@@ -706,11 +696,10 @@ export async function staffDriverCard(
   const { data } = await sb.from("drivers").select("*").eq("id", driverId).eq("park_id", parkId).maybeSingle();
   if (!data) return ["Водитель не найден в CRM этого парка.", [[btn("⬅️ К списку", "SD|0")]]];
   const name = [data.last_name, data.first_name, data.middle_name].filter(Boolean).join(" ") || "—";
-  const [{ data: link }, { data: vpn }, { data: shift }, { data: contract }] = await Promise.all([
+  const [{ data: link }, { data: vpn }, { data: shift }] = await Promise.all([
     sb.from("imperia_telegram").select("telegram_id, phone, path").eq("driver_id", driverId).maybeSingle(),
     sb.from("imperia_vpn").select("status, next_charge_at, price").eq("driver_id", driverId).maybeSingle(),
     sb.from("shifts").select("id, status, price").eq("driver_id", driverId).eq("status", "active").maybeSingle(),
-    sb.from("imperia_contracts").select("status").eq("driver_id", driverId).maybeSingle(),
   ]);
   const pct = data.park_percent != null ? `${Number(data.park_percent)}%` : "—";
   const ruleLine = data.work_rule_id
@@ -733,7 +722,6 @@ export async function staffDriverCard(
     `TG: ${link ? `<code>${link.telegram_id}</code> · path=${esc(link.path || "—")}` : "не привязан"}`,
     `VPN: ${vpn ? `${esc(vpn.status)} · ${Number(vpn.price)} ₽` : "нет"}`,
     `Смена бота: ${shift ? `active · ${Number(shift.price)} ₽` : "нет"}`,
-    `Договор: ${contract ? esc(contract.status) : "нет"}`,
     `<code>${esc(driverId)}</code>`,
   ].filter(Boolean).join("\n");
   const backKb: Btn[][] = [[btn("⬅️ К списку", "SD|0")]];
@@ -1113,108 +1101,6 @@ async function driverLabel(sb: SupabaseClient, driverId: string): Promise<string
   const name = [data.last_name, data.first_name, data.middle_name].filter(Boolean).join(" ") || "Без имени";
   const ph = data.phone ? ` · ${data.phone}` : "";
   return `${name}${ph}`;
-}
-
-export async function staffContractsPage(
-  sb: SupabaseClient,
-  status: "issued" | "requested",
-  page: number,
-): Promise<[string, Btn[][]]> {
-  const from = page * PAGE;
-  const { data, count } = await sb.from("imperia_contracts")
-    .select("id, driver_id, full_name, status, issued_at, requested_at", { count: "exact" })
-    .eq("status", status)
-    .order(status === "issued" ? "issued_at" : "requested_at", { ascending: false })
-    .range(from, from + PAGE - 1);
-  const total = count ?? 0;
-  const title = status === "issued"
-    ? "Договоры на подписи (ждут файл от админа)"
-    : "Договоры запрошены (анкета)";
-  if (!data?.length) {
-    return [`📄 <b>${title}</b>\n\nСписок пуст.`, [[staffSectionBack("q")]]];
-  }
-  const lines = [
-    `📄 <b>${title}</b> · стр. ${page + 1}`,
-    status === "issued"
-      ? "Подпишите PDF и <b>загрузите</b> файл в бота — только тогда водитель получит договор."
-      : "",
-    "",
-  ].filter((x) => x !== undefined);
-  const kb: Btn[][] = [];
-  for (const row of data) {
-    const label = row.full_name || await driverLabel(sb, row.driver_id);
-    const when = row.issued_at || row.requested_at;
-    lines.push(`• ${esc(label)}${when ? ` · ${fmt(when)}` : ""}`);
-    kb.push([btn(`ℹ️ ${String(label).slice(0, 28)}`, `SCI|${row.driver_id}`)]);
-    if (status === "issued") {
-      kb.push([btn(`📤 Загрузить подписанный · ${String(label).slice(0, 18)}`, `SCU|${row.driver_id}`)]);
-    }
-  }
-  const nav: Btn[] = [];
-  if (page > 0) nav.push(btn("⬅️", `${status === "issued" ? "SC" : "SCR"}|${page - 1}`));
-  if (from + PAGE < total) nav.push(btn("➡️", `${status === "issued" ? "SC" : "SCR"}|${page + 1}`));
-  if (nav.length) kb.push(nav);
-  kb.push([staffSectionBack("q")]);
-  return [lines.join("\n"), kb];
-}
-
-export async function markContractSignedWithFile(
-  sb: SupabaseClient,
-  driverId: string,
-  fileId: string,
-  fileName: string | null,
-  staffTelegramId: number,
-): Promise<{ ok: boolean; name?: string; telegramId?: number; error?: string }> {
-  const { data: before } = await sb.from("imperia_contracts")
-    .select("full_name, status, telegram_id")
-    .eq("driver_id", driverId).maybeSingle();
-  if (!before) return { ok: false, error: "Договор не найден" };
-  if (before.status === "signed") return { ok: false, error: "Уже подписан" };
-  if (before.status !== "issued" && before.status !== "requested") {
-    return { ok: false, error: "Нельзя подписать в этом статусе" };
-  }
-  if (!fileId) return { ok: false, error: "Нет файла" };
-  const { error } = await sb.from("imperia_contracts").update({
-    status: "signed",
-    signed_at: new Date().toISOString(),
-    signed_file_id: fileId,
-    signed_file_name: fileName,
-    signed_by_telegram_id: staffTelegramId,
-  }).eq("driver_id", driverId).in("status", ["requested", "issued"]);
-  if (error) return { ok: false, error: error.message };
-  return {
-    ok: true,
-    name: before.full_name || undefined,
-    telegramId: before.telegram_id ? Number(before.telegram_id) : undefined,
-  };
-}
-
-export async function contractInfo(
-  sb: SupabaseClient,
-  driverId: string,
-): Promise<[string, Btn[][]]> {
-  const { data } = await sb.from("imperia_contracts").select("*").eq("driver_id", driverId).maybeSingle();
-  if (!data) return ["Договор не найден.", [[btn("⬅️", "SCR|0")]]];
-  const text = [
-    `📄 <b>${esc(data.full_name || await driverLabel(sb, driverId))}</b>`,
-    `Статус: <b>${data.status}</b>`,
-    data.citizenship ? `Гражданство: ${esc(data.citizenship)}` : "",
-    data.passport_number ? `Паспорт: ${esc(data.passport_number)}` : "",
-    data.inn ? `ИНН: ${esc(data.inn)}` : "",
-    data.address ? `Адрес: ${esc(data.address)}` : "",
-    "",
-    data.status === "issued"
-      ? "Черновик ушёл сотрудникам. Подпишите и <b>загрузите PDF</b> — водитель получит файл только после загрузки."
-      : data.status === "signed"
-      ? `Подписан${data.signed_file_name ? `: ${esc(data.signed_file_name)}` : ""}.`
-      : "Анкета ещё заполняется.",
-  ].filter(Boolean).join("\n");
-  const kb: Btn[][] = [];
-  if (data.status === "issued" || data.status === "requested") {
-    kb.push([btn("📤 Загрузить подписанный файл", `SCU|${driverId}`)]);
-  }
-  kb.push([btn("⬅️ К списку", data.status === "issued" ? "SC|0" : "SCR|0")]);
-  return [text, kb];
 }
 
 export async function staffVpnPage(
@@ -1608,17 +1494,4 @@ export async function removeStaffMember(
   const { error } = await sb.from("imperia_staff").update({ active: false }).eq("id", staffId);
   if (error) return { ok: false, error: error.message };
   return { ok: true };
-}
-
-export async function notifyDriverSigned(
-  sendFn: (chat: number, text: string, markup?: unknown) => Promise<unknown>,
-  sb: SupabaseClient,
-  driverId: string,
-) {
-  const { data } = await sb.from("imperia_contracts").select("telegram_id, full_name").eq("driver_id", driverId).maybeSingle();
-  if (data?.telegram_id) {
-    await sendFn(Number(data.telegram_id),
-      `✅ Договор <b>${esc(data.full_name || "")}</b> подписан администратором.\n` +
-      "Ниже — файл, загруженный в бота. Смена и VPN доступны в кабинете.");
-  }
 }

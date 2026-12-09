@@ -1,12 +1,10 @@
 // Telegram-бот парка «Империя».
-// Клон intercity2-bot: те же водительские потоки (заявка, кабинет, смена, авто, договор).
+// Клон intercity2-bot: заявка, кабинет, смена, авто. Трудового договора в этом боте нет.
 // Таблицы и RPC — imperia_*. Бот «Интерсити 2» этим кодом не вызывается.
-// Смена · регистрация с трудовым договором · VPN 249 ₽/мес.
+// Смена · регистрация · VPN 249 ₽/мес.
 // Токен и ключи Fleet читаются из БД (private.settings / private.park_keys), не из репозитория.
 // Деплой/setWebhook не входят в эту задачу — только код.
 import { createClient } from "jsr:@supabase/supabase-js@2";
-import { defaultContractDates, type ContractFields } from "./contract/employer.ts";
-import { generateContractFiles } from "./contract/generate.ts";
 import {
   addStaffMember,
   buildShiftReport,
@@ -17,12 +15,9 @@ import {
   CAR_CLASS_LABEL,
   CAR_CLASSES,
   CITY_LABEL,
-  contractInfo,
   EMP_LABEL,
   listStaffTelegramIds,
   loadStaff,
-  markContractSignedWithFile,
-  notifyDriverSigned,
   PARK_PERCENTS,
   parseWorkRulePercent,
   removeStaffMember,
@@ -32,7 +27,6 @@ import {
   staffAppsPage,
   staffBotRegsPage,
   staffBulkDriversPage,
-  staffContractsPage,
   staffDriverCard,
   staffDriverSearch,
   staffDriversPage,
@@ -187,10 +181,6 @@ type Link = {
   telegram_id: number; driver_id: string; phone: string;
   is_existing: boolean; path: "new" | "existing" | null;
 };
-type Contract = {
-  id: string; driver_id: string; status: "requested" | "issued" | "signed";
-  full_name: string | null;
-};
 type VpnRow = {
   id: string; driver_id: string; status: string; access_uri: string | null;
   provider_user_id: string | null; provider: string; price: number;
@@ -300,22 +290,20 @@ const answer = (id: string, text = "", alert = false) =>
 const btn = (text: string, data: string): Btn => ({ text, callback_data: data });
 
 const BTN_CABINET = "👤 Кабинет";
-const BTN_CONTRACT = "📄 Трудовой договор";
 const BTN_VPN = "🔐 Получить VPN";
 const BTN_LOGOUT = "🚪 Выйти";
 const MAIN_KB = {
   keyboard: [
-    [{ text: BTN_CABINET }, { text: BTN_CONTRACT }],
-    [{ text: BTN_VPN }, { text: BTN_LOGOUT }],
+    [{ text: BTN_CABINET }, { text: BTN_VPN }],
+    [{ text: BTN_LOGOUT }],
   ],
   resize_keyboard: true,
   is_persistent: true,
 };
 const MAIN_KB_WITH_ADMIN = {
   keyboard: [
-    [{ text: BTN_CABINET }, { text: BTN_CONTRACT }],
-    [{ text: BTN_VPN }, { text: BTN_ADMIN }],
-    [{ text: BTN_LOGOUT }],
+    [{ text: BTN_CABINET }, { text: BTN_VPN }],
+    [{ text: BTN_ADMIN }, { text: BTN_LOGOUT }],
   ],
   resize_keyboard: true,
   is_persistent: true,
@@ -358,11 +346,6 @@ function nextMoscowMidnight(from = new Date()): Date {
 }
 const fullName = (d: Driver) => [d.last_name, d.first_name, d.middle_name].filter(Boolean).join(" ") || "Водитель";
 const STATUS: Record<string, string> = { free: "🟢 свободен", busy: "🟡 занят", in_order: "🚖 на заказе", offline: "⚫ офлайн" };
-const CONTRACT_STATUS: Record<string, string> = {
-  requested: "запрошен",
-  issued: "выдан",
-  signed: "подписан",
-};
 
 // ---------- данные ----------
 
@@ -722,11 +705,6 @@ function createCarSummary(payload: Record<string, unknown>): string {
   ].join("\n");
 }
 
-async function getContract(driverId: string): Promise<Contract | null> {
-  const { data } = await sb.from("imperia_contracts").select("id, driver_id, status, full_name").eq("driver_id", driverId).maybeSingle();
-  return data as Contract | null;
-}
-
 async function getVpn(driverId: string): Promise<VpnRow | null> {
   const { data } = await sb.from("imperia_vpn").select("*").eq("driver_id", driverId).maybeSingle();
   return data ? { ...data, price: Number(data.price) } as VpnRow : null;
@@ -992,11 +970,6 @@ async function shiftConfirmScreen(
   ]];
 }
 
-/** После появления в парке смена/VPN доступны; договор — по желанию позже. */
-function unlocked(_link: Link, _contract: Contract | null): boolean {
-  return true;
-}
-
 function pathChoiceText(name: string): [string, Btn[][]] {
   const skipSms = smsAuthDisabled();
   const text = [
@@ -1043,9 +1016,9 @@ async function getDialog(tgId: number): Promise<{ step: string; payload: Record<
 
 // ---------- экраны ----------
 
-async function cabinet(p: Park, d: Driver, link: Link): Promise<[string, Btn[][]]> {
-  const [shift, display, contract, vpn] = await Promise.all([
-    activeShift(d.id), resolveDriverDisplayClass(p, d), getContract(d.id), getVpn(d.id),
+async function cabinet(p: Park, d: Driver, _link: Link): Promise<[string, Btn[][]]> {
+  const [shift, display, vpn] = await Promise.all([
+    activeShift(d.id), resolveDriverDisplayClass(p, d), getVpn(d.id),
   ]);
   // цена смены — тем же каталожным классом, что и в шапке кабинета
   const offer = display.car
@@ -1057,7 +1030,6 @@ async function cabinet(p: Park, d: Driver, link: Link): Promise<[string, Btn[][]
       car: null as FleetCar | null,
       source: display.source,
     };
-  const ok = unlocked(link, contract);
   const carTitle = display.car
     ? carLabel(display.car)
     : [[d.car_brand, d.car_model].filter(Boolean).join(" ") || d.car, d.car_number]
@@ -1073,15 +1045,8 @@ async function cabinet(p: Park, d: Driver, link: Link): Promise<[string, Btn[][]
       : "🏷 Класс авто: не определён",
     `📍 Сейчас: ${STATUS[d.current_status || "offline"] || STATUS.offline}`,
     "",
-    `📄 Договор: <b>${
-      contract?.status === "issued" ? "на подписи у админа" :
-      contract ? CONTRACT_STATUS[contract.status] : "не оформлен"
-    }</b>` +
-    (contract?.status === "signed" ? "" : " (можно оформить позже)"),
-    "",
   ];
   const kb: Btn[][] = [];
-  void ok;
 
   if (shift) {
     // День смены = число списаний (1 при включении, далее cron 00:00 МСК), не «полные сутки».
@@ -1126,29 +1091,12 @@ async function cabinet(p: Park, d: Driver, link: Link): Promise<[string, Btn[][]
     lines.push(`🔐 VPN не подключён · ${money(VPN_PRICE)}/мес`);
     kb.push([btn("🔐 Получить VPN", "V")]);
   }
-  if (!contract || contract.status !== "signed") {
-    kb.push([btn("📄 Трудовой договор", "C")]);
-  }
   kb.push([btn("🔄 Обновить", "R")]);
   kb.push([btn("↩️ Сменить режим (новый / уже работаю)", "P")]);
   return [lines.join("\n"), kb];
 }
 
-// ---------- регистрация / договор ----------
-
-const FIELD_STEPS: { key: keyof ContractFields; prompt: string }[] = [
-  { key: "full_name", prompt: "Введите <b>ФИО</b> полностью:" },
-  { key: "citizenship", prompt: "Укажите <b>гражданство</b> (например, КИРГИЗИЯ / РФ):" },
-  { key: "birth_date", prompt: "Дата рождения в формате <b>ДД.ММ.ГГГГ</b>:" },
-  { key: "passport_number", prompt: "Серия и номер <b>паспорта</b>:" },
-  { key: "passport_issued_at", prompt: "Дата выдачи паспорта <b>ДД.ММ.ГГГГ</b>:" },
-  { key: "passport_expires_at", prompt: "Срок действия паспорта <b>ДД.ММ.ГГГГ</b>:" },
-  { key: "passport_issuer", prompt: "Кем выдан паспорт:" },
-  { key: "birth_place", prompt: "Место рождения:" },
-  { key: "inn", prompt: "<b>ИНН</b>:" },
-  { key: "snils", prompt: "<b>СНИЛС</b>:" },
-  { key: "address", prompt: "Адрес учёта / проживания:" },
-];
+// ---------- регистрация ----------
 
 function parseRuDate(text: string): string | null {
   const m = text.trim().match(/^(\d{1,2})[./](\d{1,2})[./](\d{4})$/);
@@ -1156,117 +1104,6 @@ function parseRuDate(text: string): string | null {
   const d = Number(m[1]), mo = Number(m[2]), y = Number(m[3]);
   if (mo < 1 || mo > 12 || d < 1 || d > 31) return null;
   return `${y}-${String(mo).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
-}
-
-async function startContract(chat: number, tgId: number, d: Driver) {
-  const existing = await getContract(d.id);
-  if (existing?.status === "signed") {
-    return send(chat, `✅ Договор уже <b>подписан</b> (${esc(existing.full_name || "")}).`, driverKb(false));
-  }
-  if (existing?.status === "issued") {
-    return send(chat,
-      `📄 Договор на подписи у администрации.\n` +
-      `Черновик уже у сотрудников. Вы получите <b>подписанный файл</b> в боте только после того, ` +
-      `как админ загрузит его обратно.`,
-      driverKb(false));
-  }
-  const dates = defaultContractDates();
-  await sb.from("imperia_contracts").upsert({
-    driver_id: d.id,
-    telegram_id: tgId,
-    status: "requested",
-    salary: 40000,
-    employer_name: "ООО «АВТОСИЛА»",
-    contract_start: dates.contract_start,
-    contract_end: dates.contract_end,
-    requested_at: new Date().toISOString(),
-  }, { onConflict: "driver_id" });
-  await setDialog(tgId, "f0", { ...dates });
-  await send(chat,
-    "📄 <b>Трудовой договор</b>\n\n" +
-    "Работодатель: <b>ООО «АВТОСИЛА»</b>\n" +
-    "Должность: водитель такси · оклад <b>40 000 ₽</b> · срок <b>1 год</b>\n\n" +
-    "Заполните данные по шагам. " + FIELD_STEPS[0].prompt,
-    { remove_keyboard: true });
-}
-
-async function finishContract(chat: number, tgId: number, d: Driver, payload: Record<string, unknown>) {
-  const dates = defaultContractDates();
-  const fields: ContractFields = {
-    full_name: String(payload.full_name || ""),
-    citizenship: String(payload.citizenship || ""),
-    birth_date: String(payload.birth_date || ""),
-    passport_number: String(payload.passport_number || ""),
-    passport_issued_at: String(payload.passport_issued_at || ""),
-    passport_expires_at: String(payload.passport_expires_at || ""),
-    passport_issuer: String(payload.passport_issuer || ""),
-    birth_place: String(payload.birth_place || ""),
-    inn: String(payload.inn || ""),
-    snils: String(payload.snils || ""),
-    address: String(payload.address || ""),
-    contract_start: String(payload.contract_start || dates.contract_start),
-    contract_end: String(payload.contract_end || dates.contract_end),
-  };
-  await send(chat, "⏳ Формирую договор (PDF и Word)…");
-  let files;
-  try {
-    files = await generateContractFiles(fields);
-  } catch (e) {
-    console.error("generateContractFiles:", e);
-    return send(chat,
-      `❌ Не удалось сформировать PDF: ${esc(String(e).slice(0, 200))}\nПопробуйте ещё раз или напишите диспетчеру.`,
-      driverKb(false));
-  }
-  const now = new Date().toISOString();
-  await sb.from("imperia_contracts").upsert({
-    driver_id: d.id,
-    telegram_id: tgId,
-    status: "issued",
-    ...fields,
-    salary: 40000,
-    employer_name: "ООО «АВТОСИЛА»",
-    issued_at: now,
-  }, { onConflict: "driver_id" });
-  await clearDialog(tgId);
-
-  const asBlobPart = (u: Uint8Array) =>
-    u.buffer.slice(u.byteOffset, u.byteOffset + u.byteLength) as ArrayBuffer;
-
-  // Черновик — только сотрудникам. Водителю файл после загрузки админом.
-  const staffIds = await listStaffTelegramIds(sb);
-  for (const staffChat of staffIds) {
-    try {
-      const pdf = new FormData();
-      pdf.append("chat_id", String(staffChat));
-      pdf.append("caption",
-        `📄 <b>Договор на подпись</b>\n` +
-        `${fields.full_name}\n` +
-        `Водитель TG: <code>${tgId}</code>\n` +
-        `Подпишите и загрузите файл: Админ → «📄 К подписи» → «📤 Загрузить».`);
-      pdf.append("parse_mode", "HTML");
-      pdf.append("document", new Blob([asBlobPart(files.pdf)], { type: "application/pdf" }), `${files.fileBase}.pdf`);
-      await tgForm("sendDocument", pdf);
-
-      const docx = new FormData();
-      docx.append("chat_id", String(staffChat));
-      docx.append("document", new Blob([asBlobPart(files.docx)], {
-        type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-      }), `${files.fileBase}.docx`);
-      await tgForm("sendDocument", docx);
-
-      await send(staffChat,
-        `📤 После подписи: Админ → «📄 К подписи» → выберите водителя → «📤 Загрузить подписанный».\n` +
-        `Только загруженный файл уйдёт водителю.`);
-    } catch (e) {
-      console.error("contract notify staff:", staffChat, e);
-    }
-  }
-
-  await send(chat,
-    "✅ Анкета принята. Черновик договора <b>отправлен сотрудникам на подпись</b>.\n\n" +
-    "Вам придёт <b>подписанный файл</b> в этот чат только после того, как админ загрузит его в бота.\n" +
-    "Смена уже доступна; статус «подписан» появится после загрузки файла админом.",
-    driverKb(false));
 }
 
 // ---------- VPN ----------
@@ -1873,11 +1710,7 @@ async function bulkChargeParkDrivers(
 }
 
 /** Показать подтверждение оплаты VPN (без списания). */
-async function askVpnPaymentConfirm(chat: number, p: Park, d: Driver, link: Link) {
-  const contract = await getContract(d.id);
-  if (!unlocked(link, contract)) {
-    return send(chat, "🔒 VPN для новых водителей доступен после статуса договора «подписан».", driverKb(false));
-  }
+async function askVpnPaymentConfirm(chat: number, p: Park, d: Driver, _link: Link) {
   const vpn = await getVpn(d.id);
   if (vpn?.status === "active" && vpn.access_uri) {
     return sendVpnKey(chat, vpn.access_uri);
@@ -1905,11 +1738,7 @@ async function askVpnPaymentConfirm(chat: number, p: Park, d: Driver, link: Link
 }
 
 /** После подтверждения: создать ключ, списать, отправить чек и ключ. */
-async function issueVpn(chat: number, tgId: number, p: Park, d: Driver, link: Link) {
-  const contract = await getContract(d.id);
-  if (!unlocked(link, contract)) {
-    return send(chat, "🔒 VPN для новых водителей доступен после статуса договора «подписан».", driverKb(false));
-  }
+async function issueVpn(chat: number, tgId: number, p: Park, d: Driver, _link: Link) {
   let vpn = await getVpn(d.id);
   if (vpn?.status === "active" && vpn.access_uri) {
     return sendVpnKey(chat, vpn.access_uri);
@@ -2078,8 +1907,7 @@ async function beginNewDriver(chat: number, tgId: number) {
     "🆕 <b>Новый водитель</b>\n\n" +
     "Заполните анкету → заявка уйдёт сотрудникам парка.\n" +
     "В парк добавим <b>только после подтверждения</b> админом или сотрудником.\n" +
-    "После добавления спишется <b>3000 ₽</b> — плата за подключение.\n" +
-    "Трудовой договор — по желанию позже." +
+    "После добавления спишется <b>3000 ₽</b> — плата за подключение." +
     refHint + "\n" +
     "Введите <b>ФИО</b> как в водительском удостоверении (Фамилия Имя Отчество):",
     { remove_keyboard: true });
@@ -2195,8 +2023,7 @@ async function finishParkAddAndOpenCabinet(
   const d = { ...(d0 as Driver), balance: Number(d0?.balance || 0) };
   const staffMember = await loadStaff(sb, tgId);
   await send(chat,
-    "✅ <b>Вы в парке «Империя»</b>. Можно включать смену.\n" +
-    "Трудовой договор — кнопкой «📄 Трудовой договор», когда будете готовы.",
+    "✅ <b>Вы в парке «Империя»</b>. Можно включать смену.",
     driverKb(!!staffMember));
   const link: Link = {
     telegram_id: tgId, driver_id: driverId, phone: fleetPhone, is_existing: false, path: "new",
@@ -2465,52 +2292,6 @@ async function onMessage(msg: any) {
   if (msg.chat?.type !== "private") return;
   const chat = msg.chat.id as number;
   const tgId = msg.from.id as number;
-
-  // админ загружает подписанный договор (документ)
-  if (msg.document) {
-    const dialogUp = await getDialog(tgId);
-    if (dialogUp?.step === "staff_contract_upload") {
-      const staffUp = await loadStaff(sb, tgId);
-      if (!staffUp) {
-        await clearDialog(tgId);
-        return send(chat, "Нет доступа сотрудника.");
-      }
-      const driverId = String(dialogUp.payload.driver_id || "");
-      if (!driverId) {
-        await clearDialog(tgId);
-        return send(chat, "Сессия загрузки сброшена. Откройте договор снова.", staffKeyboard(false));
-      }
-      const fileId = String(msg.document.file_id || "");
-      const fileName = msg.document.file_name ? String(msg.document.file_name) : "signed.pdf";
-      const result = await markContractSignedWithFile(sb, driverId, fileId, fileName, tgId);
-      if (!result.ok) {
-        return send(chat, `❌ ${esc(result.error || "Ошибка")}`, staffKeyboard(true));
-      }
-      await clearDialog(tgId);
-      await send(chat,
-        `✅ Договор <b>${esc(result.name || "")}</b> подписан (файл принят).\n` +
-        "Отправляю файл водителю…",
-        staffKeyboard(true));
-      if (result.telegramId) {
-        try {
-          await notifyDriverSigned(send, sb, driverId);
-          await tg("sendDocument", {
-            chat_id: result.telegramId,
-            document: fileId,
-            caption: `📄 Подписанный трудовой договор — ${result.name || ""}`,
-          });
-        } catch (e) {
-          console.error("send signed to driver:", e);
-          await send(chat, "⚠️ Файл принят, но не удалось отправить водителю в TG. Перешлите вручную.");
-        }
-      } else {
-        await send(chat, "⚠️ У договора нет telegram_id водителя — перешлите файл вручную.");
-      }
-      const [text, kb] = await staffContractsPage(sb, "issued", 0);
-      await send(chat, text, { inline_keyboard: kb });
-      return;
-    }
-  }
 
   if (msg.contact) {
     if (msg.contact.user_id !== tgId) {
@@ -2962,43 +2743,8 @@ async function onMessage(msg: any) {
   let d = d0;
   staff = staff || await loadStaff(sb, tgId);
 
-  if (dialog?.step?.startsWith("f") && msg.text && !msg.text.startsWith("/")) {
-    const idx = Number(dialog.step.slice(1));
-    const step = FIELD_STEPS[idx];
-    if (!step) {
-      await clearDialog(tgId);
-      return send(chat, "Сессия регистрации сброшена. Нажмите «📄 Трудовой договор».", driverKb(!!staff));
-    }
-    let value = String(msg.text).trim();
-    if (step.key.endsWith("_date") || step.key.includes("issued") || step.key.includes("expires") || step.key === "birth_date") {
-      const iso = parseRuDate(value);
-      if (!iso) {
-        await send(chat, "Не понял дату. Введите в формате <b>ДД.ММ.ГГГГ</b>.");
-        return;
-      }
-      value = iso;
-    }
-    const payload = { ...dialog.payload, [step.key]: value };
-    const next = idx + 1;
-    if (next < FIELD_STEPS.length) {
-      await setDialog(tgId, `f${next}`, payload);
-      await send(chat, `✅ Сохранил.\n\n${FIELD_STEPS[next].prompt}`);
-      return;
-    }
-    await setDialog(tgId, "confirm", payload);
-    const dates = defaultContractDates();
-    await send(chat,
-      "Проверьте данные:\n\n" +
-      `ФИО: <b>${esc(payload.full_name)}</b>\n` +
-      `Гражданство: ${esc(payload.citizenship)}\n` +
-      `Дата рождения: ${esc(payload.birth_date)}\n` +
-      `Паспорт: ${esc(payload.passport_number)}\n` +
-      `ИНН: ${esc(payload.inn)} · СНИЛС: ${esc(payload.snils)}\n` +
-      `Адрес: ${esc(payload.address)}\n` +
-      `Срок договора: ${esc(payload.contract_start || dates.contract_start)} — ${esc(payload.contract_end || dates.contract_end)}\n` +
-      `Работодатель: ООО «АВТОСИЛА» · оклад 40 000 ₽`,
-      { inline_keyboard: [[btn("✅ Сформировать договор", "COK"), btn("❌ Заново", "C")]] });
-    return;
+  if (dialog?.step === "confirm" || /^f\d+$/.test(dialog?.step || "") || dialog?.step === "staff_contract_upload") {
+    await clearDialog(tgId);
   }
 
   if (msg.text === BTN_LOGOUT) {
@@ -3015,9 +2761,6 @@ async function onMessage(msg: any) {
     return;
   }
 
-  if (msg.text === BTN_CONTRACT || msg.text === "/contract") {
-    return startContract(chat, tgId, d);
-  }
   if (msg.text === BTN_VPN || msg.text === "/vpn") {
     return askVpnPaymentConfirm(chat, parkOk, d, link);
   }
@@ -3165,33 +2908,6 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
     } catch { /* ignore */ }
     const [text, kb] = await staffAppsPage(sb, 0);
     return edit(chat, msgId, `Отклонено: ${esc(app.full_name)}.\n\n` + text, kb);
-  }
-  if (data.startsWith("SC|") || data.startsWith("SCR|")) {
-    await answer(cq.id);
-    const status = data.startsWith("SCR") ? "requested" : "issued";
-    const page = Number(data.split("|")[1] || 0);
-    const [text, kb] = await staffContractsPage(sb, status, page);
-    return edit(chat, msgId, text, kb);
-  }
-  if (data.startsWith("SCI|")) {
-    await answer(cq.id);
-    const driverId = data.slice(4);
-    const [text, kb] = await contractInfo(sb, driverId);
-    return edit(chat, msgId, text, kb);
-  }
-  if (data.startsWith("SCU|")) {
-    const driverId = data.slice(4);
-    await answer(cq.id);
-    await setDialog(cq.from.id, "staff_contract_upload", { driver_id: driverId });
-    return send(chat,
-      "📤 Пришлите <b>подписанный файл</b> договора (PDF/DOC) одним сообщением-документом.\n" +
-      "После приёма файла статус станет «подписан» и <b>этот же файл</b> уйдёт водителю.\n" +
-      "Без загрузки файла водитель договор не получит.",
-      staffKeyboard(alsoDriver));
-  }
-  // старая кнопка «отметить подписанным» без файла — больше не действует
-  if (data.startsWith("SCS|")) {
-    return answer(cq.id, "Нужна загрузка файла: «📤 Загрузить подписанный»", true);
   }
   if (data.startsWith("SV|")) {
     await answer(cq.id);
@@ -3581,7 +3297,6 @@ async function onCallback(cq: any) {
   // админ-колбэки (S…) — только сотрудникам, профиль водителя не обязателен.
   // Не ловить SCY| (выбор города при «Включить смену» у обычного водителя).
   if (data === "S" || data.startsWith("SM|") ||
-      data.startsWith("SC|") || data.startsWith("SCR|") || data.startsWith("SCI|") || data.startsWith("SCU|") ||
       data.startsWith("SV") || data.startsWith("SH") ||
       data === "SHRF" || data.startsWith("SW") ||
       data === "SP" || data.startsWith("SPE") || data.startsWith("SA") || data.startsWith("SD") ||
@@ -3839,7 +3554,7 @@ async function onCallback(cq: any) {
         const d = await refresh(p, linked.driver);
         const freshLink: Link = { ...linked.link, path: "new", is_existing: false };
         const [text, kb] = await cabinet(p, d, freshLink);
-        return edit(chat, msgId, "Кабинет (договор можно оформить позже):\n\n" + text, kb);
+        return edit(chat, msgId, "Кабинет:\n\n" + text, kb);
       }
       return beginNewDriver(chat, cq.from.id);
     }
@@ -3881,20 +3596,6 @@ async function onCallback(cq: any) {
     return edit(chat, msgId, text, kb);
   }
 
-  if (data === "C") {
-    await answer(cq.id);
-    return startContract(chat, cq.from.id, d);
-  }
-
-  if (data === "COK") {
-    const dialog = await getDialog(cq.from.id);
-    await answer(cq.id);
-    if (!dialog || dialog.step !== "confirm") {
-      return send(chat, "Данные устарели. Начните договор заново.", driverKb(!!staff));
-    }
-    return finishContract(chat, cq.from.id, d, dialog.payload);
-  }
-
   if (data === "V" || data === "VSHOW" || data === "VOK") {
     await answer(cq.id);
     if (data === "VSHOW") {
@@ -3910,10 +3611,6 @@ async function onCallback(cq: any) {
   }
 
   if (data === "B") {
-    const contract = await getContract(d.id);
-    if (!unlocked(link, contract)) {
-      return answer(cq.id, "Сначала нужен подписанный договор", true);
-    }
     await answer(cq.id);
     // Город и 6%/8% — только в этом флоу, не при «Уже работаю».
     return askShiftCity(chat, msgId);
@@ -3921,10 +3618,6 @@ async function onCallback(cq: any) {
 
   // город при «Включить смену» → далее выбор авто; % применится после оплаты
   if (data.startsWith("SCY|")) {
-    const contract = await getContract(d.id);
-    if (!unlocked(link, contract)) {
-      return answer(cq.id, "Сначала нужен подписанный договор", true);
-    }
     const city = parseCityCode(data.slice(4));
     await answer(cq.id, CITY_LABEL[city]);
     await sb.from("drivers").update({
@@ -4084,8 +3777,6 @@ async function onCallback(cq: any) {
   if (data === "Y") return buyShift(cq, p, d, link);
 
   if (data === "X") {
-    const contract = await getContract(d.id);
-    if (!unlocked(link, contract)) return answer(cq.id, "Нет доступа к смене", true);
     const shift = await activeShift(d.id);
     if (!shift) {
       await answer(cq.id, "Смена не подключена");
@@ -4392,9 +4083,6 @@ async function onCreateCarCallback(
 async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
   const chat = cq.message.chat.id as number;
   const msgId = cq.message.message_id as number;
-  const contract = await getContract(d.id);
-  if (!unlocked(link, contract)) return answer(cq.id, "Нужен подписанный договор", true);
-
   const dialog = await getDialog(cq.from.id);
   if (!dialog || dialog.step !== "shift_confirm") {
     return answer(cq.id, "Сначала выберите авто", true);

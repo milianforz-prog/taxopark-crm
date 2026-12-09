@@ -1,5 +1,6 @@
 -- Бот парка «Империя»: отдельные таблицы, RPC и cron (префикс imperia_).
--- Клон схемы бота «Интерсити 2» (миграции 005–016). Объекты i2_* и функция intercity2-bot не изменяются.
+-- Клон схемы бота «Интерсити 2» (миграции 005–016), без трудового договора.
+-- Объекты i2_* и функция intercity2-bot не изменяются.
 -- Общие колонки public.drivers / public.shifts добавляются только если их ещё нет
 -- (их уже создают миграции Интерсити 2). Данные чужих смен эта миграция не обновляет.
 --
@@ -44,35 +45,7 @@ create table public.imperia_dialog (
   updated_at timestamptz not null default now()
 );
 
--- трудовой договор: запрошен / выдан / подписан
-create table public.imperia_contracts (
-  id uuid primary key default gen_random_uuid(),
-  driver_id text not null references public.drivers on delete cascade,
-  telegram_id bigint,
-  status text not null default 'requested'
-    check (status in ('requested', 'issued', 'signed')),
-  full_name text,
-  citizenship text,
-  birth_date date,
-  passport_number text,
-  passport_issued_at date,
-  passport_expires_at date,
-  passport_issuer text,
-  birth_place text,
-  inn text,
-  snils text,
-  address text,
-  contract_start date,
-  contract_end date,
-  salary numeric(12, 2) not null default 40000,
-  employer_name text not null default 'ООО «АВТОСИЛА»',
-  requested_at timestamptz not null default now(),
-  issued_at timestamptz,
-  signed_at timestamptz,
-  signed_by uuid,
-  unique (driver_id)
-);
-create index imperia_contracts_status_idx on public.imperia_contracts (status);
+-- Трудовой договор в боте «Империя» не используется (нет таблицы imperia_contracts).
 
 -- VPN-подписка: колонка создаётся с историческим default 500, ниже выставляется 249 ₽/мес.
 create table public.imperia_vpn (
@@ -97,11 +70,9 @@ create index imperia_vpn_due_idx on public.imperia_vpn (next_charge_at)
 
 alter table public.imperia_telegram enable row level security;
 alter table public.imperia_dialog enable row level security;
-alter table public.imperia_contracts enable row level security;
 alter table public.imperia_vpn enable row level security;
 
 create policy "staff read imperia_telegram" on public.imperia_telegram for select to authenticated using (public.is_staff());
-create policy "staff read imperia_contracts" on public.imperia_contracts for select to authenticated using (public.is_staff());
 create policy "staff read imperia_vpn" on public.imperia_vpn for select to authenticated using (public.is_staff());
 
 -- поиск водителя только в парке «Империя»
@@ -146,20 +117,6 @@ language sql stable security definer set search_path = '' as $$
          (select value from private.settings where key = 'imperia_bot_webhook_secret');
 $$;
 
--- диспетчер отмечает договор как подписанный
-create or replace function public.imperia_mark_contract_signed(p_driver_id text) returns void
-language plpgsql security definer set search_path = '' as $$
-begin
-  if not public.is_staff() then raise exception 'Нет доступа'; end if;
-  update public.imperia_contracts
-  set status = 'signed', signed_at = now(), signed_by = auth.uid()
-  where driver_id = p_driver_id and status in ('requested', 'issued');
-  if not found then
-    raise exception 'Договор не найден или уже подписан';
-  end if;
-end;
-$$;
-
 -- сброс «уже работающий» / новый (на случай ошибки классификации)
 create or replace function public.imperia_set_existing(p_driver_id text, p_existing boolean) returns void
 language plpgsql security definer set search_path = '' as $$
@@ -176,9 +133,7 @@ grant execute on function public.imperia_bot_find(text) to service_role;
 grant execute on function public.imperia_bot_park() to service_role;
 grant execute on function public.imperia_bot_settings() to service_role;
 
-revoke execute on function public.imperia_mark_contract_signed(text) from public, anon;
 revoke execute on function public.imperia_set_existing(text, boolean) from public, anon;
-grant execute on function public.imperia_mark_contract_signed(text) to authenticated;
 grant execute on function public.imperia_set_existing(text, boolean) to authenticated;
 
 -- сводка для CRM (карточка водителя)
@@ -187,10 +142,6 @@ select
   d.id as driver_id,
   t.telegram_id,
   t.is_existing,
-  c.id as contract_id,
-  c.status as contract_status,
-  c.issued_at as contract_issued_at,
-  c.signed_at as contract_signed_at,
   v.id as vpn_id,
   v.status as vpn_status,
   v.next_charge_at as vpn_next_charge_at,
@@ -198,7 +149,6 @@ select
   v.price as vpn_price
 from public.drivers d
 left join public.imperia_telegram t on t.driver_id = d.id
-left join public.imperia_contracts c on c.driver_id = d.id
 left join public.imperia_vpn v on v.driver_id = d.id;
 
 -- ===== источник: 006_intercity2_staff.sql (переименовано в imperia_*, объекты i2_* не меняются) =====
@@ -425,12 +375,7 @@ drop policy if exists "staff read imperia_park_applications" on public.imperia_p
 create policy "staff read imperia_park_applications" on public.imperia_park_applications
   for select to authenticated using (public.is_staff());
 
--- ===== источник: 009_intercity2_contract_signed_file.sql (переименовано в imperia_*, объекты i2_* не меняются) =====
--- Подписанный договор: файл, загруженный админом в бота (Telegram file_id).
-alter table public.imperia_contracts
-  add column if not exists signed_file_id text,
-  add column if not exists signed_file_name text,
-  add column if not exists signed_by_telegram_id bigint;
+-- 009 (файл подписанного договора) не переносим: трудового договора в боте «Империя» нет.
 
 -- ===== источник: 010_intercity2_city_classes_percent.sql (переименовано в imperia_*, объекты i2_* не меняются) =====
 -- «Империя»: город/процент условий, классы премьер/ультима, work_rule на водителях.
