@@ -136,6 +136,33 @@ if (!staff.includes("approvals_pending")) {
   throw new Error("staff.ts missing approvals_pending count");
 }
 
+// --- TP-113: staff driver card shift toggle + 3/6/8% work rules ---
+mustInclude("staff.ts", staff, [
+  "SHIFT_MIN_PAID_DAYS",
+  "STAFF_WORK_RULE_PERCENTS",
+  "staffDriverEndShiftConfirm",
+  "staffDriverEnableShiftCity",
+  "staffDriverEnableShiftConfirm",
+  "staffDriverWorkRuleConfirm",
+  "staffEndShiftByDriver",
+  "SDE|",
+  "SDON|",
+  "SDW|",
+  "Снять смену (force)",
+]);
+mustInclude("index.ts", index, [
+  "SDE|",
+  "SDEX|",
+  "SDON|",
+  "SDC|",
+  "SDOX|",
+  "SDW|",
+  "SDWX|",
+  "staffEndShiftByDriver",
+  "staffDriverEndShiftConfirm",
+  "staffDriverWorkRuleConfirm",
+]);
+
 // Soft check: do not reintroduce old personal-only empty copy as the owner path.
 mustNotMatch(
   "staff.ts",
@@ -148,5 +175,5 @@ mustNotMatch(
 );
 
 console.log(
-  "OK intercity2-bot deploy guards: TP-80 parkWide + TP-93 address + TP-94 messaging + TP-102 agent inbox + TP-106 first-ack + TP-107 staff outbound thread + TP-108 staff approvals + TP-109 approval gate present",
+  "OK intercity2-bot deploy guards: TP-80 parkWide + TP-93 address + TP-94 messaging + TP-102 agent inbox + TP-106 first-ack + TP-107 staff outbound thread + TP-108 staff approvals + TP-109 approval gate + TP-113 staff driver card shift/tariff present",
 );

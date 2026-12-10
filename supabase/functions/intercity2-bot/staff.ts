@@ -284,6 +284,11 @@ export function formatDriverCatalogClass(data: {
 /** Проценты условий работы для фильтра разового списания. */
 export const PARK_PERCENTS = [3, 4, 6, 8] as const;
 export type ParkPercent = (typeof PARK_PERCENTS)[number];
+/** Staff/driver work-rule quick picks on driver card (3% off / 6% СПб / 8% Москва). */
+export const STAFF_WORK_RULE_PERCENTS = [3, 6, 8] as const;
+export type StaffWorkRulePercent = (typeof STAFF_WORK_RULE_PERCENTS)[number];
+/** Continuous billing: driver cannot self-disable before this many paid days. */
+export const SHIFT_MIN_PAID_DAYS = 6;
 
 /** Supabase/PostgREST отдаёт максимум 1000 строк за запрос — листаем range. */
 export const SB_ROW_PAGE = 1000;
@@ -745,13 +750,34 @@ export async function staffDriverCard(
   const [{ data: link }, { data: vpn }, { data: shift }, { data: contract }] = await Promise.all([
     sb.from("i2_telegram").select("telegram_id, phone, path").eq("driver_id", driverId).maybeSingle(),
     sb.from("i2_vpn").select("status, next_charge_at, price").eq("driver_id", driverId).maybeSingle(),
-    sb.from("shifts").select("id, status, price").eq("driver_id", driverId).eq("status", "active").maybeSingle(),
+    sb.from("shifts")
+      .select("id, status, price, started_at, charge_count, next_charge_at, source, min_end_at")
+      .eq("driver_id", driverId)
+      .eq("status", "active")
+      .maybeSingle(),
     sb.from("i2_contracts").select("status").eq("driver_id", driverId).maybeSingle(),
   ]);
-  const pct = data.park_percent != null ? `${Number(data.park_percent)}%` : "—";
+  const pctNum = data.park_percent != null ? Number(data.park_percent) : null;
+  const pct = pctNum != null ? `${pctNum}%` : "—";
   const ruleLine = data.work_rule_id
     ? `Условия: <b>${esc(pct)}</b> · work_rule <code>${esc(shortId(String(data.work_rule_id)))}</code>`
     : `Условия: <b>${esc(pct)}</b> · work_rule не задан`;
+  const charged = shift ? Math.max(0, Number(shift.charge_count || 0)) : 0;
+  const canSelfEnd = charged >= SHIFT_MIN_PAID_DAYS;
+  let shiftLine = "Смена бота: <b>выкл</b>";
+  if (shift) {
+    const src = String(shift.source || "bot");
+    shiftLine =
+      `Смена бота: <b>вкл</b> · ${Math.round(Number(shift.price))} ₽/день` +
+      ` · оплачено <b>${charged}</b>` +
+      (charged < SHIFT_MIN_PAID_DAYS ? `/${SHIFT_MIN_PAID_DAYS}` : "") +
+      ` · ${esc(src)}` +
+      (shift.started_at ? ` · с ${fmt(shift.started_at)}` : "") +
+      (shift.next_charge_at ? ` · след. ${fmt(shift.next_charge_at)}` : "");
+    shiftLine += canSelfEnd
+      ? "\n✅ Можно снять (≥6 оплаченных дней)"
+      : `\n🔒 Рано для водителя (&lt;${SHIFT_MIN_PAID_DAYS} дн.) — сотрудник может снять принудительно`;
+  }
   const text = [
     `🚕 <b>${esc(name)}</b>`,
     `Телефон: <b>${esc(data.phone || "—")}</b>`,
@@ -768,11 +794,29 @@ export async function staffDriverCard(
     formatDriverCatalogClass(data),
     `TG: ${link ? `<code>${link.telegram_id}</code> · path=${esc(link.path || "—")}` : "не привязан"}`,
     `VPN: ${vpn ? `${esc(vpn.status)} · ${Number(vpn.price)} ₽` : "нет"}`,
-    `Смена бота: ${shift ? `active · ${Number(shift.price)} ₽` : "нет"}`,
+    shiftLine,
     `Договор: ${contract ? esc(contract.status) : "нет"}`,
     `<code>${esc(driverId)}</code>`,
   ].filter(Boolean).join("\n");
-  const backKb: Btn[][] = [[btn("⬅️ К списку", "SD|0")]];
+  const backKb: Btn[][] = [];
+  if (shift) {
+    backKb.push([
+      btn(
+        canSelfEnd ? "⛔ Выключить смену" : "⛔ Снять смену (force)",
+        `SDE|${driverId}`,
+      ),
+    ]);
+  } else {
+    backKb.push([btn("🛒 Включить смену", `SDON|${driverId}`)]);
+  }
+  backKb.push(
+    STAFF_WORK_RULE_PERCENTS.map((p) =>
+      btn(
+        pctNum === p ? `✅ ${p}%` : `${p}%`,
+        `SDW|${driverId}|${p}`,
+      ),
+    ),
+  );
   if (link?.telegram_id) {
     backKb.push([
       btn("💬 Написать водителю", `MSD|${driverId}`),
@@ -784,8 +828,142 @@ export async function staffDriverCard(
   } else {
     backKb.push([btn("📊 Тарифы", "SF")]);
   }
-  backKb.push([staffSectionBack("d")]);
+  backKb.push([btn("⬅️ К списку", "SD|0"), staffSectionBack("d")]);
   return [text, backKb];
+}
+
+/** Confirm screen: end bot shift (force allowed when charge_count < 6). */
+export async function staffDriverEndShiftConfirm(
+  sb: SupabaseClient,
+  parkId: string,
+  driverId: string,
+): Promise<[string, Btn[][]]> {
+  const { data: driver } = await sb.from("drivers")
+    .select("id, last_name, first_name, middle_name, park_percent")
+    .eq("id", driverId)
+    .eq("park_id", parkId)
+    .maybeSingle();
+  if (!driver) {
+    return ["Водитель не найден.", [[btn("⬅️ Назад", `SDI|${driverId}`)]]];
+  }
+  const { data: shift } = await sb.from("shifts")
+    .select("id, price, charge_count, started_at, next_charge_at, source")
+    .eq("driver_id", driverId)
+    .eq("status", "active")
+    .maybeSingle();
+  if (!shift) {
+    return [
+      "Активной смены бота нет — нечего снимать.",
+      [[btn("⬅️ К карточке", `SDI|${driverId}`)]],
+    ];
+  }
+  const name = [driver.last_name, driver.first_name, driver.middle_name].filter(Boolean).join(" ") || "—";
+  const charged = Math.max(0, Number(shift.charge_count || 0));
+  const early = charged < SHIFT_MIN_PAID_DAYS;
+  const lines = [
+    early
+      ? `⚠️ <b>Принудительно снять смену?</b>`
+      : `⛔ <b>Выключить смену?</b>`,
+    `Водитель: <b>${esc(name)}</b>`,
+    `Оплачено дней: <b>${charged}</b>` +
+      (early ? ` (меньше ${SHIFT_MIN_PAID_DAYS} — водитель сам выключить не может)` : ""),
+    `Цена: <b>${Math.round(Number(shift.price))} ₽/день</b>`,
+    shift.started_at ? `С: ${fmt(shift.started_at)}` : "",
+    "Условия после снятия → <b>3%</b>. Деньги за смену не возвращаются.",
+  ].filter(Boolean);
+  return [lines.join("\n"), [
+    [btn("✅ Снять смену", `SDEX|${driverId}`), btn("❌ Отмена", `SDI|${driverId}`)],
+  ]];
+}
+
+/** City picker before staff enables bot shift. */
+export function staffDriverEnableShiftCity(
+  driverId: string,
+): [string, Btn[][]] {
+  return [
+    "🛒 <b>Включить смену бота</b>\n\n" +
+      "Выберите город условий (как у водителя при «Включить смену»):\n" +
+      `· СПб / другой → <b>6%</b>\n· Москва → <b>8%</b>\n\n` +
+      "День 1 спишется сразу по цене класса авто; дальше — ежедневно 00:00 МСК.",
+    [
+      [btn("🏙 СПб · 6%", `SDC|${driverId}|spb`), btn("🏙 Москва · 8%", `SDC|${driverId}|msk`)],
+      [btn("🏙 Другой · 6%", `SDC|${driverId}|other`)],
+      [btn("❌ Отмена", `SDI|${driverId}`)],
+    ],
+  ];
+}
+
+/** Confirm enable with city + resolved price/class. */
+export function staffDriverEnableShiftConfirm(opts: {
+  driverId: string;
+  name: string;
+  city: "spb" | "msk" | "other";
+  cityLabel: string;
+  parkPercent: number;
+  carLabel: string;
+  classLabel: string;
+  price: number;
+  balance: number;
+}): [string, Btn[][]] {
+  const after = opts.balance - opts.price;
+  return [
+    [
+      `🛒 <b>Включить смену?</b>`,
+      `Водитель: <b>${esc(opts.name)}</b>`,
+      `Город: <b>${esc(opts.cityLabel)}</b> → условия <b>${opts.parkPercent}%</b>`,
+      `Авто: <b>${esc(opts.carLabel)}</b> · ${esc(opts.classLabel)}`,
+      `Списание дня 1: <b>${Math.round(opts.price)} ₽</b>`,
+      `Баланс: ${opts.balance.toFixed(2)} → ${after.toFixed(2)} ₽`,
+      `Счётчик смены с нуля; отключить водителю — после ${SHIFT_MIN_PAID_DAYS} оплаченных дней.`,
+    ].join("\n"),
+    [
+      [btn("✅ Включить и списать", `SDOX|${opts.driverId}|${opts.city}`), btn("❌ Отмена", `SDI|${opts.driverId}`)],
+    ],
+  ];
+}
+
+/** Confirm work-rule / commission change. */
+export async function staffDriverWorkRuleConfirm(
+  sb: SupabaseClient,
+  parkId: string,
+  driverId: string,
+  percent: number,
+): Promise<[string, Btn[][]]> {
+  if (!(STAFF_WORK_RULE_PERCENTS as readonly number[]).includes(percent)) {
+    return ["Недопустимый процент.", [[btn("⬅️ Назад", `SDI|${driverId}`)]]];
+  }
+  const { data: driver } = await sb.from("drivers")
+    .select("id, last_name, first_name, middle_name, park_percent")
+    .eq("id", driverId)
+    .eq("park_id", parkId)
+    .maybeSingle();
+  if (!driver) {
+    return ["Водитель не найден.", [[btn("⬅️ К списку", "SD|0")]]];
+  }
+  const { data: shift } = await sb.from("shifts")
+    .select("id, charge_count")
+    .eq("driver_id", driverId)
+    .eq("status", "active")
+    .maybeSingle();
+  const name = [driver.last_name, driver.first_name, driver.middle_name].filter(Boolean).join(" ") || "—";
+  const cur = driver.park_percent != null ? `${Number(driver.park_percent)}%` : "—";
+  const hint = percent === 3
+    ? "Вне смены / 3% (проц). Активную смену бота это <b>не</b> выключает."
+    : percent === 8
+    ? "Москва · «8 смена». Смену бота это <b>не</b> включает."
+    : "СПб/другой · «6 смена». Смену бота это <b>не</b> включает.";
+  const lines = [
+    `📊 <b>Сменить условия на ${percent}%</b>`,
+    `Водитель: <b>${esc(name)}</b>`,
+    `Сейчас: <b>${esc(cur)}</b> → будет <b>${percent}%</b>`,
+    hint,
+    shift
+      ? `Смена бота сейчас <b>вкл</b> (оплачено ${Math.max(0, Number(shift.charge_count || 0))} дн.).`
+      : "Смена бота сейчас <b>выкл</b>.",
+  ];
+  return [lines.join("\n"), [
+    [btn(`✅ Поставить ${percent}%`, `SDWX|${driverId}|${percent}`), btn("❌ Отмена", `SDI|${driverId}`)],
+  ]];
 }
 
 export async function staffDriverSearch(
@@ -1473,19 +1651,29 @@ export async function staffShiftsPage(
       const name = d
         ? [d.last_name, d.first_name, d.middle_name].filter(Boolean).join(" ") || "без имени"
         : await driverLabel(sb, row.driver_id);
-      const canEnd = Date.now() >= Date.parse(row.min_end_at);
+      const charged = Math.max(0, Number(row.charge_count || 0));
+      const canEnd = charged >= SHIFT_MIN_PAID_DAYS;
       const fleetSt = d?.current_status || "—";
       const online = FLEET_ONLINE.includes(fleetSt as typeof FLEET_ONLINE[number]) ? "🟢" : "⚫";
-      const charged = Math.min(6, Math.max(0, Number(row.charge_count || 0)));
       lines.push(`• ${online} ${esc(name)} · ${esc(d?.phone || "—")}`);
       lines.push(
         `  смена ${Math.round(Number(row.price))} ₽/день · с ${fmt(row.started_at)}` +
-          ` · оплачено ${charged}/6` +
+          ` · оплачено ${charged}` +
+          (charged < SHIFT_MIN_PAID_DAYS ? `/${SHIFT_MIN_PAID_DAYS}` : "") +
+          (canEnd ? " · можно снять" : " · рано — force с карточки") +
           (row.next_charge_at ? ` · след. ${fmt(row.next_charge_at)}` : "") +
           ` · Fleet: <b>${esc(fleetSt)}</b>`,
       );
       kb.push([btn(`ℹ️ ${String(name).slice(0, 28)}`, `SDI|${row.driver_id}`)]);
-      if (canEnd) kb.push([btn(`⛔ Снять · ${String(name).slice(0, 20)}`, `SHE|${row.id}`)]);
+      // End goes through driver-card confirm (SDE) so early force always needs ✅.
+      kb.push([
+        btn(
+          canEnd
+            ? `⛔ Снять · ${String(name).slice(0, 18)}`
+            : `⛔ Force · ${String(name).slice(0, 18)}`,
+          `SDE|${row.driver_id}`,
+        ),
+      ]);
     }
   }
   const nav: Btn[] = [];
@@ -1576,17 +1764,60 @@ export async function staffWorkingPage(
 export async function staffEndShift(
   sb: SupabaseClient,
   shiftId: string,
-): Promise<{ ok: boolean; error?: string; driver_id?: string }> {
+  opts?: { reason?: string; force?: boolean },
+): Promise<{ ok: boolean; error?: string; driver_id?: string; charge_count?: number; forced?: boolean }> {
+  const { data: cur, error: curErr } = await sb.from("shifts")
+    .select("id, driver_id, charge_count, status")
+    .eq("id", shiftId)
+    .eq("status", "active")
+    .maybeSingle();
+  if (curErr) return { ok: false, error: curErr.message };
+  if (!cur) return { ok: false, error: "Смена не найдена или уже снята" };
+  const charged = Math.max(0, Number(cur.charge_count || 0));
+  const early = charged < SHIFT_MIN_PAID_DAYS;
+  if (early && !opts?.force) {
+    return {
+      ok: false,
+      error: `Рано снимать: оплачено ${charged}/${SHIFT_MIN_PAID_DAYS}. Нужен force с подтверждением.`,
+      driver_id: cur.driver_id ? String(cur.driver_id) : undefined,
+      charge_count: charged,
+    };
+  }
+  const reason = opts?.reason ||
+    (early ? "сотрудник снял принудительно (<6 дн.)" : "сотрудник снял");
   const { data, error } = await sb.from("shifts").update({
     status: "ended",
     ended_at: new Date().toISOString(),
-    ended_reason: "сотрудник снял",
+    ended_reason: reason,
     next_charge_at: null,
-    error: "завершена сотрудником (бот Интерсити 2)",
-  }).eq("id", shiftId).eq("status", "active").select("id, driver_id").maybeSingle();
+    error: early
+      ? "завершена сотрудником force (бот Интерсити 2)"
+      : "завершена сотрудником (бот Интерсити 2)",
+  }).eq("id", shiftId).eq("status", "active").select("id, driver_id, charge_count").maybeSingle();
   if (error) return { ok: false, error: error.message };
   if (!data) return { ok: false, error: "Смена не найдена или уже снята" };
-  return { ok: true, driver_id: data.driver_id ? String(data.driver_id) : undefined };
+  return {
+    ok: true,
+    driver_id: data.driver_id ? String(data.driver_id) : undefined,
+    charge_count: Math.max(0, Number(data.charge_count || charged)),
+    forced: early,
+  };
+}
+
+/** End active bot shift by driver id (staff card confirm). Always force-capable. */
+export async function staffEndShiftByDriver(
+  sb: SupabaseClient,
+  parkId: string,
+  driverId: string,
+): Promise<{ ok: boolean; error?: string; driver_id?: string; charge_count?: number; forced?: boolean }> {
+  const { data: shift } = await sb.from("shifts")
+    .select("id")
+    .eq("park_id", parkId)
+    .eq("driver_id", driverId)
+    .eq("status", "active")
+    .maybeSingle();
+  if (!shift?.id) return { ok: false, error: "Активной смены нет" };
+  return staffEndShift(sb, String(shift.id), { force: true });
 }
 
 export async function staffPricesPage(

@@ -102,4 +102,22 @@ grep -Fq 'SAP|0' "$DIR/staff.ts" \
 grep -Fq 'approvals_pending' "$DIR/staff.ts" \
   || fail "staff.ts missing approvals_pending count"
 
-echo "OK intercity2-bot deploy guards: TP-80 parkWide + TP-93 address + TP-94 messaging + TP-102 agent inbox + TP-106 first-ack + TP-107 staff outbound thread + TP-108 staff approvals + TP-109 approval gate present"
+need staff.ts \
+  "SHIFT_MIN_PAID_DAYS" \
+  "STAFF_WORK_RULE_PERCENTS" \
+  "staffDriverEndShiftConfirm" \
+  "staffDriverEnableShiftCity" \
+  "staffDriverWorkRuleConfirm" \
+  "staffEndShiftByDriver" \
+  "SDE|" \
+  "SDON|" \
+  "Снять смену (force)"
+
+need index.ts \
+  "SDEX|" \
+  "SDOX|" \
+  "SDWX|" \
+  "staffEndShiftByDriver" \
+  "staffDriverEndShiftConfirm"
+
+echo "OK intercity2-bot deploy guards: TP-80 parkWide + TP-93 address + TP-94 messaging + TP-102 agent inbox + TP-106 first-ack + TP-107 staff outbound thread + TP-108 staff approvals + TP-109 approval gate + TP-113 staff driver card shift/tariff present"
