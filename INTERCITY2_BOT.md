@@ -120,7 +120,7 @@ POST /functions/v1/intercity2-bot?task=shift_report
 Header: x-i2-secret: <секрет billing или webhook>
 ```
 
-## Переписка с диспетчером + agent inbox (TP-94 / TP-102 / TP-106)
+## Переписка с диспетчером + agent inbox (TP-94 / TP-102 / TP-106 / TP-108)
 
 Водитель: «💬 Связаться с диспетчером» → `i2_messages`. Staff отвечает в том же боте.
 Агент/Project: pull `?task=dispatch_inbox|dispatch_thread|dispatch_reply|dispatch_mark`
@@ -132,6 +132,12 @@ TP-106: на inbound Edge сразу шлёт first-ack «от диспетче�
 потом webhook будит Automation для полного `dispatch_reply`. Kill-switch:
 `I2_DISPATCH_AUTO_ACK=0` / `intercity2_dispatch_auto_ack=0`. Backup poller:
 `?task=dispatch_stale_ack&older_than_sec=30`.
+
+TP-108: важные запросы (позвонить/связаться, выключить смену, цены/списания/тарифы)
+→ `i2_staff_approvals` + staff push «⚠️ На согласование» с ✅/❌.
+Обычный чат по-прежнему auto-ack. Деньги/ops только после Confirm
+(`event=staff_approval_confirmed`); Reject → вежливый отказ водителю.
+Миграция: `021_i2_staff_approvals.sql`.
 
 ## Секреты и настройки (не коммитить, не печатать в чат)
 
