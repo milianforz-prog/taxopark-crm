@@ -210,6 +210,55 @@ mustInclude("park_add.ts", parkAdd, [
   "/v2/parks/vehicles/car",
 ]);
 
+// --- TP-126: year≤2021 never Comfort+ unless Mercedes ---
+const carCatalog = await read("car_catalog.ts");
+mustInclude("car_catalog.ts", carCatalog, [
+  "COMFORT_PLUS_MIN_YEAR_NON_MERCEDES",
+  "applyYearComfortPlusCap",
+  "isMercedesBrand",
+  "classForYear",
+  "year?",
+]);
+mustInclude("staff.ts", staff, [
+  "COMFORT_PLUS_MIN_YEAR_NON_MERCEDES",
+  "не Комфорт+",
+  "кроме Mercedes",
+]);
+mustInclude("index.ts", index, [
+  '"year"',
+  "car.year",
+  "never Comfort+",
+]);
+{
+  const { resolveClassFromCar, classForYear, findCatalogModel } = await import("./car_catalog.ts");
+  const k5 = findCatalogModel("Kia", "K5");
+  const camry = findCatalogModel("Toyota", "Camry");
+  const merc = findCatalogModel("Mercedes-Benz", "CLS-klasse");
+  const bmw = findCatalogModel("BMW", "X5");
+  if (!k5 || !camry || !merc || !bmw) {
+    throw new Error("car_catalog: missing K5/Camry/Mercedes CLS/BMW X5 fixtures for TP-126");
+  }
+  const cases: Array<[string, () => string | null | undefined, string]> = [
+    ["K5 2021", () => classForYear(k5, 2021), "comfort"],
+    ["K5 2022", () => classForYear(k5, 2022), "comfort_plus"],
+    ["Camry 2021", () => classForYear(camry, 2021), "comfort"],
+    ["Camry 2022", () => classForYear(camry, 2022), "comfort_plus"],
+    ["BMW X5 2020 (cap)", () => classForYear(bmw, 2020), "comfort"],
+    ["Mercedes CLS 2020", () => classForYear(merc, 2020), "comfort_plus"],
+    [
+      "resolve K5 2021",
+      () => resolveClassFromCar("Kia", "K5", undefined, undefined, null, 2021).carClass,
+      "comfort",
+    ],
+  ];
+  for (const [label, fn, want] of cases) {
+    const got = fn();
+    if (got !== want) {
+      throw new Error(`TP-126 ${label}: expected ${want}, got ${got}`);
+    }
+  }
+}
+
 // Soft check: do not reintroduce old personal-only empty copy as the owner path.
 mustNotMatch(
   "staff.ts",
@@ -222,5 +271,5 @@ mustNotMatch(
 );
 
 console.log(
-  "OK intercity2-bot deploy guards: TP-80 parkWide + TP-93 address + TP-94 messaging + TP-102 agent inbox + TP-106 first-ack + TP-107 staff outbound thread + TP-108 staff approvals + TP-109 approval gate + TP-113 staff driver card shift/% + TP-114 staff car class/tariff + TP-120 pricing typo/amount gate present",
+  "OK intercity2-bot deploy guards: TP-80 parkWide + TP-93 address + TP-94 messaging + TP-102 agent inbox + TP-106 first-ack + TP-107 staff outbound thread + TP-108 staff approvals + TP-109 approval gate + TP-113 staff driver card shift/% + TP-114 staff car class/tariff + TP-120 pricing typo/amount gate + TP-126 year≤2021 Comfort+ cap (Mercedes except) present",
 );
