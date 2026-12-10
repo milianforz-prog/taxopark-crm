@@ -31,6 +31,8 @@ import {
   staffBulkDriversPage,
   staffContractsPage,
   staffDriverCard,
+  staffDriverCarClassConfirm,
+  staffDriverCarClassPicker,
   staffDriverEndShiftConfirm,
   staffDriverEnableShiftCity,
   staffDriverEnableShiftConfirm,
@@ -129,6 +131,7 @@ import {
   listWorkRules,
   NEW_DRIVER_PARK_PERCENT,
   parkPercentForCity,
+  setDriverCarClass,
   setDriverWorkPercent,
   SHIFT_BALANCE_FLOOR,
   SHIFT_OFF_PARK_PERCENT,
@@ -4283,7 +4286,7 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
     const driverId = parts[1] || "";
     const percent = Number(parts[2]);
     if (!driverId || !(STAFF_WORK_RULE_PERCENTS as readonly number[]).includes(percent)) {
-      return answer(cq.id, "Некорректный тариф", true);
+      return answer(cq.id, "Некорректный %", true);
     }
     await answer(cq.id);
     const [text, kb] = await staffDriverWorkRuleConfirm(sb, p.id, driverId, percent);
@@ -4294,7 +4297,7 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
     const driverId = parts[1] || "";
     const percent = Number(parts[2]);
     if (!driverId || !(STAFF_WORK_RULE_PERCENTS as readonly number[]).includes(percent)) {
-      return answer(cq.id, "Некорректный тариф", true);
+      return answer(cq.id, "Некорректный %", true);
     }
     const { data: d0 } = await sb.from("drivers").select("id").eq("id", driverId).eq("park_id", p.id)
       .maybeSingle();
@@ -4315,6 +4318,53 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
     } catch (e) {
       console.error("staff work rule:", driverId, e);
       return answer(cq.id, `Ошибка Fleet: ${String(e).slice(0, 140)}`, true);
+    }
+  }
+  // Staff driver card: car class / tariff (Эконом…Ультима) — Fleet + CRM + shift price.
+  if (data.startsWith("SDT|")) {
+    await answer(cq.id);
+    const driverId = data.slice(4);
+    if (!driverId) return answer(cq.id, "Нет водителя", true);
+    const [text, kb] = await staffDriverCarClassPicker(sb, p.id, driverId);
+    return edit(chat, msgId, text, kb);
+  }
+  if (data.startsWith("SDTC|")) {
+    const parts = data.split("|");
+    const driverId = parts[1] || "";
+    const carClass = parts[2] as CarClass;
+    if (!driverId || !CAR_CLASSES.includes(carClass)) {
+      return answer(cq.id, "Некорректный класс", true);
+    }
+    await answer(cq.id);
+    const [text, kb] = await staffDriverCarClassConfirm(sb, p.id, driverId, carClass);
+    return edit(chat, msgId, text, kb);
+  }
+  if (data.startsWith("SDTX|")) {
+    const parts = data.split("|");
+    const driverId = parts[1] || "";
+    const carClass = parts[2] as CarClass;
+    if (!driverId || !CAR_CLASSES.includes(carClass)) {
+      return answer(cq.id, "Некорректный класс", true);
+    }
+    const { data: d0 } = await sb.from("drivers").select("id").eq("id", driverId).eq("park_id", p.id)
+      .maybeSingle();
+    if (!d0) return answer(cq.id, "Водитель не найден", true);
+    await answer(cq.id, `Ставлю ${CAR_CLASS_LABEL[carClass]}…`);
+    try {
+      const result = await setDriverCarClass(sb, p, driverId, carClass);
+      const [text, kb] = await staffDriverCard(sb, p.id, driverId);
+      const shiftNote = result.shiftUpdated && result.shiftPrice != null
+        ? ` · смена ${Math.round(result.shiftPrice)} ₽/день`
+        : "";
+      return edit(
+        chat,
+        msgId,
+        `✅ Класс/тариф: <b>${esc(result.label)}</b>${shiftNote}\n\n` + text,
+        kb,
+      );
+    } catch (e) {
+      console.error("staff car class:", driverId, e);
+      return answer(cq.id, `Ошибка: ${String(e).slice(0, 140)}`, true);
     }
   }
   if (data === "SSY") {

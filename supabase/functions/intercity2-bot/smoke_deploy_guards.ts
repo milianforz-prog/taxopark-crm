@@ -163,6 +163,30 @@ mustInclude("index.ts", index, [
   "staffDriverWorkRuleConfirm",
 ]);
 
+// --- TP-114: staff driver card car class / tariff (Эконом…Ультима) ---
+mustInclude("staff.ts", staff, [
+  "staffDriverCarClassPicker",
+  "staffDriverCarClassConfirm",
+  "SDT|",
+  "SDTC|",
+  "SDTX|",
+  "Сменить класс/тариф",
+]);
+mustInclude("index.ts", index, [
+  "SDT|",
+  "SDTC|",
+  "SDTX|",
+  "setDriverCarClass",
+  "staffDriverCarClassPicker",
+  "staffDriverCarClassConfirm",
+]);
+mustInclude("park_add.ts", parkAdd, [
+  "setDriverCarClass",
+  "categoriesForTargetClass",
+  "car_class_source",
+  "/v2/parks/vehicles/car",
+]);
+
 // Soft check: do not reintroduce old personal-only empty copy as the owner path.
 mustNotMatch(
   "staff.ts",
@@ -175,5 +199,5 @@ mustNotMatch(
 );
 
 console.log(
-  "OK intercity2-bot deploy guards: TP-80 parkWide + TP-93 address + TP-94 messaging + TP-102 agent inbox + TP-106 first-ack + TP-107 staff outbound thread + TP-108 staff approvals + TP-109 approval gate + TP-113 staff driver card shift/tariff present",
+  "OK intercity2-bot deploy guards: TP-80 parkWide + TP-93 address + TP-94 messaging + TP-102 agent inbox + TP-106 first-ack + TP-107 staff outbound thread + TP-108 staff approvals + TP-109 approval gate + TP-113 staff driver card shift/% + TP-114 staff car class/tariff present",
 );
