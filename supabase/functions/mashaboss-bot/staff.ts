@@ -238,11 +238,12 @@ export const EMP_LABEL: Record<string, string> = {
 };
 
 export const CAR_CLASSES = [
-  "econom", "comfort", "comfort_plus", "business", "premier", "ultima",
+  "econom", "minivan", "comfort", "comfort_plus", "business", "premier", "ultima",
 ] as const;
 export type CarClass = (typeof CAR_CLASSES)[number];
 export const CAR_CLASS_LABEL: Record<CarClass, string> = {
   econom: "Эконом",
+  minivan: "Минивен",
   comfort: "Комфорт",
   comfort_plus: "Комфорт+",
   business: "Бизнес",
@@ -1505,7 +1506,7 @@ export async function staffPricesPage(
   const byClass = new Map((data || []).map((r) => [r.car_class as CarClass, r]));
   const lines = [
     "💰 <b>Цены смен по классу авто</b>",
-    "Водитель выбирает авто → цена берётся по классу (эконом…ультима).",
+    "Водитель выбирает авто → цена берётся по классу (эконом, минивен, комфорт…ультима).",
     "",
   ];
   const kb: Btn[][] = [];
