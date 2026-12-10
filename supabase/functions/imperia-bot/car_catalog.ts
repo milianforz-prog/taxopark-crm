@@ -374,6 +374,23 @@ export function resolveClassFromCar(
   return { carClass: null, source: null, row: null };
 }
 
+/**
+ * Класс по каталогу с учётом года выпуска.
+ * Без года остаётся прежнее поведение (default_class).
+ * Kia K5 2021 → comfort, Skoda Octavia 2017 → econom.
+ */
+export function catalogClassForVehicle(
+  brand: string | null | undefined,
+  model: string | null | undefined,
+  year?: number | null,
+  combined?: string | null,
+): { carClass: CarClass | null; source: "catalog" | "fleet" | null; row: CatalogModel | null } {
+  const base = resolveClassFromCar(brand, model, undefined, undefined, combined);
+  const yearNum = year == null ? NaN : Number(year);
+  if (!base.row || !Number.isFinite(yearNum)) return base;
+  return { carClass: classForYear(base.row, yearNum), source: "catalog", row: base.row };
+}
+
 export function classForYear(row: CatalogModel, year?: number | null): CarClass {
   if (year == null || !Number.isFinite(year)) return row.default_class;
   let best: CarClass | null = null;
