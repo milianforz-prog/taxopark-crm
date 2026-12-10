@@ -1283,14 +1283,16 @@ export async function staffShiftsPage(
       const name = d
         ? [d.last_name, d.first_name, d.middle_name].filter(Boolean).join(" ") || "без имени"
         : await driverLabel(sb, row.driver_id);
-      const canEnd = Date.now() >= Date.parse(row.min_end_at);
+      const charged = Math.max(0, Number(row.charge_count || 0));
+      const canEnd = charged >= 6;
       const fleetSt = d?.current_status || "—";
       const online = FLEET_ONLINE.includes(fleetSt as typeof FLEET_ONLINE[number]) ? "🟢" : "⚫";
-      const charged = Math.min(6, Math.max(0, Number(row.charge_count || 0)));
       lines.push(`• ${online} ${esc(name)} · ${esc(d?.phone || "—")}`);
       lines.push(
         `  смена ${Math.round(Number(row.price))} ₽/день · с ${fmt(row.started_at)}` +
-          ` · оплачено ${charged}/6` +
+          ` · оплачено ${charged}` +
+          (charged < 6 ? `/6` : "") +
+          (canEnd ? " · можно снять" : " · рано снимать") +
           (row.next_charge_at ? ` · след. ${fmt(row.next_charge_at)}` : "") +
           ` · Fleet: <b>${esc(fleetSt)}</b>`,
       );
