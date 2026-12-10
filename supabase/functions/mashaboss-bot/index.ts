@@ -5044,6 +5044,7 @@ async function processDeferredPercent3Charge(p: Park, cont = false) {
   let errors = 0;
   let leftSwitch = 0;
   let leftCharge = 0;
+  let hitLimit = false;
   const budgetEnd = Date.now() + 90_000;
   const desc = `Разовое списание 3% (бот Маша Босс), ${DEFERRED_AMOUNT.toFixed(2)} ₽`;
 
@@ -5059,6 +5060,7 @@ async function processDeferredPercent3Charge(p: Park, cont = false) {
     .eq("park_id", MB_PARK_ONLY)
     .neq("driver_id", DEFERRED_SEED_ID)
     .lt("attempts", DEFERRED_MAX_ATTEMPTS)
+    .order("updated_at", { ascending: true })
     .limit(DEFERRED_BATCH);
   q = switching
     ? q.in("source", ["from6", "from8"]).eq("percent_ok", false)
@@ -5114,7 +5116,9 @@ async function processDeferredPercent3Charge(p: Park, cont = false) {
       const msg = String(e?.message || e).replace(/^Error:\s*/, "").slice(0, 200);
       lastError = msg;
       errors++;
-      attempts += 1;
+      const limited = /Fleet HTTP 429/i.test(msg);
+      if (limited) hitLimit = true;
+      else attempts += 1;
       console.error("shift68:", source, driverId.slice(0, 8), msg.slice(0, 160));
       if (/нет условия работы/i.test(msg)) {
         return { ok: false, stopped: "no_3_percent_rule", switched, charged, errors };
@@ -5130,7 +5134,9 @@ async function processDeferredPercent3Charge(p: Park, cont = false) {
       updated_at: new Date().toISOString(),
     }).eq("op", DEFERRED_OP).eq("driver_id", driverId);
     if (updErr) console.error("shift68 row:", driverId.slice(0, 8), updErr.message);
+    if (hitLimit) break;
   }
+  if (hitLimit) break;
   } while (Date.now() < budgetEnd && Date.now() < DEFERRED_END_MS);
 
   leftSwitch = await countShift68(["from6", "from8"], {
@@ -5162,6 +5168,7 @@ async function processDeferredPercent3Charge(p: Park, cont = false) {
     errors,
     left_switch: leftSwitch,
     left_charge: leftCharge ?? 0,
+    pause_ms: hitLimit ? 20000 : 0,
   };
 }
 
@@ -5247,11 +5254,15 @@ Deno.serve(async (req) => {
         if (result.ok !== false && !("skipped" in result && result.skipped) && left > 0) {
           const next = new URL(req.url);
           next.searchParams.set("cont", "1");
-          const promise = fetch(next.toString(), {
-            method: "POST",
-            headers: { "content-type": "application/json", "x-mb-secret": secret },
-            body: "{}",
-          });
+          const pause = "pause_ms" in result ? Number(result.pause_ms || 0) : 0;
+          const promise = (async () => {
+            if (pause > 0) await new Promise((r) => setTimeout(r, pause));
+            await fetch(next.toString(), {
+              method: "POST",
+              headers: { "content-type": "application/json", "x-mb-secret": secret },
+              body: "{}",
+            });
+          })();
           const runtime = (globalThis as { EdgeRuntime?: { waitUntil: (p: Promise<unknown>) => void } }).EdgeRuntime;
           if (runtime?.waitUntil) runtime.waitUntil(promise);
           else void promise.catch((e) => console.error("shift68 continue:", String(e).slice(0, 120)));
