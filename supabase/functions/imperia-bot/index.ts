@@ -86,6 +86,7 @@ import {
   type EmploymentType,
   type TaxSystem,
 } from "./park_add.ts";
+import { fleetIdempotencyToken } from "./idempotency.ts";
 import {
   issueOtp,
   smsAuthDisabled,
@@ -1679,14 +1680,11 @@ async function chargeConnectFeeAndMaybeBonus(
 }
 
 /**
- * Fleet X-Idempotency-Token max 32 chars.
  * IMPORTANT: put the varying part (date / day key) FIRST — a UUID without dashes is
  * already 32 chars, so `${uuid}${date}`.slice(0,32) dropped the date and made every
  * daily shift charge collide with day 1 (Fleet no-op, charge_count still ++).
+ * Сам формат токена — fleetIdempotencyToken: 16–32 буквы и цифры.
  */
-function fleetIdempotencyToken(raw: string): string {
-  return String(raw || "").replace(/[^a-zA-Z0-9]/g, "").slice(0, 32);
-}
 
 /** Idempotency for shift debits: `sYYYYMMDD` + truncated shift id. */
 function shiftChargeIdempotency(shiftId: string, when = new Date()): string {

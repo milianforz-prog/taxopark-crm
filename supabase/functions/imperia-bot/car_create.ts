@@ -1,5 +1,6 @@
 /** Создание авто в Fleet (POST /v2/parks/vehicles/car) для парка «Империя». */
 import type { CarClass } from "./staff.ts";
+import { fleetIdempotencyToken } from "./idempotency.ts";
 
 export type ParkCreds = {
   fleet_park_id: string;
@@ -119,7 +120,7 @@ export async function carIdempotencyToken(
   plate: string,
 ): Promise<string> {
   const hex = await sha256Hex(`v1|car|${parkId}|${vin || plate}`);
-  return hex.slice(0, 32);
+  return fleetIdempotencyToken(hex.slice(0, 32));
 }
 
 export function buildCreateCarBody(input: CarCreateInput): Record<string, unknown> {

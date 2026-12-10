@@ -1,5 +1,6 @@
 /** Создание профиля нового водителя в Fleet «Империя». */
 import type { SupabaseClient } from "jsr:@supabase/supabase-js@2";
+import { fleetIdempotencyToken } from "./idempotency.ts";
 
 export type Park = {
   id: string;
@@ -210,9 +211,7 @@ export async function ensureShiftBalanceLimit(p: Park, driverId: string): Promis
     block_orders_on_balance_below_limit: false,
   };
   const body = { ...profile, account };
-  const idem = `imbl${driverId}${crypto.randomUUID()}`
-    .replace(/[^a-zA-Z0-9]/g, "")
-    .slice(0, 32);
+  const idem = fleetIdempotencyToken(`imbl${driverId}${crypto.randomUUID()}`);
   await fleetJson(
     p,
     "PUT",
@@ -251,9 +250,7 @@ export async function setDriverWorkPercent(
   const body = { ...profile, account };
   // Случайная часть спереди: иначе uuid срезается и повторный PUT в тот же день
   // Яндекс считает уже выполненным и не возвращает условие на 3%.
-  const idem = `${crypto.randomUUID()}imwr${driverId}p${percent}`
-    .replace(/[^a-zA-Z0-9]/g, "")
-    .slice(0, 32);
+  const idem = fleetIdempotencyToken(`${crypto.randomUUID()}imwr${driverId}p${percent}`);
   await fleetJson(
     p,
     "PUT",
@@ -348,9 +345,11 @@ export async function createDriverInPark(
   const hire = new Date().toISOString().slice(0, 10);
   const country = input.licenseCountry.toLowerCase().slice(0, 3);
   // Хеш адреса и ИНН в начале: повтор не должен попасть в токен прошлого 400.
-  const idem = `imi${addressIdempotencyMark(`${inn || "noinn"}|${address}|${input.telegramId}`)}`
-    .replace(/[^a-zA-Z0-9]/g, "")
-    .slice(0, 32);
+  // Сам хеш — base36 от 32 бит, вместе с «imi» это 4–10 символов.
+  // Fleet принимает только 16–64 символа. Короткий токен даёт 400, водителя не создаёт.
+  const idem = fleetIdempotencyToken(
+    `imi${addressIdempotencyMark(`${inn || "noinn"}|${address}|${input.telegramId}`)}`,
+  );
 
   let employment: Record<string, unknown>;
   if (input.employmentType === "selfemployed") {
@@ -429,7 +428,7 @@ export async function createDriverInPark(
         "POST",
         `/v1/parks/contractors/approval?contractor_profile_id=${encodeURIComponent(driverId)}`,
         { decision: "accept" },
-        { "X-Idempotency-Token": idem.slice(0, 30) + "ap" },
+        { "X-Idempotency-Token": fleetIdempotencyToken(idem.slice(0, 30) + "ap") },
       );
     }
   } catch (e) {
