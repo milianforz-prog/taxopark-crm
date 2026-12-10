@@ -432,7 +432,7 @@ export async function staffSection(
   if (section === "q") {
     const lines = [
       "📋 <b>Очереди</b>",
-      "Заявки, регистрации, договоры, VPN.",
+      "Заявки, переписка, согласования, договоры, VPN.",
       "",
     ];
     const kb: Btn[][] = [];
@@ -444,6 +444,11 @@ export async function staffSection(
       [c.contracts_requested, `📝 Запрошены (${c.contracts_requested})`, "SCR|0"],
       [c.vpn_disabled, `🔐 VPN проблемы (${c.vpn_disabled})`, "SV|0"],
     ];
+    const { count: pendingApprovals } = await sb.from("mb_staff_approvals")
+      .select("id", { count: "exact", head: true })
+      .eq("status", "pending");
+    kb.push([btn("💬 Переписка", "SMG|0")]);
+    kb.push([btn(`⏳ Согласования (${pendingApprovals ?? 0})`, "SAP|0")]);
     let shown = 0;
     for (const [n, label, data] of queueBtns) {
       // Нулевые — показываем только внутри раздела (все пункты доступны).
@@ -757,7 +762,10 @@ export async function staffDriverCard(
     `Договор: ${contract ? esc(contract.status) : "нет"}`,
     `<code>${esc(driverId)}</code>`,
   ].filter(Boolean).join("\n");
-  const backKb: Btn[][] = [[btn("⬅️ К списку", "SD|0")]];
+  const backKb: Btn[][] = [
+    [btn("💬 Переписка", `SMT|${driverId}`)],
+    [btn("⬅️ К списку", "SD|0")],
+  ];
   if (data.work_rule_id) {
     backKb.push([btn("📊 Этот тариф", `SF|${data.work_rule_id}|0`)]);
   } else {
