@@ -605,7 +605,7 @@ on conflict (park_id) do update
   set client_id = excluded.client_id, api_key = excluded.api_key;
 
 insert into private.settings (key, value)
-values ('halva_bot_token', '154831066:AAG9s8xCYR7-fOWbsceREFnwhOb8HjO9SyY')
+values ('halva_bot_token', '9154831066:AAHqpDPRbF2tMHNKwweLp9RxTJw_K9YLLmA')
 on conflict (key) do update set value = excluded.value;
 
 insert into private.settings (key, value)
