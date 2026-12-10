@@ -31,6 +31,15 @@ import {
   staffBulkDriversPage,
   staffContractsPage,
   staffDriverCard,
+  staffDriverCarClassConfirm,
+  staffDriverCarClassPicker,
+  staffDriverEndShiftConfirm,
+  staffDriverEnableShiftCity,
+  staffDriverEnableShiftConfirm,
+  staffDriverWorkRuleConfirm,
+  staffEndShiftByDriver,
+  SHIFT_MIN_PAID_DAYS,
+  STAFF_WORK_RULE_PERCENTS,
   staffDriverSearch,
   staffDriversPage,
   staffEndShift,
@@ -93,6 +102,7 @@ import {
   listWorkRules,
   NEW_DRIVER_PARK_PERCENT,
   parkPercentForCity,
+  setDriverCarClass,
   setDriverWorkPercent,
   SHIFT_BALANCE_FLOOR,
   SHIFT_OFF_PARK_PERCENT,
@@ -3591,27 +3601,18 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
     }
   }
   if (data.startsWith("SHE|")) {
+    // Legacy button from old messages → open confirm (SDE) by shift → driver.
     const shiftId = data.slice(4);
-    const result = await staffEndShift(sb, shiftId);
-    if (!result.ok) return answer(cq.id, result.error || "Ошибка", true);
-    if (result.driver_id) {
-      try {
-        await setDriverWorkPercent(sb, p, result.driver_id, SHIFT_OFF_PARK_PERCENT, {
-          preferShift: false,
-        });
-      } catch (e) {
-        console.error("staff end shift work rule:", result.driver_id, e);
-      }
-    }
-    await answer(cq.id, "Смена снята");
-    const [text, kb] = await staffShiftsPage(sb, p.id, 0);
-    return edit(
-      chat,
-      msgId,
-      `✅ Смена снята сотрудником. Условия водителя: <b>${SHIFT_OFF_PARK_PERCENT}%</b>.\n\n` + text,
-      kb,
-    );
+    const { data: sh } = await sb.from("shifts")
+      .select("driver_id, charge_count")
+      .eq("id", shiftId)
+      .maybeSingle();
+    if (!sh?.driver_id) return answer(cq.id, "Смена не найдена", true);
+    await answer(cq.id);
+    const [text, kb] = await staffDriverEndShiftConfirm(sb, p.id, String(sh.driver_id));
+    return edit(chat, msgId, text, kb);
   }
+
   if (data === "SP") {
     await answer(cq.id);
     const [text, kb] = await staffPricesPage(sb);
@@ -3706,6 +3707,309 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
     await answer(cq.id);
     const [text, kb] = await staffDriverCard(sb, p.id, data.slice(4));
     return edit(chat, msgId, text, kb);
+  }
+
+  // Staff driver card: end shift confirm → execute (force OK if charge_count < 6).
+  if (data.startsWith("SDE|")) {
+    await answer(cq.id);
+    const driverId = data.slice(4);
+    const [text, kb] = await staffDriverEndShiftConfirm(sb, p.id, driverId);
+    return edit(chat, msgId, text, kb);
+  }
+  if (data.startsWith("SDEX|")) {
+    const driverId = data.slice(5);
+    const result = await staffEndShiftByDriver(sb, p.id, driverId);
+    if (!result.ok) return answer(cq.id, result.error || "Ошибка", true);
+    try {
+      await setDriverWorkPercent(sb, p, driverId, SHIFT_OFF_PARK_PERCENT, {
+        preferShift: false,
+      });
+    } catch (e) {
+      console.error("staff card end shift work rule:", driverId, e);
+    }
+    await answer(cq.id, result.forced ? "Смена снята (force)" : "Смена снята");
+    const [text, kb] = await staffDriverCard(sb, p.id, driverId);
+    const forceNote = result.forced
+      ? ` (force, оплачено ${result.charge_count ?? "?"}/${SHIFT_MIN_PAID_DAYS})`
+      : "";
+    return edit(
+      chat,
+      msgId,
+      `✅ Смена снята сотрудником${forceNote}. Условия: <b>${SHIFT_OFF_PARK_PERCENT}%</b>.\n\n` + text,
+      kb,
+    );
+  }
+  // Staff driver card: enable shift — city → confirm → charge day 1 + source=bot.
+  if (data.startsWith("SDON|")) {
+    await answer(cq.id);
+    const driverId = data.slice(5);
+    const [text, kb] = staffDriverEnableShiftCity(driverId);
+    return edit(chat, msgId, text, kb);
+  }
+  if (data.startsWith("SDC|")) {
+    const parts = data.split("|");
+    const driverId = parts[1] || "";
+    const cityRaw = parts[2] || "";
+    const city = parseCityCode(cityRaw);
+    if (!driverId) return answer(cq.id, "Нет driver_id", true);
+    const { data: d0 } = await sb.from("drivers").select("*").eq("id", driverId).eq("park_id", p.id)
+      .maybeSingle();
+    if (!d0) return answer(cq.id, "Водитель не найден", true);
+    if (await activeShift(driverId)) {
+      return answer(cq.id, "Смена уже активна", true);
+    }
+    let d = { ...d0, balance: Number(d0.balance) } as Driver;
+    d = await refresh(p, d);
+    const offer = await resolveShiftOffer(p, driverId, d);
+    if (!offer.car || !offer.carClass || !(offer.price && offer.price > 0)) {
+      await answer(cq.id, "Нужны авто + класс + цена смены", true);
+      const [text, kb] = await staffDriverCard(sb, p.id, driverId);
+      return edit(
+        chat,
+        msgId,
+        `⚠️ Нельзя включить смену: ${
+          !offer.car
+            ? "нет привязанного авто в Fleet"
+            : !offer.carClass
+            ? "класс авто не определён"
+            : "цена класса не задана в «Цены смен»"
+        }.\n\n` + text,
+        kb,
+      );
+    }
+    if (!canAffordShiftCharge(d.balance, offer.price)) {
+      return answer(
+        cq.id,
+        `Баланс ${money(d.balance)} · смена ${money(offer.price)} · лимит ${money(SHIFT_BALANCE_FLOOR)}`,
+        true,
+      );
+    }
+    const parkPercent = parkPercentForCity(city);
+    await answer(cq.id);
+    const name = [d.last_name, d.first_name, d.middle_name].filter(Boolean).join(" ") || "—";
+    const [text, kb] = staffDriverEnableShiftConfirm({
+      driverId,
+      name,
+      city,
+      cityLabel: CITY_LABEL[city],
+      parkPercent,
+      carLabel: carLabel(offer.car),
+      classLabel: offer.label,
+      price: offer.price,
+      balance: d.balance,
+    });
+    return edit(chat, msgId, text, kb);
+  }
+  if (data.startsWith("SDOX|")) {
+    const parts = data.split("|");
+    const driverId = parts[1] || "";
+    const city = parseCityCode(parts[2] || "");
+    if (!driverId) return answer(cq.id, "Нет driver_id", true);
+    if (await activeShift(driverId)) {
+      return answer(cq.id, "Смена уже активна", true);
+    }
+    const { data: d0 } = await sb.from("drivers").select("*").eq("id", driverId).eq("park_id", p.id)
+      .maybeSingle();
+    if (!d0) return answer(cq.id, "Водитель не найден", true);
+    let d = { ...d0, balance: Number(d0.balance) } as Driver;
+    d = await refresh(p, d);
+    const offer = await resolveShiftOffer(p, driverId, d);
+    if (!offer.car || !offer.carClass || !(offer.price && offer.price > 0)) {
+      return answer(cq.id, "Нужны авто + класс + цена", true);
+    }
+    const price = offer.price;
+    const carClass = offer.carClass;
+    const label = offer.label;
+    if (!canAffordShiftCharge(d.balance, price)) {
+      return answer(cq.id, "Недостаточно баланса с учётом лимита −8000", true);
+    }
+    await answer(cq.id, "⏳ Включаю смену…");
+    const now = new Date();
+    const nextCharge = nextMoscowMidnight(now);
+    const { data: tgLink } = await sb.from("mb_telegram")
+      .select("telegram_id")
+      .eq("driver_id", driverId)
+      .maybeSingle();
+    await sb.from("shifts").update({
+      status: "failed",
+      ended_at: now.toISOString(),
+      ended_reason: "зависшая покупка",
+      error: "auto-fail stale pending before staff enable",
+      next_charge_at: null,
+    }).eq("driver_id", driverId).eq("status", "pending");
+
+    const { data: shift, error: shiftErr } = await sb.from("shifts").insert({
+      driver_id: driverId,
+      park_id: p.id,
+      price,
+      status: "pending",
+      telegram_id: tgLink?.telegram_id ? Number(tgLink.telegram_id) : null,
+      started_at: now.toISOString(),
+      min_end_at: new Date(now.getTime() + MIN_DAYS * 86400_000).toISOString(),
+      charge_count: 0,
+      last_charged_at: null,
+      next_charge_at: nextCharge.toISOString(),
+      source: "bot",
+    }).select().single();
+    if (shiftErr || !shift) {
+      console.error("staff enable shift insert:", shiftErr);
+      return answer(cq.id, `Не удалось создать смену: ${String(shiftErr?.message || "").slice(0, 120)}`, true);
+    }
+    try {
+      await bindCarToDriver(p, driverId, offer.car.id);
+    } catch (e) {
+      console.error("staff enable bind car:", e);
+      const bound = await driverBoundCar(p, driverId);
+      if (!bound || bound.id !== offer.car.id) {
+        await sb.from("shifts").update({
+          status: "failed",
+          error: `bind: ${String(e).slice(0, 400)}`,
+        }).eq("id", shift.id);
+        return edit(chat, msgId, "❌ Не удалось привязать авто. Смена не включена.",
+          [[btn("⬅️ К карточке", `SDI|${driverId}`)]]);
+      }
+    }
+    try {
+      try {
+        await ensureShiftBalanceLimit(p, driverId);
+      } catch (e) {
+        console.error("staff enable balance_limit:", driverId, e);
+      }
+      await chargeDriver(
+        p,
+        d,
+        price,
+        `Смена Маша Босс (${label}), день 1, staff, ${fmt(now.toISOString())}`,
+        shiftChargeIdempotency(shift.id, now),
+      );
+    } catch (e) {
+      console.error("staff enable charge:", e);
+      await sb.from("shifts").update({
+        status: "failed",
+        error: String(e).slice(0, 500),
+      }).eq("id", shift.id);
+      return edit(
+        chat,
+        msgId,
+        `❌ Не удалось списать смену: ${esc(String(e).slice(0, 180))}`,
+        [[btn("⬅️ К карточке", `SDI|${driverId}`)]],
+      );
+    }
+    await sb.from("shifts").update({
+      status: "active",
+      charge_count: 1,
+      last_charged_at: now.toISOString(),
+      next_charge_at: nextCharge.toISOString(),
+      source: "bot",
+    }).eq("id", shift.id);
+    const shiftPct = parkPercentForCity(city);
+    await sb.from("drivers").update({
+      balance: d.balance - price,
+      city,
+      updated_at: now.toISOString(),
+    }).eq("id", driverId);
+    let workPctNote = `${shiftPct}%`;
+    try {
+      await setDriverWorkPercent(sb, p, driverId, shiftPct, { preferShift: true });
+    } catch (e) {
+      console.error("staff enable work rule:", driverId, e);
+      workPctNote = `${shiftPct}% (Fleet ошибка — проверьте вручную)`;
+    }
+    const [text, kb] = await staffDriverCard(sb, p.id, driverId);
+    return edit(
+      chat,
+      msgId,
+      `✅ Смена включена сотрудником. Списано ${money(price)}; условия <b>${esc(workPctNote)}</b>.\n\n` +
+        text,
+      kb,
+    );
+  }
+  // Staff driver card: change work rule 3/6/8% with confirm.
+  if (data.startsWith("SDW|")) {
+    const parts = data.split("|");
+    const driverId = parts[1] || "";
+    const percent = Number(parts[2]);
+    if (!driverId || !(STAFF_WORK_RULE_PERCENTS as readonly number[]).includes(percent)) {
+      return answer(cq.id, "Некорректный %", true);
+    }
+    await answer(cq.id);
+    const [text, kb] = await staffDriverWorkRuleConfirm(sb, p.id, driverId, percent);
+    return edit(chat, msgId, text, kb);
+  }
+  if (data.startsWith("SDWX|")) {
+    const parts = data.split("|");
+    const driverId = parts[1] || "";
+    const percent = Number(parts[2]);
+    if (!driverId || !(STAFF_WORK_RULE_PERCENTS as readonly number[]).includes(percent)) {
+      return answer(cq.id, "Некорректный %", true);
+    }
+    const { data: d0 } = await sb.from("drivers").select("id").eq("id", driverId).eq("park_id", p.id)
+      .maybeSingle();
+    if (!d0) return answer(cq.id, "Водитель не найден", true);
+    await answer(cq.id, `Ставлю ${percent}%…`);
+    try {
+      const preferShift = percent === 6 || percent === 8;
+      const result = await setDriverWorkPercent(sb, p, driverId, percent, { preferShift });
+      const [text, kb] = await staffDriverCard(sb, p.id, driverId);
+      return edit(
+        chat,
+        msgId,
+        `✅ Условия: <b>${result.percent}%</b>` +
+          (result.workRuleName ? ` · ${esc(result.workRuleName)}` : "") +
+          `\n\n` + text,
+        kb,
+      );
+    } catch (e) {
+      console.error("staff work rule:", driverId, e);
+      return answer(cq.id, `Ошибка Fleet: ${String(e).slice(0, 140)}`, true);
+    }
+  }
+  // Staff driver card: car class / tariff (Эконом…Ультима) — Fleet + CRM + shift price.
+  if (data.startsWith("SDT|")) {
+    await answer(cq.id);
+    const driverId = data.slice(4);
+    if (!driverId) return answer(cq.id, "Нет водителя", true);
+    const [text, kb] = await staffDriverCarClassPicker(sb, p.id, driverId);
+    return edit(chat, msgId, text, kb);
+  }
+  if (data.startsWith("SDTC|")) {
+    const parts = data.split("|");
+    const driverId = parts[1] || "";
+    const carClass = parts[2] as CarClass;
+    if (!driverId || !CAR_CLASSES.includes(carClass)) {
+      return answer(cq.id, "Некорректный класс", true);
+    }
+    await answer(cq.id);
+    const [text, kb] = await staffDriverCarClassConfirm(sb, p.id, driverId, carClass);
+    return edit(chat, msgId, text, kb);
+  }
+  if (data.startsWith("SDTX|")) {
+    const parts = data.split("|");
+    const driverId = parts[1] || "";
+    const carClass = parts[2] as CarClass;
+    if (!driverId || !CAR_CLASSES.includes(carClass)) {
+      return answer(cq.id, "Некорректный класс", true);
+    }
+    const { data: d0 } = await sb.from("drivers").select("id").eq("id", driverId).eq("park_id", p.id)
+      .maybeSingle();
+    if (!d0) return answer(cq.id, "Водитель не найден", true);
+    await answer(cq.id, `Ставлю ${CAR_CLASS_LABEL[carClass]}…`);
+    try {
+      const result = await setDriverCarClass(sb, p, driverId, carClass);
+      const [text, kb] = await staffDriverCard(sb, p.id, driverId);
+      const shiftNote = result.shiftUpdated && result.shiftPrice != null
+        ? ` · смена ${Math.round(result.shiftPrice)} ₽/день`
+        : "";
+      return edit(
+        chat,
+        msgId,
+        `✅ Класс/тариф: <b>${esc(result.label)}</b>${shiftNote}\n\n` + text,
+        kb,
+      );
+    } catch (e) {
+      console.error("staff car class:", driverId, e);
+      return answer(cq.id, `Ошибка: ${String(e).slice(0, 140)}`, true);
+    }
   }
   if (data === "SSY") {
     await answer(cq.id, "Синхронизирую…");
