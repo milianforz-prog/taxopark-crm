@@ -2052,12 +2052,15 @@ async function processVpnBilling(p: Park) {
 // ---------- обработка ----------
 
 async function askPhone(chat: number) {
-  await send(chat,
-    "👋 <b>Бот парка «Халва»</b>\n\n" +
-    "Выберите режим. Сотрудникам из whitelist достаточно /start (или отправить контакт).",
-    { remove_keyboard: true });
   const [text, kb] = pathChoiceText("Водитель");
-  await send(chat, text, { inline_keyboard: kb });
+  await send(chat,
+    "👋 <b>Бот парка «Халва»</b>\n\n" + text,
+    { inline_keyboard: kb });
+  // Та же reply-клавиатура, что PHONE_KB у Интерсити 2. Последним сообщением,
+  // иначе экран «выберите режим» остаётся без кнопки контакта.
+  await send(chat,
+    "Сотрудникам из whitelist: нажмите <b>📱 Отправить номер телефона</b>.",
+    PHONE_KB);
 }
 
 async function beginNewDriver(chat: number, tgId: number) {
