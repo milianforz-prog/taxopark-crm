@@ -763,7 +763,7 @@ async function resolveShiftOffer(p: Park, driverId: string, driver?: Driver | nu
 }
 
 /**
- * Класс смены: каталог brand+model+year (Kia K5 2021→comfort).
+ * Класс смены: каталог brand+model+year (K5/Camry 2021→comfort, с 2022→comfort_plus).
  * Fleet category не используется. Год из Fleet поправляет устаревший catalog lock.
  */
 async function resolveShiftOfferForCar(
@@ -878,7 +878,7 @@ async function persistCatalogClass(
 /**
  * Класс кабинета: каталог brand+model+year.
  * Fleet category никогда не пишет car_class. Sync тоже не трогает.
- * Если у привязанного авто есть год — он уточняет класс (K5 2021 → comfort).
+ * Если у привязанного авто есть год — он уточняет класс (K5/Camry 2021 → comfort).
  */
 async function resolveDriverDisplayClass(
   p: Park,
