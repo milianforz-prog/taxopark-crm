@@ -111,6 +111,66 @@ export function staffKeyboard(alsoDriver: boolean) {
   return alsoDriver ? STAFF_AND_DRIVER_KB : STAFF_KB;
 }
 
+/**
+ * Кабинет «🎁 Рефералка» у строки bootstrap settings пустой: код и выплаты
+ * лежат на сотруднике с referral_code (Маша). Показываем её кабинет.
+ */
+async function bindReferralCabinetStaff(
+  sb: SupabaseClient,
+  staff: Staff,
+): Promise<Staff> {
+  if (String(staff.note || "").trim().toLowerCase() !== "bootstrap settings") return staff;
+
+  const { data: coded, error } = await sb.from("hv_staff")
+    .select("id, telegram_id, phone, phone_key, role, active, note, referral_code, bonus_balance")
+    .eq("active", true)
+    .not("referral_code", "is", null);
+  if (error) {
+    console.error("bindReferralCabinetStaff:", error.message);
+    return staff;
+  }
+  const rows = coded || [];
+  if (!rows.length) return staff;
+
+  const { data: payouts } = await sb.from("hv_referral_payouts")
+    .select("staff_id, created_at")
+    .order("created_at", { ascending: false })
+    .limit(50);
+  const payoutOrder = new Map<string, number>();
+  for (const row of payouts || []) {
+    const id = String(row.staff_id || "");
+    if (id && !payoutOrder.has(id)) payoutOrder.set(id, payoutOrder.size);
+  }
+
+  const ranked = [...rows].sort((a, b) => {
+    const aMasha = String(a.referral_code || "").toLowerCase() === "masha" ? 0 : 1;
+    const bMasha = String(b.referral_code || "").toLowerCase() === "masha" ? 0 : 1;
+    if (aMasha !== bMasha) return aMasha - bMasha;
+    const aPay = payoutOrder.has(String(a.id)) ? payoutOrder.get(String(a.id))! : 99;
+    const bPay = payoutOrder.has(String(b.id)) ? payoutOrder.get(String(b.id))! : 99;
+    return aPay - bPay;
+  });
+  const hit = ranked[0];
+  return {
+    id: String(hit.id),
+    telegram_id: hit.telegram_id == null ? null : Number(hit.telegram_id),
+    phone: hit.phone ? String(hit.phone) : null,
+    phone_key: hit.phone_key ? String(hit.phone_key) : null,
+    role: hit.role === "owner" ? "owner" : "manager",
+    active: hit.active !== false,
+    note: hit.note ? String(hit.note) : null,
+    referral_code: hit.referral_code ? String(hit.referral_code) : null,
+    bonus_balance: Number(hit.bonus_balance || 0),
+  };
+}
+
+function appStatusRu(status: string | null | undefined): string {
+  if (status === "approved") return "одобрена";
+  if (status === "pending") return "на рассмотрении";
+  if (status === "rejected") return "отклонена";
+  return String(status || "?");
+}
+
 export async function loadStaff(
   sb: SupabaseClient,
   telegramId: number,
@@ -900,6 +960,7 @@ export async function staffReferralPage(
   staff: Staff,
   botUsername: string | null,
 ): Promise<[string, Btn[][]]> {
+  staff = await bindReferralCabinetStaff(sb, staff);
   // свежие поля на случай устаревшего RPC-кэша в сессии
   const { data: fresh } = await sb.from("hv_staff")
     .select("id, referral_code, bonus_balance, phone, note")
@@ -914,6 +975,12 @@ export async function staffReferralPage(
   const { data: payouts } = await sb.from("hv_referral_payouts")
     .select("amount, status, driver_id, created_at, paid_at, note")
     .eq("staff_id", staff.id)
+    .order("created_at", { ascending: false })
+    .limit(12);
+
+  const { data: apps } = await sb.from("hv_park_applications")
+    .select("full_name, status, yandex_phone, referral_code_used, created_at")
+    .eq("referrer_staff_id", staff.id)
     .order("created_at", { ascending: false })
     .limit(12);
 
@@ -938,12 +1005,26 @@ export async function staffReferralPage(
     "Сразу после approve бонус <b>в ожидании</b>; зачисление на баланс — когда у водителя баланс снова ≥ 0 (долг подключения покрыт).",
     "Обычный вход по username бота — бонуса нет.",
     "",
-    "<b>Последние выплаты:</b>",
+    "<b>Заявки по вашей ссылке:</b>",
   ].filter((x) => x !== "").join("\n");
 
   const out = [lines];
+  if (!apps?.length) {
+    out.push("Заявок пока нет (нужен /start=ref_" + esc(code || "…") + " → «🆕 Новый»).");
+  } else {
+    for (const row of apps) {
+      out.push(
+        `• ${esc(fmt(row.created_at))} · ${esc(row.full_name || "—")}` +
+          ` · ${esc(row.yandex_phone || "")}` +
+          ` · <b>${esc(appStatusRu(row.status))}</b>` +
+          (row.referral_code_used ? ` · <code>${esc(row.referral_code_used)}</code>` : ""),
+      );
+    }
+  }
+
+  out.push("", "<b>Последние выплаты:</b>");
   if (!payouts?.length) {
-    out.push("Пока пусто.");
+    out.push("Пока пусто — появятся после approve и списания 3000 ₽.");
   } else {
     for (const row of payouts) {
       const statusRu = row.status === "paid"
