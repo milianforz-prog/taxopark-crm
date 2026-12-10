@@ -80,6 +80,24 @@ export const SHIFT_ON_PARK_PERCENT = 6;
 /** Списания смены могут уводить баланс до этого пола (включительно). */
 export const SHIFT_BALANCE_FLOOR = -8000;
 
+/**
+ * Адрес в теле создания профиля Fleet.
+ * Интерсити 2 кладёт введённый адрес ИП в `person.id_doc.address`.
+ * Халва дополнительно пишет ту же строку в `person.contact_info.address`:
+ * без неё Fleet отвечает `missing_required_field_address` и на самозанятых,
+ * у которых анкета адрес не собирает. Тогда берётся город заявки.
+ */
+export function fleetContactAddress(input: {
+  idDocAddress?: string;
+  city?: "spb" | "msk" | "other" | string | null;
+}): string {
+  const explicit = input.idDocAddress?.trim();
+  if (explicit) return explicit;
+  if (input.city === "msk") return "г. Москва";
+  if (input.city === "other") return "Россия";
+  return "г. Санкт-Петербург";
+}
+
 export function canAffordShiftCharge(balance: number, price: number): boolean {
   return Number(balance) - Number(price) >= SHIFT_BALANCE_FLOOR;
 }
@@ -246,7 +264,10 @@ export type CreateDriverInput = {
   /** Телефон для «Мой налог» (самозанятый); по умолчанию = phone */
   selfemployedPhone?: string;
   taxSystem?: TaxSystem;
-  /** Адрес регистрации (обязателен для ИП) */
+  /** Адрес регистрации. Для ИП обязателен (как у Интерсити 2).
+   *  Для остальных Fleet всё равно требует contact_info.address —
+   *  если строка пустая, уходит город заявки.
+   */
   idDocAddress?: string;
   /** НДС для УСН/УСНП: true/false */
   valueAddedTax?: boolean;
@@ -283,7 +304,8 @@ export async function createDriverInPark(
   }
   const hire = new Date().toISOString().slice(0, 10);
   const country = input.licenseCountry.toLowerCase().slice(0, 3);
-  const idem = `hvnew${input.telegramId}${phoneKey(phone)}${input.licenseNumber}${input.employmentType}`
+  // hvadr, not hvnew: Fleet caches a failed create on the old token (the 400 without address).
+  const idem = `hvadr${input.telegramId}${phoneKey(phone)}${input.licenseNumber}${input.employmentType}`
     .replace(/[^a-zA-Z0-9]/g, "")
     .slice(0, 32);
 
@@ -300,24 +322,26 @@ export async function createDriverInPark(
     employment = { type: "park_employee" };
   }
 
+  // Интерсити 2 пишет адрес только в id_doc и только для ИП.
+  // Fleet Халвы требует address и у самозанятых (missing_required_field_address),
+  // поэтому та же строка уходит в contact_info.address и в id_doc.address.
+  const address = fleetContactAddress(input);
   const person: Record<string, unknown> = {
     full_name: {
       last_name: fio.last_name,
       first_name: fio.first_name,
       ...(fio.middle_name ? { middle_name: fio.middle_name } : {}),
     },
-    contact_info: { phone },
+    contact_info: { phone, address },
     driver_license: {
       country,
       number: input.licenseNumber.replace(/\s/g, ""),
       issue_date: input.licenseIssue,
       expiry_date: input.licenseExpiry,
     },
+    id_doc: { address },
   };
   if (input.inn) person.tax_identification_number = String(input.inn).replace(/\D/g, "");
-  if (input.employmentType === "individual_entrepreneur") {
-    person.id_doc = { address: String(input.idDocAddress).trim() };
-  }
   if (
     input.employmentType === "individual_entrepreneur" &&
     (input.taxSystem === "USN" || input.taxSystem === "USNP") &&
