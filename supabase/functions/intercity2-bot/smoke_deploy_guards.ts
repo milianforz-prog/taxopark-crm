@@ -83,6 +83,12 @@ mustInclude("index.ts", index, [
   "SAPR|",
   "executeApprovedShiftOff",
   "notifyApprovalConfirmedWebhook",
+  "shouldDeferAgentWake",
+  "shouldWakeAgentAfterConfirm",
+  "textClaimsPrematureOps",
+  "APPROVAL_PENDING_SAFE_REPLY",
+  "rewritten_for_approval_gate",
+  "driver_telegram_id mismatch",
 ]);
 
 mustInclude("messages.ts", messages, [
@@ -109,8 +115,12 @@ mustInclude("approvals.ts", approvals, [
   "i2_staff_approvals",
   "staffApprovalsPage",
   "APPROVAL_REJECT_DRIVER_TEXT",
+  "APPROVAL_PENDING_SAFE_REPLY",
   "staff_approval_confirmed",
   "approval_required",
+  "shouldDeferAgentWake",
+  "shouldWakeAgentAfterConfirm",
+  "textClaimsPrematureOps",
 ]);
 
 if (!staff.includes("Отправить сообщение")) {
@@ -138,5 +148,5 @@ mustNotMatch(
 );
 
 console.log(
-  "OK intercity2-bot deploy guards: TP-80 parkWide + TP-93 address + TP-94 messaging + TP-102 agent inbox + TP-106 first-ack + TP-107 staff outbound thread + TP-108 staff approvals present",
+  "OK intercity2-bot deploy guards: TP-80 parkWide + TP-93 address + TP-94 messaging + TP-102 agent inbox + TP-106 first-ack + TP-107 staff outbound thread + TP-108 staff approvals + TP-109 approval gate present",
 );

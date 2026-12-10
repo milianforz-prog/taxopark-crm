@@ -73,15 +73,25 @@ need index.ts \
   "SAPC|" \
   "SAPR|" \
   "executeApprovedShiftOff" \
-  "notifyApprovalConfirmedWebhook"
+  "notifyApprovalConfirmedWebhook" \
+  "shouldDeferAgentWake" \
+  "shouldWakeAgentAfterConfirm" \
+  "textClaimsPrematureOps" \
+  "APPROVAL_PENDING_SAFE_REPLY" \
+  "rewritten_for_approval_gate" \
+  "driver_telegram_id mismatch"
 
 need approvals.ts \
   "classifyDriverRequest" \
   "i2_staff_approvals" \
   "staffApprovalsPage" \
   "APPROVAL_REJECT_DRIVER_TEXT" \
+  "APPROVAL_PENDING_SAFE_REPLY" \
   "staff_approval_confirmed" \
-  "approval_required"
+  "approval_required" \
+  "shouldDeferAgentWake" \
+  "shouldWakeAgentAfterConfirm" \
+  "textClaimsPrematureOps"
 
 grep -Fq 'Отправить сообщение' "$DIR/staff.ts" \
   || fail "staff.ts missing application message button"
@@ -92,4 +102,4 @@ grep -Fq 'SAP|0' "$DIR/staff.ts" \
 grep -Fq 'approvals_pending' "$DIR/staff.ts" \
   || fail "staff.ts missing approvals_pending count"
 
-echo "OK intercity2-bot deploy guards: TP-80 parkWide + TP-93 address + TP-94 messaging + TP-102 agent inbox + TP-106 first-ack + TP-107 staff outbound thread + TP-108 staff approvals present"
+echo "OK intercity2-bot deploy guards: TP-80 parkWide + TP-93 address + TP-94 messaging + TP-102 agent inbox + TP-106 first-ack + TP-107 staff outbound thread + TP-108 staff approvals + TP-109 approval gate present"
