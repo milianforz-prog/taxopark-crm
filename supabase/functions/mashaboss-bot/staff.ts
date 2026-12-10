@@ -232,6 +232,7 @@ async function counts(sb: SupabaseClient, parkId: string): Promise<Counts> {
     tg_linked,
     regs_new,
     regs_existing,
+    messages_recent: messagesRecent.count ?? 0,
   };
 }
 
