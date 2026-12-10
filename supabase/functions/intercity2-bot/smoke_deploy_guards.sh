@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Pre-deploy regression guards for intercity2-bot (MAIN).
+# Run before every: supabase functions deploy intercity2-bot … --use-api
+#
+# Fails if TP-80 parkWide or TP-93 address markers are missing.
+# History: v93 (Solaris) and v95 (address PR) deployed tip without parkWide →
+# owner «Рефералка» again «Код не выдан / Пока пусто».
+set -euo pipefail
+DIR="$(cd "$(dirname "$0")" && pwd)"
+fail() { echo "FAIL: $*" >&2; exit 1; }
+need() {
+  local file="$1"; shift
+  local content
+  content="$(cat "$DIR/$file")"
+  for needle in "$@"; do
+    grep -Fq -- "$needle" <<<"$content" || fail "$file missing marker: $needle"
+  done
+}
+
+need staff.ts \
+  "ownerUsesParkWideReferrals" \
+  "parkWide" \
+  "Рефералка парка" \
+  "Сотрудники с кодом" \
+  "HARD RULE (TP-80)"
+
+grep -Eq 'export function ownerUsesParkWideReferrals\(' "$DIR/staff.ts" \
+  || fail "staff.ts: ownerUsesParkWideReferrals must be exported"
+grep -Eq 'const parkWide = ownerUsesParkWideReferrals\(' "$DIR/staff.ts" \
+  || fail "staff.ts: staffReferralPage must gate on ownerUsesParkWideReferrals"
+grep -Fq 'Код не выдан. Owner может прописать' "$DIR/staff.ts" \
+  && fail "staff.ts: old owner-facing empty copy must not return"
+
+need park_add.ts \
+  "missing_required_field_address" \
+  "contact_info: { phone, address }"
+
+need index.ts \
+  "missing_required_field_address" \
+  "taxpayer_unregistred" \
+  "duplicate_driver_license"
+
+echo "OK intercity2-bot deploy guards: TP-80 parkWide + TP-93 address present"

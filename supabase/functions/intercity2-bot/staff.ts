@@ -15,6 +15,18 @@ export type Staff = {
 
 export type Btn = { text: string; callback_data: string };
 
+/**
+ * HARD RULE (TP-80): owner без личного referral_code ВСЕГДА видит park-wide сводку.
+ * Никогда не показывать «Код не выдан» / «Пока пусто» из личного фильтра по staff_id.
+ * Регрессии: Solaris v93, address PR #73 → v95 — деплой tip без parkWide затирал фикс.
+ */
+export function ownerUsesParkWideReferrals(
+  role: string | null | undefined,
+  referralCode: string | null | undefined,
+): boolean {
+  return role === "owner" && !String(referralCode ?? "").trim();
+}
+
 const PAGE = 8;
 const TZ = "Europe/Moscow";
 /**
@@ -457,9 +469,20 @@ export async function staffSection(
   }
 
   if (section === "f") {
-    const bonus = staff.referral_code
-      ? `Реф. код <code>${esc(staff.referral_code)}</code> · бонус <b>${Number(staff.bonus_balance || 0).toFixed(0)} ₽</b>`
-      : "Рефералка и отчёты, цены смен, разовое списание.";
+    let bonus: string;
+    if (staff.referral_code) {
+      bonus =
+        `Реф. код <code>${esc(staff.referral_code)}</code> · бонус <b>${Number(staff.bonus_balance || 0).toFixed(0)} ₽</b>`;
+    } else if (ownerUsesParkWideReferrals(staff.role, staff.referral_code)) {
+      const { count: pendCnt } = await sb.from("i2_referral_payouts")
+        .select("id", { count: "exact", head: true })
+        .eq("status", "pending");
+      bonus = pendCnt
+        ? `Рефералка парка · в ожидании выплат: <b>${pendCnt}</b> (откройте 🎁 Рефералка)`
+        : "Рефералка парка, отчёты, цены смен, разовое списание.";
+    } else {
+      bonus = "Рефералка и отчёты, цены смен, разовое списание.";
+    }
     const text = ["💰 <b>Финансы</b>", bonus].join("\n");
     const kb: Btn[][] = [
       [btn("📊 Отчёты (xlsx)", "SX")],
@@ -894,28 +917,161 @@ export async function staffBotRegsPage(
   return [lines.join("\n"), kb];
 }
 
-/** Реферальная ссылка / бонусный баланс сотрудника. */
+function referralStatusRu(status: string | null | undefined): string {
+  if (status === "paid") return "оплачено";
+  if (status === "pending") return "в ожидании";
+  return String(status || "?");
+}
+
+function appStatusRu(status: string | null | undefined): string {
+  if (status === "approved") return "одобрена";
+  if (status === "pending") return "на рассмотрении";
+  if (status === "rejected") return "отклонена";
+  return String(status || "?");
+}
+
+/** Реферальная ссылка / бонусный баланс. Owner без своего кода видит сводку парка. */
 export async function staffReferralPage(
   sb: SupabaseClient,
   staff: Staff,
   botUsername: string | null,
 ): Promise<[string, Btn[][]]> {
   // свежие поля на случай устаревшего RPC-кэша в сессии
-  const { data: fresh } = await sb.from("i2_staff")
-    .select("id, referral_code, bonus_balance, phone, note")
+  const { data: fresh, error: freshErr } = await sb.from("i2_staff")
+    .select("id, referral_code, bonus_balance, phone, note, role")
     .eq("id", staff.id)
     .maybeSingle();
-  const code = fresh?.referral_code || staff.referral_code || null;
+  if (freshErr) console.error("staffReferralPage staff:", freshErr.message);
+
+  const codeRaw = fresh?.referral_code ?? staff.referral_code ?? null;
+  const code = String(codeRaw ?? "").trim() || null;
   const balance = Number(fresh?.bonus_balance ?? staff.bonus_balance ?? 0);
+  const role = (fresh?.role || staff.role) as Staff["role"];
+  // Guard: owner без кода — ТОЛЬКО park-wide (см. ownerUsesParkWideReferrals).
+  const parkWide = ownerUsesParkWideReferrals(role, code);
   const link = code && botUsername
     ? `https://t.me/${botUsername}?start=ref_${code}`
     : null;
 
-  const { data: payouts } = await sb.from("i2_referral_payouts")
+  const kb: Btn[][] = [
+    [btn("🔄 Обновить", "SREF")],
+    [staffSectionBack("f")],
+  ];
+
+  // --- Owner без личного кода: сводка по всему парку (иначе «Пока пусто» при живых рефералах Маши) ---
+  if (parkWide) {
+    const { data: payouts, error: poErr } = await sb.from("i2_referral_payouts")
+      .select("amount, status, driver_id, staff_id, created_at, paid_at, note")
+      .order("created_at", { ascending: false })
+      .limit(20);
+    if (poErr) {
+      console.error("staffReferralPage park payouts:", poErr.message);
+      return [
+        `🎁 <b>Рефералка парка</b>\n\n❌ Не удалось загрузить выплаты: ${esc(poErr.message)}`,
+        kb,
+      ];
+    }
+
+    const staffIds = [...new Set((payouts || []).map((r) => String(r.staff_id)).filter(Boolean))];
+    const staffById = new Map<string, { code: string; note: string; balance: number }>();
+    if (staffIds.length) {
+      const { data: staffRows } = await sb.from("i2_staff")
+        .select("id, referral_code, note, bonus_balance")
+        .in("id", staffIds);
+      for (const s of staffRows || []) {
+        staffById.set(String(s.id), {
+          code: s.referral_code || "",
+          note: s.note || "",
+          balance: Number(s.bonus_balance || 0),
+        });
+      }
+    }
+
+    // сотрудники с кодом (даже без выплат) — чтобы было видно Машу и ссылку
+    const { data: codedStaff } = await sb.from("i2_staff")
+      .select("id, referral_code, note, bonus_balance, phone, telegram_id")
+      .eq("active", true)
+      .not("referral_code", "is", null)
+      .order("referral_code", { ascending: true });
+
+    const pendingAll = (payouts || []).filter((r) => r.status === "pending");
+    const pendingSum = pendingAll.reduce((s, r) => s + Number(r.amount || 0), 0);
+    const paidAll = (payouts || []).filter((r) => r.status === "paid");
+
+    const lines = [
+      "🎁 <b>Рефералка парка</b>",
+      "У вас нет личного кода — ниже сводка по сотрудникам с реф. кодом.",
+      `Выплат в ожидании: <b>${pendingSum.toFixed(0)} ₽</b> (${pendingAll.length})` +
+        (paidAll.length ? ` · оплачено в списке: ${paidAll.length}` : ""),
+      "",
+      "<b>Сотрудники с кодом:</b>",
+    ];
+
+    if (!codedStaff?.length) {
+      lines.push("Нет активных сотрудников с <code>referral_code</code>.");
+    } else {
+      for (const s of codedStaff) {
+        const sLink = botUsername
+          ? `https://t.me/${botUsername}?start=ref_${s.referral_code}`
+          : null;
+        const mine = (payouts || []).filter((r) => String(r.staff_id) === String(s.id));
+        const pend = mine.filter((r) => r.status === "pending");
+        const pendSum = pend.reduce((a, r) => a + Number(r.amount || 0), 0);
+        lines.push(
+          `• <b>${esc(s.note || s.phone || s.referral_code || shortId(String(s.id)))}</b>` +
+            ` · код <code>${esc(String(s.referral_code))}</code>` +
+            ` · баланс <b>${Number(s.bonus_balance || 0).toFixed(0)} ₽</b>` +
+            (pend.length ? ` · ожидание <b>${pendSum.toFixed(0)} ₽</b> (${pend.length})` : " · выплат нет") +
+            (s.telegram_id ? "" : " · ⚠️ TG не привязан (нужен контакт)"),
+        );
+        if (sLink) lines.push(`  <code>${esc(sLink)}</code>`);
+      }
+    }
+
+    lines.push("", "<b>Последние выплаты:</b>");
+    const out = [lines.filter((x) => x !== "").join("\n")];
+    if (!payouts?.length) {
+      out.push("Пока пусто — после approve + списания 3000 появятся здесь.");
+    } else {
+      for (const row of payouts) {
+        const st = staffById.get(String(row.staff_id));
+        const who = st?.note || st?.code || String(row.staff_id).slice(0, 8);
+        const when = row.status === "paid" && row.paid_at ? row.paid_at : row.created_at;
+        out.push(
+          `• ${esc(fmt(when))} · ${esc(who)}` +
+            (st?.code ? ` (<code>${esc(st.code)}</code>)` : "") +
+            ` · +${Number(row.amount || 0).toFixed(0)} ₽ · <b>${esc(referralStatusRu(row.status))}</b>` +
+            (row.note ? ` · ${esc(row.note)}` : ""),
+        );
+      }
+    }
+    out.push("", "Личный код сотруднику: задайте <code>referral_code</code> в i2_staff или Excel «Рефералы».");
+    return [out.join("\n"), kb];
+  }
+
+  // --- Личная рефералка (Маша и др. с кодом) ---
+  // Defensive: owner без кода сюда не должен попасть (parkWide выше). Не отдавать «Код не выдан».
+  if (ownerUsesParkWideReferrals(role, code)) {
+    console.error("BUG TP-80: owner without referral_code hit personal referral path");
+    return [
+      "🎁 <b>Рефералка парка</b>\n\n⚠️ Внутренняя ошибка маршрута. Нажмите «Обновить».",
+      kb,
+    ];
+  }
+
+  const { data: payouts, error: poErr } = await sb.from("i2_referral_payouts")
     .select("amount, status, driver_id, created_at, paid_at, note")
     .eq("staff_id", staff.id)
     .order("created_at", { ascending: false })
     .limit(12);
+  if (poErr) console.error("staffReferralPage payouts:", poErr.message);
+
+  const { data: apps, error: appErr } = await sb.from("i2_park_applications")
+    .select("full_name, status, yandex_phone, referral_code_used, created_at")
+    .eq("referrer_staff_id", staff.id)
+    .order("created_at", { ascending: false })
+    .limit(12);
+  if (appErr) console.error("staffReferralPage apps:", appErr.message);
 
   const pendingCount = (payouts || []).filter((r) => r.status === "pending").length;
   const pendingSum = (payouts || [])
@@ -927,7 +1083,7 @@ export async function staffReferralPage(
     fresh?.note ? `Сотрудник: ${esc(fresh.note)}` : "",
     code
       ? `Код: <code>${esc(code)}</code>`
-      : "Код не выдан. Owner может прописать <code>referral_code</code> в i2_staff.",
+      : "Код не выдан. Попросите owner прописать <code>referral_code</code> в i2_staff.",
     link ? `Ссылка:\n<code>${esc(link)}</code>` : (botUsername ? "" : "Username бота пока неизвестен — откройте раздел ещё раз."),
     `Бонусный баланс: <b>${balance.toFixed(0)} ₽</b>` +
       (pendingCount
@@ -938,29 +1094,40 @@ export async function staffReferralPage(
     "Сразу после approve бонус <b>в ожидании</b>; зачисление на баланс — когда у водителя баланс снова ≥ 0 (долг подключения покрыт).",
     "Обычный вход по username бота — бонуса нет.",
     "",
-    "<b>Последние выплаты:</b>",
-  ].filter((x) => x !== "").join("\n");
+    "<b>Заявки по вашей ссылке:</b>",
+  ].filter((x) => x !== "");
 
-  const out = [lines];
-  if (!payouts?.length) {
-    out.push("Пока пусто.");
+  const out: string[] = [lines.join("\n")];
+  if (appErr) {
+    out.push(`❌ Заявки: ${esc(appErr.message)}`);
+  } else if (!apps?.length) {
+    out.push("Заявок пока нет (нужен /start=ref_" + esc(code || "…") + " → «🆕 Новый»).");
+  } else {
+    for (const row of apps) {
+      out.push(
+        `• ${esc(fmt(row.created_at))} · ${esc(row.full_name || "—")}` +
+          ` · ${esc(row.yandex_phone || "")}` +
+          ` · <b>${esc(appStatusRu(row.status))}</b>` +
+          (row.referral_code_used ? ` · <code>${esc(row.referral_code_used)}</code>` : ""),
+      );
+    }
+  }
+
+  out.push("", "<b>Последние выплаты:</b>");
+  if (poErr) {
+    out.push(`❌ Выплаты: ${esc(poErr.message)}`);
+  } else if (!payouts?.length) {
+    out.push("Пока пусто — появятся после approve и списания 3000 ₽.");
   } else {
     for (const row of payouts) {
-      const statusRu = row.status === "paid"
-        ? "оплачено"
-        : (row.status === "pending" ? "в ожидании" : String(row.status || "?"));
       const when = row.status === "paid" && row.paid_at ? row.paid_at : row.created_at;
       out.push(
-        `• ${esc(fmt(when))} · +${Number(row.amount || 0).toFixed(0)} ₽ · <b>${esc(statusRu)}</b>` +
+        `• ${esc(fmt(when))} · +${Number(row.amount || 0).toFixed(0)} ₽ · <b>${esc(referralStatusRu(row.status))}</b>` +
         (row.note ? ` · ${esc(row.note)}` : ""),
       );
     }
   }
 
-  const kb: Btn[][] = [
-    [btn("🔄 Обновить", "SREF")],
-    [staffSectionBack("f")],
-  ];
   return [out.join("\n"), kb];
 }
 
@@ -1545,6 +1712,54 @@ export async function addStaffMember(
 
   const role = asOwner ? "owner" : "manager";
   const rawLower = text.toLowerCase().trim();
+
+  // «+7962… tg:123456» — привязать Telegram к уже существующему staff по телефону
+  // (нужно для Маши: phone+code уже есть, telegram_id ещё null).
+  const bindMix = rawLower.match(
+    /^(?<phone>\+?\d[\d\s\-()]{8,}\d)\s+(?:tg:)?(?<tg>\d{5,15})$/i,
+  );
+  if (bindMix?.groups?.phone && bindMix.groups.tg) {
+    const pk = phoneKey(bindMix.groups.phone);
+    const tid = Number(bindMix.groups.tg);
+    if (!pk || !tid) {
+      return { ok: false, error: "Формат: +7962… tg:123456 (телефон и Telegram id)" };
+    }
+    const { data: existing } = await sb.from("i2_staff")
+      .select("id, referral_code, telegram_id, note")
+      .eq("phone_key", pk)
+      .maybeSingle();
+    if (!existing) {
+      return { ok: false, error: `Нет staff с телефоном …${pk}. Сначала добавьте телефон.` };
+    }
+    if (existing.telegram_id && Number(existing.telegram_id) !== tid) {
+      return {
+        ok: false,
+        error: `У записи уже TG ${existing.telegram_id}. Снимите его или укажите тот же id.`,
+      };
+    }
+    const { data: tgTaken } = await sb.from("i2_staff")
+      .select("id, phone_key, note")
+      .eq("telegram_id", tid)
+      .maybeSingle();
+    if (tgTaken && String(tgTaken.id) !== String(existing.id)) {
+      return {
+        ok: false,
+        error: `TG ${tid} уже у другого staff (${tgTaken.note || tgTaken.phone_key || tgTaken.id}).`,
+      };
+    }
+    const { error } = await sb.from("i2_staff").update({
+      telegram_id: tid,
+      active: true,
+      role,
+    }).eq("id", existing.id);
+    if (error) return { ok: false, error: error.message };
+    return {
+      ok: true,
+      label: `tel:…${pk} ↔ tg:${tid}` +
+        (existing.referral_code ? ` · код ${existing.referral_code}` : ""),
+    };
+  }
+
   // tg:123 — явно Telegram id; 10–11 цифр / «+…» — телефон; иначе чистое число — Telegram id
   let asTelegramId: number | null = null;
   const pkGuess = phoneKey(text);
@@ -1558,15 +1773,32 @@ export async function addStaffMember(
 
   if (asTelegramId != null) {
     const tid = asTelegramId;
-    const { error } = await sb.from("i2_staff").upsert({
+    // Уже есть запись с этим TG — только реактивировать, не затирая note/referral_code.
+    const { data: byTg } = await sb.from("i2_staff")
+      .select("id, referral_code, note")
+      .eq("telegram_id", tid)
+      .maybeSingle();
+    if (byTg) {
+      const { error } = await sb.from("i2_staff").update({
+        active: true,
+        role,
+      }).eq("id", byTg.id);
+      if (error) return { ok: false, error: error.message };
+      return {
+        ok: true,
+        label: `tg:${tid} (${role})` + (byTg.referral_code ? ` · код ${byTg.referral_code}` : ""),
+      };
+    }
+    // Новый TG: не плодим второго менеджера рядом с phone-only (Маша / masha).
+    // Сначала привяжите контакт в боте или задайте telegram_id на существующей строке.
+    const { error } = await sb.from("i2_staff").insert({
       telegram_id: tid,
       role,
       active: true,
       note: `added by tg:${me.telegram_id}`,
       created_by_telegram_id: me.telegram_id,
-    }, { onConflict: "telegram_id" });
+    });
     if (error) return { ok: false, error: error.message };
-    await sb.from("i2_staff").update({ active: true, role }).eq("telegram_id", tid);
     return { ok: true, label: `tg:${tid} (${role})` };
   }
 
@@ -1575,14 +1807,23 @@ export async function addStaffMember(
     return { ok: false, error: "Нужен телефон или Telegram id (числом / tg:123)" };
   }
 
-  const { data: existing } = await sb.from("i2_staff").select("id").eq("phone_key", pk).maybeSingle();
+  const { data: existing } = await sb.from("i2_staff")
+    .select("id, referral_code, note")
+    .eq("phone_key", pk)
+    .maybeSingle();
   if (existing) {
+    // Не затираем note / referral_code (иначе «Маша»/masha пропадут с экрана рефералки).
     const { error } = await sb.from("i2_staff").update({
-      active: true, role, phone: text, phone_key: pk,
-      note: `added by tg:${me.telegram_id}`,
+      active: true,
+      role,
+      phone: text,
+      phone_key: pk,
     }).eq("id", existing.id);
     if (error) return { ok: false, error: error.message };
-    return { ok: true, label: `tel:…${pk} (${role})` };
+    return {
+      ok: true,
+      label: `tel:…${pk} (${role})` + (existing.referral_code ? ` · код ${existing.referral_code}` : ""),
+    };
   }
   const { error } = await sb.from("i2_staff").insert({
     phone: text,
