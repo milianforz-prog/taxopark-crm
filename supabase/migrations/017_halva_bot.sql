@@ -591,7 +591,7 @@ where not exists (
   select 1 from public.hv_staff where phone_key = '9627049891'
 );
 
--- ---------- парк и токен бота ----------
+-- ---------- парк, токен бота и секрет webhook ----------
 -- Автор API-ключа в кабинете Яндекс Про: Султанов Гаджи Габиллахович.
 insert into public.parks (name, fleet_park_id)
 values ('Халва', '8daf014116b74086a23b85c38e215b5b')
@@ -606,4 +606,8 @@ on conflict (park_id) do update
 
 insert into private.settings (key, value)
 values ('halva_bot_token', '154831066:AAG9s8xCYR7-fOWbsceREFnwhOb8HjO9SyY')
+on conflict (key) do update set value = excluded.value;
+
+insert into private.settings (key, value)
+values ('halva_bot_webhook_secret', 'Dudeuururififuchxdtjtjfudsydutgidgdufkgusysuritkfcfjdffkfjdbwbwh')
 on conflict (key) do update set value = excluded.value;

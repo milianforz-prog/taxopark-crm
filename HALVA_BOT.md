@@ -122,7 +122,7 @@ Header: x-hv-secret: <секрет billing или webhook>
 
 ## Секреты и настройки (не печатать в чат и в описание PR)
 
-Начальные ключ парка и токен бота записывает миграция `017` в `private.park_keys` и `private.settings`. `halva_bot_webhook_secret` и `halva_bot_fn_url` в миграции нет — их задают при деплое, затем `setWebhook`.
+Начальные ключ парка, токен бота и `halva_bot_webhook_secret` записывает миграция `017` в `private.park_keys` и `private.settings`. `halva_bot_fn_url` в миграции нет — его задают при деплое, затем вызывают `setWebhook` с секретом из `halva_bot_webhook_secret`.
 
 ### `private.settings`
 | key | назначение |
@@ -147,9 +147,9 @@ Header: x-hv-secret: <секрет billing или webhook>
 
 ## Парк
 Fleet park id `8daf014116b74086a23b85c38e215b5b` (client id `taxi/park/8daf014116b74086a23b85c38e215b5b`).
-Ключ парка — в `private.park_keys`, токен бота — `private.settings.halva_bot_token`.
+Ключ парка — в `private.park_keys`, токен бота — `private.settings.halva_bot_token`, секрет webhook — `private.settings.halva_bot_webhook_secret`.
 Автор ключа в кабинете Яндекс Про: Султанов Гаджи Габиллахович.
-Значения ключа и токена не печатать в чат и в описание PR.
+Значения ключа, токена и секрета webhook не печатать в чат и в описание PR.
 
 ## Что не трогаем
 - `supabase/functions/intercity2-bot/`
