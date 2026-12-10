@@ -68,11 +68,28 @@ need index.ts \
   "dispatch_stale_ack" \
   "notifyStaffDispatcherReply" \
   "staffDriverThreadCard" \
-  "SMT|"
+  "SMT|" \
+  "classifyDriverRequest" \
+  "SAPC|" \
+  "SAPR|" \
+  "executeApprovedShiftOff" \
+  "notifyApprovalConfirmedWebhook"
+
+need approvals.ts \
+  "classifyDriverRequest" \
+  "i2_staff_approvals" \
+  "staffApprovalsPage" \
+  "APPROVAL_REJECT_DRIVER_TEXT" \
+  "staff_approval_confirmed" \
+  "approval_required"
 
 grep -Fq 'Отправить сообщение' "$DIR/staff.ts" \
   || fail "staff.ts missing application message button"
 grep -Fq 'SMT|' "$DIR/staff.ts" \
   || fail "staff.ts missing driver thread button SMT|"
+grep -Fq 'SAP|0' "$DIR/staff.ts" \
+  || fail "staff.ts missing approvals queue SAP|0"
+grep -Fq 'approvals_pending' "$DIR/staff.ts" \
+  || fail "staff.ts missing approvals_pending count"
 
-echo "OK intercity2-bot deploy guards: TP-80 parkWide + TP-93 address + TP-94 messaging + TP-102 agent inbox + TP-106 first-ack + TP-107 staff outbound thread present"
+echo "OK intercity2-bot deploy guards: TP-80 parkWide + TP-93 address + TP-94 messaging + TP-102 agent inbox + TP-106 first-ack + TP-107 staff outbound thread + TP-108 staff approvals present"

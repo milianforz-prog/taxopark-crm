@@ -158,6 +158,8 @@ type Counts = {
   regs_existing: number;
   /** Сообщения driver↔staff за 48ч. */
   messages_recent: number;
+  /** TP-108: pending staff Confirm/Reject. */
+  approvals_pending: number;
 };
 
 /** Count park drivers among given ids (no FK embed — i2_* не ссылаются на drivers в схеме). */
@@ -188,7 +190,7 @@ async function counts(sb: SupabaseClient, parkId: string): Promise<Counts> {
   const [
     issued, requested, vpnOff, shifts, apps,
     driversTotal, driversActive, driversFired, driversOnline,
-    vpnActiveRows, tgRows, regNewRows, regExistingRows, messagesRecent,
+    vpnActiveRows, tgRows, regNewRows, regExistingRows, messagesRecent, approvalsPending,
   ] = await Promise.all([
     sb.from("i2_contracts").select("id", { count: "exact", head: true }).eq("status", "issued"),
     sb.from("i2_contracts").select("id", { count: "exact", head: true }).eq("status", "requested"),
@@ -205,6 +207,7 @@ async function counts(sb: SupabaseClient, parkId: string): Promise<Counts> {
     sb.from("i2_telegram").select("driver_id").eq("path", "new"),
     sb.from("i2_telegram").select("driver_id").eq("path", "existing"),
     sb.from("i2_messages").select("id", { count: "exact", head: true }).gte("created_at", sinceMsg),
+    sb.from("i2_staff_approvals").select("id", { count: "exact", head: true }).eq("status", "pending"),
   ]);
 
   const vpnIds = [...new Set((vpnActiveRows.data || []).map((r) => String(r.driver_id)).filter(Boolean))];
@@ -233,6 +236,7 @@ async function counts(sb: SupabaseClient, parkId: string): Promise<Counts> {
     regs_new,
     regs_existing,
     messages_recent: messagesRecent.count ?? 0,
+    approvals_pending: approvalsPending.count ?? 0,
   };
 }
 
@@ -367,7 +371,8 @@ export function staffSectionBack(section: StaffSection): Btn {
 }
 
 function queueAttention(c: Counts): number {
-  return c.apps_pending + c.contracts_issued + c.contracts_requested + c.vpn_disabled;
+  return c.apps_pending + c.contracts_issued + c.contracts_requested + c.vpn_disabled +
+    c.approvals_pending;
 }
 
 /** Ключевые цифры шапки: роль + 3–4 метрики; нулевые очереди скрыты. */
@@ -378,6 +383,7 @@ function homeHeaderStats(c: Counts, staff: Staff): string[] {
     `🚕 <b>${c.drivers_total}</b>`,
   ];
   const queueKeys: Array<[number, string]> = [
+    [c.approvals_pending, `⏳ <b>${c.approvals_pending}</b>`],
     [c.apps_pending, `🆕 <b>${c.apps_pending}</b>`],
     [c.contracts_issued, `📄 <b>${c.contracts_issued}</b>`],
     [c.contracts_requested, `📝 <b>${c.contracts_requested}</b>`],
@@ -433,11 +439,12 @@ export async function staffSection(
   if (section === "q") {
     const lines = [
       "📋 <b>Очереди</b>",
-      "Заявки, регистрации, договоры, VPN, переписка.",
+      "Согласования, заявки, регистрации, договоры, VPN, переписка.",
       "",
     ];
     const kb: Btn[][] = [];
     const queueBtns: Array<[number, string, string]> = [
+      [c.approvals_pending, `⏳ Согласования (${c.approvals_pending})`, "SAP|0"],
       [c.apps_pending, `🆕 Заявки в парк (${c.apps_pending})`, "SA|0"],
       [c.messages_recent, `💬 Переписка (48ч: ${c.messages_recent})`, "SMG|0"],
       [c.regs_new, `📲 Новые через бота (${c.regs_new})`, "SRN|0"],

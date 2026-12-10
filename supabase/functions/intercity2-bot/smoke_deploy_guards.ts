@@ -78,6 +78,11 @@ mustInclude("index.ts", index, [
   "notifyStaffDispatcherReply",
   "staffDriverThreadCard",
   "SMT|",
+  "classifyDriverRequest",
+  "SAPC|",
+  "SAPR|",
+  "executeApprovedShiftOff",
+  "notifyApprovalConfirmedWebhook",
 ]);
 
 mustInclude("messages.ts", messages, [
@@ -94,6 +99,18 @@ mustInclude("messages.ts", messages, [
   "loadDispatchAutoAckConfig",
   "listStaleUnansweredNeedingAck",
   "reply_required",
+  "approval_required",
+  "execute_allowed",
+]);
+
+const approvals = await read("approvals.ts");
+mustInclude("approvals.ts", approvals, [
+  "classifyDriverRequest",
+  "i2_staff_approvals",
+  "staffApprovalsPage",
+  "APPROVAL_REJECT_DRIVER_TEXT",
+  "staff_approval_confirmed",
+  "approval_required",
 ]);
 
 if (!staff.includes("Отправить сообщение")) {
@@ -101,6 +118,12 @@ if (!staff.includes("Отправить сообщение")) {
 }
 if (!staff.includes("SMT|")) {
   throw new Error("staff.ts missing driver thread button SMT|");
+}
+if (!staff.includes("SAP|0")) {
+  throw new Error("staff.ts missing approvals queue SAP|0");
+}
+if (!staff.includes("approvals_pending")) {
+  throw new Error("staff.ts missing approvals_pending count");
 }
 
 // Soft check: do not reintroduce old personal-only empty copy as the owner path.
@@ -115,5 +138,5 @@ mustNotMatch(
 );
 
 console.log(
-  "OK intercity2-bot deploy guards: TP-80 parkWide + TP-93 address + TP-94 messaging + TP-102 agent inbox + TP-106 first-ack + TP-107 staff outbound thread present",
+  "OK intercity2-bot deploy guards: TP-80 parkWide + TP-93 address + TP-94 messaging + TP-102 agent inbox + TP-106 first-ack + TP-107 staff outbound thread + TP-108 staff approvals present",
 );

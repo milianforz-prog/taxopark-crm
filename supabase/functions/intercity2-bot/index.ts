@@ -64,6 +64,22 @@ import {
   type ReportPeriod,
 } from "./reports_xlsx.ts";
 import {
+  approvalContextSuffix,
+  APPROVAL_REJECT_DRIVER_TEXT,
+  classifyDriverRequest,
+  decideApproval,
+  driverConfirmText,
+  getApproval,
+  insertApproval,
+  notifyApprovalConfirmedWebhook,
+  staffApprovalCard,
+  staffApprovalNotifyKb,
+  staffApprovalNotifyText,
+  staffApprovalsPage,
+  type ApprovalKind,
+  type ApprovalRow,
+} from "./approvals.ts";
+import {
   clipBody,
   composePromptDriver,
   composePromptStaff,
@@ -2140,11 +2156,37 @@ async function notifyStaffDriverMessage(row: {
   direction?: "in" | "out";
 }) {
   const who = await messagePartyLabel(row);
-  const text = staffInboundNotifyText(who, row.body, { applicationId: row.application_id });
-  const kb = staffInboundNotifyKb(row.id, {
-    driverId: row.driver_id,
-    applicationId: row.application_id,
-  });
+  // TP-108: important requests → staff Confirm/Reject before money/ops.
+  const kinds = classifyDriverRequest(row.body);
+  let approval: ApprovalRow | null = null;
+  if (kinds.length) {
+    try {
+      approval = await insertApproval(sb, {
+        message_id: row.id,
+        thread_key: row.thread_key,
+        driver_telegram_id: row.driver_telegram_id,
+        driver_id: row.driver_id ?? null,
+        application_id: row.application_id ?? null,
+        kinds,
+        body: row.body,
+      });
+    } catch (e) {
+      console.error("insert staff approval:", e);
+    }
+  }
+
+  const text = approval
+    ? staffApprovalNotifyText(who, row.body, approval.kinds, { applicationId: row.application_id })
+    : staffInboundNotifyText(who, row.body, { applicationId: row.application_id });
+  const kb = approval
+    ? staffApprovalNotifyKb(approval.id, row.id, {
+      driverId: row.driver_id,
+      applicationId: row.application_id,
+    })
+    : staffInboundNotifyKb(row.id, {
+      driverId: row.driver_id,
+      applicationId: row.application_id,
+    });
   const ids = await listStaffTelegramIds(sb);
   let firstNotifyId: number | null = null;
   for (const id of ids) {
@@ -2160,6 +2202,7 @@ async function notifyStaffDriverMessage(row: {
     try { await updateMessageNotifyId(sb, row.id, firstNotifyId); } catch { /* ignore */ }
   }
   // TP-102: wake Cursor Automation / Slack / ntfy (optional; kill-switch in settings).
+  // TP-108: if approval pending → reply ok, execute_allowed=false until Confirm.
   try {
     await notifyAgentWebhook(sb, {
       id: row.id,
@@ -2178,12 +2221,19 @@ async function notifyStaffDriverMessage(row: {
       answered_by: row.answered_by ?? null,
       agent_notified_at: row.agent_notified_at ?? null,
       created_at: row.created_at || new Date().toISOString(),
-    }, who);
+    }, who, approval
+      ? {
+        approvalRequired: true,
+        approvalId: approval.id,
+        approvalKinds: approval.kinds,
+        contextSuffix: approvalContextSuffix(approval),
+      }
+      : undefined);
   } catch (e) {
     console.error("notify agent webhook:", e);
   }
   // TP-106: immediate first-ack as «от диспетчера» (does NOT mark answered).
-  // Automation still does the full helpful reply via dispatch_reply.
+  // Ordinary chat and approval-gated requests both get auto-ack.
   try {
     await sendDispatchFirstAck({
       id: row.id,
@@ -2195,6 +2245,94 @@ async function notifyStaffDriverMessage(row: {
     });
   } catch (e) {
     console.error("dispatch first-ack:", e);
+  }
+}
+
+/** Send dispatcher-style reply to driver and mark thread answered (TP-108 decisions). */
+async function sendStaffDecisionToDriver(opts: {
+  messageId: string;
+  threadKey: string;
+  driverTelegramId: number;
+  driverId?: string | null;
+  applicationId?: string | null;
+  driverTgMessageId?: number | null;
+  text: string;
+  staff: Staff;
+  staffTelegramId: number;
+  byLabel: string;
+}): Promise<void> {
+  const targetTg = Number(opts.driverTelegramId);
+  if (!Number.isFinite(targetTg) || targetTg <= 0) return;
+  const out = await insertMessage(sb, {
+    thread_key: opts.threadKey,
+    direction: "out",
+    body: opts.text,
+    driver_telegram_id: targetTg,
+    driver_id: opts.driverId ?? null,
+    application_id: opts.applicationId ?? null,
+    staff_id: opts.staff.id,
+    staff_telegram_id: opts.staffTelegramId,
+    reply_to_id: opts.messageId,
+  });
+  let replyTgMsg: number | undefined;
+  if (opts.driverTgMessageId) {
+    const n = Number(opts.driverTgMessageId);
+    if (Number.isFinite(n)) replyTgMsg = n;
+  }
+  const driverText =
+    `💬 <b>Сообщение от диспетчера</b>\n\n` +
+    esc(opts.text);
+  const res = await send(targetTg, driverText, undefined, replyTgMsg);
+  const mid = Number(res?.result?.message_id);
+  if (Number.isFinite(mid)) {
+    try { await updateMessageDriverTgId(sb, out.id, mid); } catch { /* ignore */ }
+  }
+  try {
+    await markThreadAnswered(sb, opts.threadKey, `staff:${opts.staff.id}`, opts.messageId);
+  } catch (e) {
+    console.error("mark answered after approval decision:", e);
+  }
+  try {
+    await notifyStaffDispatcherReply(out, {
+      by: opts.byLabel,
+      skipTelegramId: opts.staffTelegramId,
+    });
+  } catch (e) {
+    console.error("approval decision outbound notify:", e);
+  }
+}
+
+async function executeApprovedShiftOff(
+  p: Park,
+  driverId: string | null | undefined,
+): Promise<{ shiftEnded: boolean; shiftAlreadyOff: boolean; shiftError: string | null }> {
+  if (!driverId) {
+    return { shiftEnded: false, shiftAlreadyOff: true, shiftError: null };
+  }
+  try {
+    const { data: shift } = await sb.from("shifts")
+      .select("id")
+      .eq("driver_id", driverId)
+      .eq("status", "active")
+      .maybeSingle();
+    if (!shift?.id) {
+      return { shiftEnded: false, shiftAlreadyOff: true, shiftError: null };
+    }
+    await sb.from("shifts").update({
+      status: "ended",
+      ended_at: new Date().toISOString(),
+      ended_reason: "сотрудник подтвердил запрос водителя",
+      next_charge_at: null,
+      error: "согласование TP-108 (бот Интерсити 2)",
+    }).eq("id", shift.id).eq("status", "active");
+    try {
+      await setDriverWorkPercent(sb, p, driverId, SHIFT_OFF_PARK_PERCENT, { preferShift: false });
+    } catch (e) {
+      console.error("approval shift off work rule:", driverId, e);
+    }
+    return { shiftEnded: true, shiftAlreadyOff: false, shiftError: null };
+  } catch (e) {
+    return { shiftEnded: false, shiftAlreadyOff: false, shiftError: String(e).slice(0, 160) };
   }
 }
 
@@ -3466,6 +3604,121 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
       thread_key: threadKeyForDriverTg(tgLink.telegram_id),
     });
     return send(chat, composePromptStaff(`TG ${tgLink.telegram_id}`));
+  }
+  // --- согласования (TP-108) ---
+  if (data.startsWith("SAP|")) {
+    await answer(cq.id);
+    const page = Number(data.split("|")[1] || 0);
+    const [text, kb] = await staffApprovalsPage(sb, page);
+    return edit(chat, msgId, text, kb);
+  }
+  if (data.startsWith("SAPI|")) {
+    await answer(cq.id);
+    const [text, kb] = await staffApprovalCard(sb, data.slice(5));
+    return edit(chat, msgId, text, kb);
+  }
+  if (data.startsWith("SAPC|")) {
+    const approvalId = data.slice(5);
+    const pending = await getApproval(sb, approvalId);
+    if (!pending || pending.status !== "pending") {
+      return answer(cq.id, "Запрос уже обработан", true);
+    }
+    await answer(cq.id, "Подтверждаю…");
+    const msgRow = await getMessage(sb, pending.message_id);
+    const kinds = pending.kinds as ApprovalKind[];
+    let shiftExec = {
+      shiftEnded: false,
+      shiftAlreadyOff: false,
+      shiftError: null as string | null,
+    };
+    if (kinds.includes("shift_off")) {
+      shiftExec = await executeApprovedShiftOff(p, pending.driver_id);
+    }
+    const decided = await decideApproval(sb, approvalId, {
+      status: "confirmed",
+      staffId: staff.id,
+      telegramId: cq.from.id,
+      note: "confirmed via staff TG",
+      executionResult: {
+        kinds,
+        shift: shiftExec,
+        decided_at: new Date().toISOString(),
+      },
+    });
+    if (!decided) {
+      return answer(cq.id, "Уже обработан другим", true);
+    }
+    const driverText = driverConfirmText(kinds, shiftExec);
+    try {
+      await sendStaffDecisionToDriver({
+        messageId: pending.message_id,
+        threadKey: pending.thread_key,
+        driverTelegramId: pending.driver_telegram_id,
+        driverId: pending.driver_id,
+        applicationId: pending.application_id,
+        driverTgMessageId: msgRow?.driver_tg_message_id ?? null,
+        text: driverText,
+        staff,
+        staffTelegramId: Number(cq.from.id),
+        byLabel: staff.note || staff.phone || `staff:${staff.id}`,
+      });
+    } catch (e) {
+      console.error("approval confirm driver reply:", e);
+    }
+    // Wake Automation for pricing/class ops (and any leftover work).
+    try {
+      const who = await messagePartyLabel({
+        driver_telegram_id: pending.driver_telegram_id,
+        driver_id: pending.driver_id,
+        application_id: pending.application_id,
+      });
+      await notifyApprovalConfirmedWebhook(
+        sb,
+        decided,
+        who,
+        msgRow?.body || pending.body_preview,
+      );
+    } catch (e) {
+      console.error("approval confirmed webhook:", e);
+    }
+    const [text, kb] = await staffApprovalCard(sb, approvalId);
+    return edit(chat, msgId, `✅ <b>Подтверждено</b>\n\n${text}`, kb);
+  }
+  if (data.startsWith("SAPR|")) {
+    const approvalId = data.slice(5);
+    const pending = await getApproval(sb, approvalId);
+    if (!pending || pending.status !== "pending") {
+      return answer(cq.id, "Запрос уже обработан", true);
+    }
+    const decided = await decideApproval(sb, approvalId, {
+      status: "rejected",
+      staffId: staff.id,
+      telegramId: cq.from.id,
+      note: "rejected via staff TG",
+    });
+    if (!decided) {
+      return answer(cq.id, "Уже обработан другим", true);
+    }
+    await answer(cq.id, "Отклонено");
+    const msgRow = await getMessage(sb, pending.message_id);
+    try {
+      await sendStaffDecisionToDriver({
+        messageId: pending.message_id,
+        threadKey: pending.thread_key,
+        driverTelegramId: pending.driver_telegram_id,
+        driverId: pending.driver_id,
+        applicationId: pending.application_id,
+        driverTgMessageId: msgRow?.driver_tg_message_id ?? null,
+        text: APPROVAL_REJECT_DRIVER_TEXT,
+        staff,
+        staffTelegramId: Number(cq.from.id),
+        byLabel: staff.note || staff.phone || `staff:${staff.id}`,
+      });
+    } catch (e) {
+      console.error("approval reject driver reply:", e);
+    }
+    const [text, kb] = await staffApprovalCard(sb, approvalId);
+    return edit(chat, msgId, `❌ <b>Отклонено</b>\n\n${text}`, kb);
   }
   if (data.startsWith("SA|")) {
     await answer(cq.id);

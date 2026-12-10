@@ -610,10 +610,45 @@ export type AgentNotifyPayload = {
   /** Explicit fields for Automation to parse without reading prose. */
   reply_required: true;
   reply_task: "dispatch_reply";
+  /** TP-108: money/ops wait for staff Confirm. */
+  approval_required?: boolean;
+  approval_id?: string | null;
+  approval_kinds?: string[];
+  execute_allowed?: boolean;
 };
 
-export function buildAgentNotifyPayload(row: MessageRow, who: string): AgentNotifyPayload {
+export function buildAgentNotifyPayload(
+  row: MessageRow,
+  who: string,
+  opts?: {
+    approvalRequired?: boolean;
+    approvalId?: string | null;
+    approvalKinds?: string[];
+    contextSuffix?: string;
+  },
+): AgentNotifyPayload {
   const preview = clipBody(row.body, 500).replace(/\s+/g, " ");
+  const approvalRequired = !!opts?.approvalRequired;
+  let context =
+    `TP-106 MAIN ОБЯЗАТЕЛЬНО: водитель написал диспетчеру. ` +
+    `who=${who}; tg=${row.driver_telegram_id}; driver_id=${row.driver_id || "-"}; ` +
+    `message_id=${row.id}; thread=${row.thread_key}; text=${preview}. ` +
+    `ПЕРВЫМ делом (до чтения репо/Fleet): POST ?task=dispatch_reply ` +
+    `JSON {"message_id":"${row.id}","text":"<helpful answer>"} ` +
+    `header x-i2-secret. URL=private.settings.intercity2_bot_fn_url ` +
+    `(или env INTERCITY2_BOT_FN_URL); secret=intercity2_billing_secret ` +
+    `(или INTERCITY2_BILLING_SECRET / webhook secret). ` +
+    `Edge мог уже отправить first-ack — всё равно дай полный ответ. `;
+  if (approvalRequired) {
+    context +=
+      `TP-108: approval_required=true — текстовый ответ ок, ` +
+      `но деньги/смену/класс/Fleet ops НЕ выполнять до staff Confirm. `;
+  } else {
+    context +=
+      `Ясный Comfort→Comfort+: поправь Fleet MAIN, потом ответь. ` +
+      `Деньги/увольнения без ясности — не трогай, эскалируй Алексею после ответа.`;
+  }
+  if (opts?.contextSuffix) context += opts.contextSuffix;
   return {
     park: "intercity2",
     event: "driver_dispatch_message",
@@ -627,19 +662,11 @@ export function buildAgentNotifyPayload(row: MessageRow, who: string): AgentNoti
     created_at: row.created_at,
     reply_required: true,
     reply_task: "dispatch_reply",
-    // Cursor Automation adds `context` into the agent prompt.
-    context:
-      `TP-106 MAIN ОБЯЗАТЕЛЬНО: водитель написал диспетчеру. ` +
-      `who=${who}; tg=${row.driver_telegram_id}; driver_id=${row.driver_id || "-"}; ` +
-      `message_id=${row.id}; thread=${row.thread_key}; text=${preview}. ` +
-      `ПЕРВЫМ делом (до чтения репо/Fleet): POST ?task=dispatch_reply ` +
-      `JSON {"message_id":"${row.id}","text":"<helpful answer>"} ` +
-      `header x-i2-secret. URL=private.settings.intercity2_bot_fn_url ` +
-      `(или env INTERCITY2_BOT_FN_URL); secret=intercity2_billing_secret ` +
-      `(или INTERCITY2_BILLING_SECRET / webhook secret). ` +
-      `Edge мог уже отправить first-ack — всё равно дай полный ответ. ` +
-      `Ясный Comfort→Comfort+: поправь Fleet MAIN, потом ответь. ` +
-      `Деньги/увольнения без ясности — не трогай, эскалируй Алексею после ответа.`,
+    approval_required: approvalRequired || undefined,
+    approval_id: opts?.approvalId ?? undefined,
+    approval_kinds: opts?.approvalKinds?.length ? opts.approvalKinds : undefined,
+    execute_allowed: approvalRequired ? false : true,
+    context,
   };
 }
 
@@ -651,10 +678,16 @@ export async function notifyAgentWebhook(
   sb: SupabaseClient,
   row: MessageRow,
   who: string,
+  opts?: {
+    approvalRequired?: boolean;
+    approvalId?: string | null;
+    approvalKinds?: string[];
+    contextSuffix?: string;
+  },
 ): Promise<{ ok: boolean; skipped?: boolean; status?: number; error?: string }> {
   const cfg = await loadDispatchWebhookConfig(sb);
   if (!cfg.enabled) return { ok: true, skipped: true };
-  const payload = buildAgentNotifyPayload(row, who);
+  const payload = buildAgentNotifyPayload(row, who, opts);
   try {
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
