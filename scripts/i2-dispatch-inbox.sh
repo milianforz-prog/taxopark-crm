@@ -10,6 +10,7 @@
 #   ./scripts/i2-dispatch-inbox.sh thread --message-id <uuid>
 #   ./scripts/i2-dispatch-inbox.sh reply --message-id <uuid> --text 'Ок, уже смотрим смену'
 #   ./scripts/i2-dispatch-inbox.sh mark --message-id <uuid>
+#   ./scripts/i2-dispatch-inbox.sh stale-ack [--limit 20]
 set -euo pipefail
 
 FN_URL="${I2_FN_URL:-${INTERCITY2_BOT_FN_URL:-}}"
@@ -63,8 +64,12 @@ case "$cmd" in
       -d "$(jq -n --arg id "$message_id" --arg tk "$thread_key" '{message_id:$id, thread_key:$tk, answered_by:"agent"}')"
     echo
     ;;
+  stale-ack)
+    curl -fsS "${FN_URL}?task=dispatch_stale_ack&older_than_sec=30&limit=${limit}" "${hdr[@]}"
+    echo
+    ;;
   *)
-    echo "Usage: $0 [inbox|thread|reply|mark]" >&2
+    echo "Usage: $0 [inbox|thread|reply|mark|stale-ack]" >&2
     exit 2
     ;;
 esac

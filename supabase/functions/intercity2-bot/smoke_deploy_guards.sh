@@ -47,18 +47,32 @@ need index.ts \
 need messages.ts \
   "i2_messages" \
   "staffMessagesPage" \
+  "staffDriverThreadCard" \
+  "staffOutboundNotifyText" \
+  "Сообщение от диспетчера" \
   "threadKeyForDriverTg" \
   "listUnansweredInbox" \
   "notifyAgentWebhook" \
-  "markThreadAnswered"
+  "markThreadAnswered" \
+  "DISPATCH_FIRST_ACK_TEXT" \
+  "loadDispatchAutoAckConfig" \
+  "listStaleUnansweredNeedingAck" \
+  "reply_required"
 
 need index.ts \
   "dispatch_inbox" \
   "dispatch_reply" \
   "processDispatchReply" \
-  "notifyAgentWebhook"
+  "notifyAgentWebhook" \
+  "sendDispatchFirstAck" \
+  "dispatch_stale_ack" \
+  "notifyStaffDispatcherReply" \
+  "staffDriverThreadCard" \
+  "SMT|"
 
 grep -Fq 'Отправить сообщение' "$DIR/staff.ts" \
   || fail "staff.ts missing application message button"
+grep -Fq 'SMT|' "$DIR/staff.ts" \
+  || fail "staff.ts missing driver thread button SMT|"
 
-echo "OK intercity2-bot deploy guards: TP-80 parkWide + TP-93 address + TP-94 messaging + TP-102 agent inbox present"
+echo "OK intercity2-bot deploy guards: TP-80 parkWide + TP-93 address + TP-94 messaging + TP-102 agent inbox + TP-106 first-ack + TP-107 staff outbound thread present"

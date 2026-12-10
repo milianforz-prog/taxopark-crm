@@ -73,19 +73,34 @@ mustInclude("index.ts", index, [
   "dispatch_reply",
   "processDispatchReply",
   "notifyAgentWebhook",
+  "sendDispatchFirstAck",
+  "dispatch_stale_ack",
+  "notifyStaffDispatcherReply",
+  "staffDriverThreadCard",
+  "SMT|",
 ]);
 
 mustInclude("messages.ts", messages, [
   "i2_messages",
   "staffMessagesPage",
+  "staffDriverThreadCard",
+  "staffOutboundNotifyText",
+  "Сообщение от диспетчера",
   "threadKeyForDriverTg",
   "listUnansweredInbox",
   "notifyAgentWebhook",
   "markThreadAnswered",
+  "DISPATCH_FIRST_ACK_TEXT",
+  "loadDispatchAutoAckConfig",
+  "listStaleUnansweredNeedingAck",
+  "reply_required",
 ]);
 
 if (!staff.includes("Отправить сообщение")) {
   throw new Error("staff.ts missing application message button");
+}
+if (!staff.includes("SMT|")) {
+  throw new Error("staff.ts missing driver thread button SMT|");
 }
 
 // Soft check: do not reintroduce old personal-only empty copy as the owner path.
@@ -100,5 +115,5 @@ mustNotMatch(
 );
 
 console.log(
-  "OK intercity2-bot deploy guards: TP-80 parkWide + TP-93 address + TP-94 messaging + TP-102 agent inbox present",
+  "OK intercity2-bot deploy guards: TP-80 parkWide + TP-93 address + TP-94 messaging + TP-102 agent inbox + TP-106 first-ack + TP-107 staff outbound thread present",
 );

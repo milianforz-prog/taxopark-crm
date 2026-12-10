@@ -67,19 +67,26 @@ import {
   clipBody,
   composePromptDriver,
   composePromptStaff,
+  DISPATCH_FIRST_ACK_TEXT,
   getMessage,
   inboxItemWithWho,
   insertMessage,
+  listStaleUnansweredNeedingAck,
   listThreadMessages,
   listUnansweredInbox,
+  loadDispatchAutoAckConfig,
   markThreadAnswered,
   notifyAgentWebhook,
   resolveApplicationTarget,
   resolveDriverTelegram,
+  staffDriverThreadCard,
   staffInboundNotifyKb,
   staffInboundNotifyText,
   staffMessageCard,
   staffMessagesPage,
+  staffOutboundNotifyKb,
+  staffOutboundNotifyText,
+  threadHasRecentFirstAck,
   threadKeyForApplication,
   threadKeyForDriverTg,
   updateMessageDriverTgId,
@@ -2091,6 +2098,29 @@ async function beginDriverDispatchCompose(chat: number, tgId: number) {
   await send(chat, composePromptDriver());
 }
 
+async function messagePartyLabel(row: {
+  driver_telegram_id: number;
+  driver_id?: string | null;
+  application_id?: string | null;
+}): Promise<string> {
+  let who = `TG ${row.driver_telegram_id}`;
+  if (row.driver_id) {
+    const { data } = await sb.from("drivers")
+      .select("last_name, first_name, middle_name, phone")
+      .eq("id", row.driver_id).maybeSingle();
+    if (data) {
+      const name = [data.last_name, data.first_name, data.middle_name].filter(Boolean).join(" ") || "Без имени";
+      who = data.phone ? `${name} · ${data.phone}` : name;
+    }
+  } else if (row.application_id) {
+    const { data } = await sb.from("i2_park_applications")
+      .select("full_name, yandex_phone")
+      .eq("id", row.application_id).maybeSingle();
+    if (data) who = `${data.full_name || "Заявка"} · ${data.yandex_phone || ""}`.trim();
+  }
+  return who;
+}
+
 async function notifyStaffDriverMessage(row: {
   id: string;
   thread_key: string;
@@ -2109,21 +2139,7 @@ async function notifyStaffDriverMessage(row: {
   staff_notify_tg_message_id?: number | null;
   direction?: "in" | "out";
 }) {
-  let who = `TG ${row.driver_telegram_id}`;
-  if (row.driver_id) {
-    const { data } = await sb.from("drivers")
-      .select("last_name, first_name, middle_name, phone")
-      .eq("id", row.driver_id).maybeSingle();
-    if (data) {
-      const name = [data.last_name, data.first_name, data.middle_name].filter(Boolean).join(" ") || "Без имени";
-      who = data.phone ? `${name} · ${data.phone}` : name;
-    }
-  } else if (row.application_id) {
-    const { data } = await sb.from("i2_park_applications")
-      .select("full_name, yandex_phone")
-      .eq("id", row.application_id).maybeSingle();
-    if (data) who = `${data.full_name || "Заявка"} · ${data.yandex_phone || ""}`.trim();
-  }
+  const who = await messagePartyLabel(row);
   const text = staffInboundNotifyText(who, row.body, { applicationId: row.application_id });
   const kb = staffInboundNotifyKb(row.id, {
     driverId: row.driver_id,
@@ -2165,6 +2181,103 @@ async function notifyStaffDriverMessage(row: {
     }, who);
   } catch (e) {
     console.error("notify agent webhook:", e);
+  }
+  // TP-106: immediate first-ack as «от диспетчера» (does NOT mark answered).
+  // Automation still does the full helpful reply via dispatch_reply.
+  try {
+    await sendDispatchFirstAck({
+      id: row.id,
+      thread_key: row.thread_key,
+      driver_telegram_id: row.driver_telegram_id,
+      driver_id: row.driver_id ?? null,
+      application_id: row.application_id ?? null,
+      driver_tg_message_id: row.driver_tg_message_id ?? null,
+    });
+  } catch (e) {
+    console.error("dispatch first-ack:", e);
+  }
+}
+
+/**
+ * First-ack: driver gets a dispatcher-style TG message immediately.
+ * Does not set answered_at — inbox stays open for Automation full reply.
+ */
+async function sendDispatchFirstAck(row: {
+  id: string;
+  thread_key: string;
+  driver_telegram_id: number;
+  driver_id?: string | null;
+  application_id?: string | null;
+  driver_tg_message_id?: number | null;
+}): Promise<{ ok: boolean; skipped?: boolean; reply_id?: string }> {
+  const cfg = await loadDispatchAutoAckConfig(sb);
+  if (!cfg.enabled) return { ok: true, skipped: true };
+  const targetTg = Number(row.driver_telegram_id);
+  if (!Number.isFinite(targetTg) || targetTg <= 0) return { ok: true, skipped: true };
+  if (await threadHasRecentFirstAck(sb, row.thread_key)) {
+    return { ok: true, skipped: true };
+  }
+  const out = await insertMessage(sb, {
+    thread_key: row.thread_key,
+    direction: "out",
+    body: DISPATCH_FIRST_ACK_TEXT,
+    driver_telegram_id: targetTg,
+    driver_id: row.driver_id ?? null,
+    application_id: row.application_id ?? null,
+    staff_id: null,
+    staff_telegram_id: null,
+    reply_to_id: row.id,
+  });
+  const driverText =
+    `💬 <b>Сообщение от диспетчера</b>\n\n` +
+    esc(DISPATCH_FIRST_ACK_TEXT);
+  let replyTgMsg: number | undefined;
+  if (row.driver_tg_message_id) {
+    const n = Number(row.driver_tg_message_id);
+    if (Number.isFinite(n)) replyTgMsg = n;
+  }
+  const res = await send(targetTg, driverText, undefined, replyTgMsg);
+  const mid = Number(res?.result?.message_id);
+  if (Number.isFinite(mid)) {
+    try { await updateMessageDriverTgId(sb, out.id, mid); } catch { /* ignore */ }
+  }
+  return { ok: true, reply_id: out.id };
+}
+
+/**
+ * TP-107: mirror «Сообщение от диспетчера» into staff admin chat
+ * (same place as inbound «Сообщение от водителя»). Skip first-ack noise.
+ */
+async function notifyStaffDispatcherReply(
+  row: {
+    id: string;
+    body: string;
+    driver_telegram_id: number;
+    driver_id?: string | null;
+    application_id?: string | null;
+  },
+  opts?: { by?: string | null; skipTelegramId?: number | null },
+): Promise<void> {
+  if (!row.body?.trim()) return;
+  if (row.body.includes(DISPATCH_FIRST_ACK_TEXT.slice(0, 40))) return;
+  const who = await messagePartyLabel(row);
+  const text = staffOutboundNotifyText(who, row.body, {
+    by: opts?.by || null,
+    applicationId: row.application_id,
+  });
+  const kb = staffOutboundNotifyKb(row.id, {
+    driverId: row.driver_id,
+    applicationId: row.application_id,
+  });
+  const ids = await listStaffTelegramIds(sb);
+  const skip = opts?.skipTelegramId != null ? Number(opts.skipTelegramId) : null;
+  for (const id of ids) {
+    if (skip != null && Number(id) === skip) continue;
+    try {
+      await send(id, text, { inline_keyboard: kb });
+    } catch (e) {
+      console.error("notify staff outbound:", id, e);
+    }
   }
 }
 
@@ -2265,8 +2378,22 @@ async function acceptStaffComposeText(
   } catch (e) {
     console.error("mark answered staff reply:", e);
   }
+  try {
+    await notifyStaffDispatcherReply(row, {
+      by: staff.note || staff.phone || `staff:${staff.id}`,
+      skipTelegramId: tgId,
+    });
+  } catch (e) {
+    console.error("staff outbound notify:", e);
+  }
   await clearDialog(tgId);
-  await send(chat, "✅ Отправлено водителю.");
+  try {
+    const [threadText, threadKb] = await staffMessageCard(sb, row.id);
+    await send(chat, `✅ Отправлено водителю.\n\n${threadText}`, { inline_keyboard: threadKb });
+  } catch (e) {
+    console.error("staff reply thread card:", e);
+    await send(chat, "✅ Отправлено водителю.");
+  }
 }
 
 async function askPhone(chat: number) {
@@ -3297,6 +3424,11 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
     const [text, kb] = await staffMessageCard(sb, data.slice(4));
     return edit(chat, msgId, text, kb);
   }
+  if (data.startsWith("SMT|")) {
+    await answer(cq.id);
+    const [text, kb] = await staffDriverThreadCard(sb, data.slice(4));
+    return edit(chat, msgId, text, kb);
+  }
   if (data.startsWith("MSR|")) {
     const msgRow = await getMessage(sb, data.slice(4));
     if (!msgRow) return answer(cq.id, "Сообщение не найдено", true);
@@ -3911,7 +4043,8 @@ async function onCallback(cq: any) {
       data === "SB" || data.startsWith("SB%") || data.startsWith("SBL|") ||
       data.startsWith("SBA|") || data === "SBY" || data === "SBN" ||
       data === "ST" || data.startsWith("STA") || data.startsWith("STR") ||
-      data.startsWith("SMG|") || data.startsWith("SMI|") || data.startsWith("MSR|") ||
+      data.startsWith("SMG|") || data.startsWith("SMI|") || data.startsWith("SMT|") ||
+      data.startsWith("MSR|") ||
       data.startsWith("MSA|") || data.startsWith("MSD|")) {
     if (!staff) return answer(cq.id, "Нет доступа сотрудника", true);
     return onStaffCallback(cq, staff, !!linked);
@@ -5174,6 +5307,11 @@ async function processDispatchReply(
   }
 
   const marked = await markThreadAnswered(sb, prev.thread_key, "agent", replyToId);
+  try {
+    await notifyStaffDispatcherReply(row, { by: "agent" });
+  } catch (e) {
+    console.error("agent outbound staff notify:", e);
+  }
   return {
     reply_id: row.id,
     thread_key: prev.thread_key,
@@ -5213,7 +5351,8 @@ Deno.serve(async (req) => {
     task === "vpn_billing" || task === "shift_report" || task === "shift_billing" ||
     task === "import_active_shifts" || task === "referral_settle" ||
     task === "dispatch_inbox" || task === "dispatch_thread" ||
-    task === "dispatch_reply" || task === "dispatch_mark"
+    task === "dispatch_reply" || task === "dispatch_mark" ||
+    task === "dispatch_stale_ack"
   ) {
     try {
       await ensureBotSettings();
@@ -5285,6 +5424,40 @@ Deno.serve(async (req) => {
         const body = req.method === "POST" ? await req.json().catch(() => ({})) : {};
         const result = await processDispatchMark(url, body);
         return new Response(JSON.stringify({ ok: true, park: "intercity2", ...result }), {
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (task === "dispatch_stale_ack") {
+        // Backup: unanswered inbound older than ~30s with no out → first-ack.
+        const olderThanSec = Number(url.searchParams.get("older_than_sec") || "30");
+        const limit = Number(url.searchParams.get("limit") || "20");
+        const stale = await listStaleUnansweredNeedingAck(sb, {
+          olderThanSec: Number.isFinite(olderThanSec) ? olderThanSec : 30,
+          limit: Number.isFinite(limit) ? limit : 20,
+        });
+        const results: Array<{ message_id: string; ok: boolean; skipped?: boolean; reply_id?: string }> = [];
+        for (const row of stale) {
+          try {
+            const r = await sendDispatchFirstAck({
+              id: row.id,
+              thread_key: row.thread_key,
+              driver_telegram_id: row.driver_telegram_id,
+              driver_id: row.driver_id,
+              application_id: row.application_id,
+              driver_tg_message_id: row.driver_tg_message_id,
+            });
+            results.push({ message_id: row.id, ...r });
+          } catch (e) {
+            console.error("dispatch_stale_ack:", row.id, e);
+            results.push({ message_id: row.id, ok: false });
+          }
+        }
+        return new Response(JSON.stringify({
+          ok: true,
+          park: "intercity2",
+          scanned: stale.length,
+          results,
+        }), {
           headers: { "Content-Type": "application/json" },
         });
       }

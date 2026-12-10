@@ -767,7 +767,10 @@ export async function staffDriverCard(
   ].filter(Boolean).join("\n");
   const backKb: Btn[][] = [[btn("⬅️ К списку", "SD|0")]];
   if (link?.telegram_id) {
-    backKb.push([btn("💬 Написать водителю", `MSD|${driverId}`)]);
+    backKb.push([
+      btn("💬 Написать водителю", `MSD|${driverId}`),
+      btn("📜 Переписка", `SMT|${driverId}`),
+    ]);
   }
   if (data.work_rule_id) {
     backKb.push([btn("📊 Этот тариф", `SF|${data.work_rule_id}|0`)]);

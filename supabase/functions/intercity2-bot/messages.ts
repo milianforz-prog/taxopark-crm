@@ -133,6 +133,69 @@ async function driverLabel(
   return `TG ${tgId}`;
 }
 
+/** TP-107: same wording as driver/staff notify headers. */
+function threadBubbleHeader(direction: "in" | "out"): string {
+  return direction === "in"
+    ? "💬 <b>Сообщение от водителя</b>"
+    : "💬 <b>Сообщение от диспетчера</b>";
+}
+
+function appendThreadBubbles(lines: string[], thread: MessageRow[]): void {
+  for (const m of thread) {
+    lines.push(`${threadBubbleHeader(m.direction)} · ${fmt(m.created_at)}`);
+    if (m.direction === "in" && !m.answered_at) lines.push("⏳ без ответа");
+    lines.push(esc(m.body));
+    lines.push("");
+  }
+}
+
+async function renderThreadCard(
+  sb: SupabaseClient,
+  anchor: MessageRow,
+  thread: MessageRow[],
+  opts?: { backToDriverId?: string | null },
+): Promise<[string, Btn[][]]> {
+  const who = await driverLabel(sb, anchor.driver_id, anchor.driver_telegram_id);
+  const unanswered = thread.filter((m) => m.direction === "in" && !m.answered_at).length;
+  const lines = [
+    "💬 <b>Переписка</b>",
+    `С: <b>${esc(who)}</b>`,
+    `TG: <code>${anchor.driver_telegram_id}</code>`,
+    anchor.driver_id ? `driver: <code>${esc(anchor.driver_id)}</code>` : "",
+    anchor.application_id ? `заявка: <code>${esc(anchor.application_id)}</code>` : "",
+    unanswered > 0 ? `⏳ Без ответа: <b>${unanswered}</b>` : "✅ Входящие в треде отвечены",
+    "",
+  ].filter(Boolean);
+
+  if (!thread.length) {
+    lines.push("Пока пусто.");
+  } else {
+    // Keep newest bubbles if the chat would overflow Telegram 4096.
+    const bodyLines: string[] = [];
+    appendThreadBubbles(bodyLines, thread);
+    let body = bodyLines.join("\n");
+    if ((lines.join("\n").length + 1 + body.length) > 3500) {
+      const recent = thread.slice(-16);
+      const clipped: string[] = ["… более ранние сообщения скрыты\n"];
+      appendThreadBubbles(clipped, recent);
+      body = clipped.join("\n");
+    }
+    lines.push(body);
+  }
+
+  const replyAnchor = [...thread].reverse().find((m) => m.direction === "in") || anchor;
+  const kb: Btn[][] = [
+    [btn("↩️ Ответить", `MSR|${replyAnchor.id}`)],
+  ];
+  if (anchor.driver_id) kb.push([btn("🚕 Карточка водителя", `SDI|${anchor.driver_id}`)]);
+  if (anchor.application_id) kb.push([btn("ℹ️ Заявка", `SAI|${anchor.application_id}`)]);
+  if (opts?.backToDriverId) {
+    kb.push([btn("⬅️ К карточке", `SDI|${opts.backToDriverId}`)]);
+  }
+  kb.push([btn("⬅️ К переписке", "SMG|0")]);
+  return [lines.join("\n"), kb];
+}
+
 export async function staffMessagesPage(
   sb: SupabaseClient,
   page: number,
@@ -160,15 +223,17 @@ export async function staffMessagesPage(
   const lines = [
     `💬 <b>Переписка</b> · стр. ${page + 1}`,
     openN > 0 ? `⏳ Без ответа: <b>${openN}</b>` : "✅ Все входящие отвечены",
+    "⬅️ от водителя · ➡️ от диспетчера · откройте строку — весь тред",
     "",
   ];
   const kb: Btn[][] = [];
   for (const row of data) {
     const who = await driverLabel(sb, row.driver_id as string | null, Number(row.driver_telegram_id));
     const arrow = row.direction === "in" ? "⬅️" : "➡️";
+    const side = row.direction === "in" ? "водитель" : "диспетчер";
     const open = row.direction === "in" && !row.answered_at ? "⏳ " : "";
     const preview = String(row.body || "").replace(/\s+/g, " ").slice(0, 48);
-    lines.push(`${open}${arrow} ${esc(who)} · ${fmt(String(row.created_at))}`);
+    lines.push(`${open}${arrow} <b>${side}</b> · ${esc(who)} · ${fmt(String(row.created_at))}`);
     lines.push(`   ${esc(preview)}${String(row.body).length > 48 ? "…" : ""}`);
     kb.push([btn(`${open}${arrow} ${String(who).slice(0, 26)}`, `SMI|${row.id}`)]);
   }
@@ -186,36 +251,63 @@ export async function staffMessageCard(
 ): Promise<[string, Btn[][]]> {
   const row = await getMessage(sb, messageId);
   if (!row) return ["Сообщение не найдено.", [[btn("⬅️ К переписке", "SMG|0")]]];
+  const thread = await listThreadMessages(sb, row.thread_key, 40);
+  return renderThreadCard(sb, row, thread);
+}
 
-  const { data: thread } = await sb.from(TABLE)
-    .select("*")
-    .eq("thread_key", row.thread_key)
-    .order("created_at", { ascending: true })
-    .limit(12);
-  const who = await driverLabel(sb, row.driver_id, row.driver_telegram_id);
-  const lines = [
-    "💬 <b>Переписка</b>",
-    `С: <b>${esc(who)}</b>`,
-    `TG: <code>${row.driver_telegram_id}</code>`,
-    row.driver_id ? `driver: <code>${esc(row.driver_id)}</code>` : "",
-    row.application_id ? `заявка: <code>${esc(row.application_id)}</code>` : "",
-    "",
-  ].filter(Boolean);
+/** TP-107: driver card → chronological in+out for this driver (all thread_keys). */
+export async function staffDriverThreadCard(
+  sb: SupabaseClient,
+  driverId: string,
+): Promise<[string, Btn[][]]> {
+  const link = await resolveDriverTelegram(sb, driverId);
+  const tgId = link?.telegram_id ?? null;
+  const keys = new Set<string>();
+  if (tgId) keys.add(threadKeyForDriverTg(tgId));
 
-  for (const m of (thread || []) as MessageRow[]) {
-    const tag = m.direction === "in" ? "водитель" : "диспетчер";
-    lines.push(`<b>${tag}</b> · ${fmt(m.created_at)}`);
-    lines.push(esc(m.body));
-    lines.push("");
+  const { data: byDriver } = await sb.from(TABLE)
+    .select("thread_key")
+    .eq("driver_id", driverId)
+    .order("created_at", { ascending: false })
+    .limit(40);
+  for (const r of byDriver || []) {
+    if (r.thread_key) keys.add(String(r.thread_key));
+  }
+  if (tgId) {
+    const { data: byTg } = await sb.from(TABLE)
+      .select("thread_key")
+      .eq("driver_telegram_id", tgId)
+      .order("created_at", { ascending: false })
+      .limit(40);
+    for (const r of byTg || []) {
+      if (r.thread_key) keys.add(String(r.thread_key));
+    }
   }
 
-  const kb: Btn[][] = [
-    [btn("↩️ Ответить", `MSR|${row.id}`)],
-  ];
-  if (row.driver_id) kb.push([btn("🚕 Карточка водителя", `SDI|${row.driver_id}`)]);
-  if (row.application_id) kb.push([btn("ℹ️ Заявка", `SAI|${row.application_id}`)]);
-  kb.push([btn("⬅️ К переписке", "SMG|0")]);
-  return [lines.join("\n"), kb];
+  if (!keys.size) {
+    return [
+      "💬 <b>Переписка</b>\n\nС этим водителем сообщений ещё нет.",
+      [
+        [btn("💬 Написать водителю", `MSD|${driverId}`)],
+        [btn("⬅️ К карточке", `SDI|${driverId}`)],
+      ],
+    ];
+  }
+
+  const merged: MessageRow[] = [];
+  const seen = new Set<string>();
+  for (const key of keys) {
+    const rows = await listThreadMessages(sb, key, 40);
+    for (const m of rows) {
+      if (seen.has(m.id)) continue;
+      seen.add(m.id);
+      merged.push(m);
+    }
+  }
+  merged.sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)));
+  const clipped = merged.slice(-40);
+  const anchor = clipped[clipped.length - 1];
+  return renderThreadCard(sb, anchor, clipped, { backToDriverId: driverId });
 }
 
 export function staffInboundNotifyText(
@@ -236,7 +328,36 @@ export function staffInboundNotifyKb(messageId: string, opts?: {
   driverId?: string | null;
   applicationId?: string | null;
 }): Btn[][] {
-  const kb: Btn[][] = [[btn("↩️ Ответить", `MSR|${messageId}`)]];
+  const kb: Btn[][] = [
+    [btn("↩️ Ответить", `MSR|${messageId}`), btn("📜 Тред", `SMI|${messageId}`)],
+  ];
+  if (opts?.applicationId) kb.push([btn("ℹ️ Заявка", `SAI|${opts.applicationId}`)]);
+  if (opts?.driverId) kb.push([btn("🚕 Водитель", `SDI|${opts.driverId}`)]);
+  kb.push([btn("💬 Переписка", "SMG|0")]);
+  return kb;
+}
+
+/** Mirror outbound into staff chat (same place as inbound notify). */
+export function staffOutboundNotifyText(
+  who: string,
+  body: string,
+  meta?: { by?: string | null; applicationId?: string | null },
+): string {
+  return [
+    "💬 <b>Сообщение от диспетчера</b>",
+    esc(who),
+    meta?.by ? `Отправил: ${esc(meta.by)}` : "",
+    meta?.applicationId ? `Заявка: <code>${esc(meta.applicationId)}</code>` : "",
+    "",
+    esc(clipBody(body, 3500)),
+  ].filter((x) => x !== undefined && x !== null).filter((x, i, a) => !(x === "" && a[i - 1] === "")).join("\n");
+}
+
+export function staffOutboundNotifyKb(messageId: string, opts?: {
+  driverId?: string | null;
+  applicationId?: string | null;
+}): Btn[][] {
+  const kb: Btn[][] = [[btn("📜 Тред", `SMI|${messageId}`)]];
   if (opts?.applicationId) kb.push([btn("ℹ️ Заявка", `SAI|${opts.applicationId}`)]);
   if (opts?.driverId) kb.push([btn("🚕 Водитель", `SDI|${opts.driverId}`)]);
   kb.push([btn("💬 Переписка", "SMG|0")]);
@@ -372,6 +493,14 @@ export type DispatchWebhookConfig = {
   enabled: boolean;
 };
 
+/** Immediate first-ack to driver (does NOT mark thread answered). */
+export const DISPATCH_FIRST_ACK_TEXT =
+  "Приняли ваше сообщение. Диспетчер уже смотрит — ответим здесь в чате.";
+
+export type DispatchAutoAckConfig = {
+  enabled: boolean;
+};
+
 async function readPrivateSetting(
   sb: SupabaseClient,
   key: string,
@@ -405,6 +534,67 @@ export async function loadDispatchWebhookConfig(
   return { url, token, enabled };
 }
 
+/**
+ * First-ack kill-switch. Default ON.
+ * Env `I2_DISPATCH_AUTO_ACK=0` / settings `intercity2_dispatch_auto_ack=0` → off.
+ */
+export async function loadDispatchAutoAckConfig(
+  sb: SupabaseClient,
+): Promise<DispatchAutoAckConfig> {
+  const envAck = Deno.env.get("I2_DISPATCH_AUTO_ACK")?.trim();
+  const setting = envAck ??
+    (await readPrivateSetting(sb, "intercity2_dispatch_auto_ack"));
+  const enabled = setting !== "0" && setting !== "false";
+  return { enabled };
+}
+
+/** True if thread already got a first-ack out in the last `withinMs`. */
+export async function threadHasRecentFirstAck(
+  sb: SupabaseClient,
+  threadKey: string,
+  withinMs = 10 * 60_000,
+): Promise<boolean> {
+  const since = new Date(Date.now() - withinMs).toISOString();
+  const { data } = await sb.from(TABLE)
+    .select("id, body")
+    .eq("thread_key", threadKey)
+    .eq("direction", "out")
+    .gte("created_at", since)
+    .order("created_at", { ascending: false })
+    .limit(20);
+  const needle = DISPATCH_FIRST_ACK_TEXT.slice(0, 40);
+  return (data || []).some((r) => String(r.body || "").includes(needle));
+}
+
+/**
+ * Unanswered inbound older than `olderThanSec` with no later out in the same thread.
+ * Used by stale-ack poller (backup if Edge first-ack missed).
+ */
+export async function listStaleUnansweredNeedingAck(
+  sb: SupabaseClient,
+  opts?: { olderThanSec?: number; limit?: number },
+): Promise<MessageRow[]> {
+  const olderThanSec = Math.min(Math.max(opts?.olderThanSec ?? 30, 5), 3600);
+  const limit = Math.min(Math.max(opts?.limit ?? 20, 1), 50);
+  const cutoff = new Date(Date.now() - olderThanSec * 1000).toISOString();
+  const { items } = await listUnansweredInbox(sb, { limit: 100, olderThan: cutoff });
+  const out: MessageRow[] = [];
+  for (const row of items) {
+    if (out.length >= limit) break;
+    if (await threadHasRecentFirstAck(sb, row.thread_key)) continue;
+    const { data: laterOut } = await sb.from(TABLE)
+      .select("id")
+      .eq("thread_key", row.thread_key)
+      .eq("direction", "out")
+      .gt("created_at", row.created_at)
+      .limit(1)
+      .maybeSingle();
+    if (laterOut?.id) continue;
+    out.push(row);
+  }
+  return out;
+}
+
 export type AgentNotifyPayload = {
   park: "intercity2";
   event: "driver_dispatch_message";
@@ -417,6 +607,9 @@ export type AgentNotifyPayload = {
   who: string;
   created_at: string;
   context: string;
+  /** Explicit fields for Automation to parse without reading prose. */
+  reply_required: true;
+  reply_task: "dispatch_reply";
 };
 
 export function buildAgentNotifyPayload(row: MessageRow, who: string): AgentNotifyPayload {
@@ -432,12 +625,21 @@ export function buildAgentNotifyPayload(row: MessageRow, who: string): AgentNoti
     application_id: row.application_id,
     who,
     created_at: row.created_at,
+    reply_required: true,
+    reply_task: "dispatch_reply",
     // Cursor Automation adds `context` into the agent prompt.
     context:
-      `TP-102 MAIN: водитель написал диспетчеру. who=${who}; ` +
-      `tg=${row.driver_telegram_id}; driver_id=${row.driver_id || "-"}; ` +
+      `TP-106 MAIN ОБЯЗАТЕЛЬНО: водитель написал диспетчеру. ` +
+      `who=${who}; tg=${row.driver_telegram_id}; driver_id=${row.driver_id || "-"}; ` +
       `message_id=${row.id}; thread=${row.thread_key}; text=${preview}. ` +
-      `Ответь через ?task=dispatch_reply (без авто-денег).`,
+      `ПЕРВЫМ делом (до чтения репо/Fleet): POST ?task=dispatch_reply ` +
+      `JSON {"message_id":"${row.id}","text":"<helpful answer>"} ` +
+      `header x-i2-secret. URL=private.settings.intercity2_bot_fn_url ` +
+      `(или env INTERCITY2_BOT_FN_URL); secret=intercity2_billing_secret ` +
+      `(или INTERCITY2_BILLING_SECRET / webhook secret). ` +
+      `Edge мог уже отправить first-ack — всё равно дай полный ответ. ` +
+      `Ясный Comfort→Comfort+: поправь Fleet MAIN, потом ответь. ` +
+      `Деньги/увольнения без ясности — не трогай, эскалируй Алексею после ответа.`,
   };
 }
 
