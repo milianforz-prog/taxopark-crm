@@ -7,6 +7,7 @@
  * Fails closed if:
  * - owner park-wide referrals (TP-80) markers missing
  * - Fleet address-on-create / approve fallbacks (TP-93) markers missing
+ * - dispatcher messaging (TP-94) / agent inbox (TP-102) markers missing
  *
  * History: v93 (Solaris) and v95 (address PR) overwrote tip without parkWide →
  * owner «Рефералка» again showed «Код не выдан / Пока пусто».
@@ -36,6 +37,7 @@ function mustNotMatch(file: string, haystack: string, patterns: RegExp[], label:
 const staff = await read("staff.ts");
 const parkAdd = await read("park_add.ts");
 const index = await read("index.ts");
+const messages = await read("messages.ts");
 
 // --- TP-80: owner without referral_code → park-wide ---
 mustInclude("staff.ts", staff, [
@@ -63,7 +65,28 @@ mustInclude("index.ts", index, [
   "missing_required_field_address",
   "taxpayer_unregistred",
   "duplicate_driver_license",
+  "BTN_DISPATCH",
+  "staff_msg_compose",
+  "dispatch_compose",
+  "beginDriverDispatchCompose",
+  "dispatch_inbox",
+  "dispatch_reply",
+  "processDispatchReply",
+  "notifyAgentWebhook",
 ]);
+
+mustInclude("messages.ts", messages, [
+  "i2_messages",
+  "staffMessagesPage",
+  "threadKeyForDriverTg",
+  "listUnansweredInbox",
+  "notifyAgentWebhook",
+  "markThreadAnswered",
+]);
+
+if (!staff.includes("Отправить сообщение")) {
+  throw new Error("staff.ts missing application message button");
+}
 
 // Soft check: do not reintroduce old personal-only empty copy as the owner path.
 mustNotMatch(
@@ -76,4 +99,6 @@ mustNotMatch(
   "old owner-facing empty copy",
 );
 
-console.log("OK intercity2-bot deploy guards: TP-80 parkWide + TP-93 address present");
+console.log(
+  "OK intercity2-bot deploy guards: TP-80 parkWide + TP-93 address + TP-94 messaging + TP-102 agent inbox present",
+);

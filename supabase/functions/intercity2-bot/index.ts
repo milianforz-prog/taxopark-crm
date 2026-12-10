@@ -68,7 +68,12 @@ import {
   composePromptDriver,
   composePromptStaff,
   getMessage,
+  inboxItemWithWho,
   insertMessage,
+  listThreadMessages,
+  listUnansweredInbox,
+  markThreadAnswered,
+  notifyAgentWebhook,
   resolveApplicationTarget,
   resolveDriverTelegram,
   staffInboundNotifyKb,
@@ -2088,10 +2093,21 @@ async function beginDriverDispatchCompose(chat: number, tgId: number) {
 
 async function notifyStaffDriverMessage(row: {
   id: string;
+  thread_key: string;
   body: string;
   driver_telegram_id: number;
   driver_id?: string | null;
   application_id?: string | null;
+  created_at?: string;
+  answered_at?: string | null;
+  answered_by?: string | null;
+  agent_notified_at?: string | null;
+  staff_id?: string | null;
+  staff_telegram_id?: number | null;
+  reply_to_id?: string | null;
+  driver_tg_message_id?: number | null;
+  staff_notify_tg_message_id?: number | null;
+  direction?: "in" | "out";
 }) {
   let who = `TG ${row.driver_telegram_id}`;
   if (row.driver_id) {
@@ -2126,6 +2142,29 @@ async function notifyStaffDriverMessage(row: {
   }
   if (firstNotifyId) {
     try { await updateMessageNotifyId(sb, row.id, firstNotifyId); } catch { /* ignore */ }
+  }
+  // TP-102: wake Cursor Automation / Slack / ntfy (optional; kill-switch in settings).
+  try {
+    await notifyAgentWebhook(sb, {
+      id: row.id,
+      thread_key: row.thread_key,
+      direction: "in",
+      body: row.body,
+      driver_telegram_id: row.driver_telegram_id,
+      driver_id: row.driver_id ?? null,
+      application_id: row.application_id ?? null,
+      staff_id: row.staff_id ?? null,
+      staff_telegram_id: row.staff_telegram_id ?? null,
+      reply_to_id: row.reply_to_id ?? null,
+      driver_tg_message_id: row.driver_tg_message_id ?? null,
+      staff_notify_tg_message_id: row.staff_notify_tg_message_id ?? null,
+      answered_at: row.answered_at ?? null,
+      answered_by: row.answered_by ?? null,
+      agent_notified_at: row.agent_notified_at ?? null,
+      created_at: row.created_at || new Date().toISOString(),
+    }, who);
+  } catch (e) {
+    console.error("notify agent webhook:", e);
   }
 }
 
@@ -2220,6 +2259,11 @@ async function acceptStaffComposeText(
   const mid = Number(res?.result?.message_id);
   if (Number.isFinite(mid)) {
     try { await updateMessageDriverTgId(sb, row.id, mid); } catch { /* ignore */ }
+  }
+  try {
+    await markThreadAnswered(sb, thread_key, `staff:${staff.id}`, replyToId);
+  } catch (e) {
+    console.error("mark answered staff reply:", e);
   }
   await clearDialog(tgId);
   await send(chat, "✅ Отправлено водителю.");
@@ -5035,16 +5079,141 @@ async function processShiftBilling(p: Park): Promise<{ charged: number; ended: n
   return { charged, ended, skipped };
 }
 
+// ---------- TP-102 agent dispatch inbox / reply (MAIN only) ----------
+
+async function processDispatchInbox(url: URL) {
+  const limit = Number(url.searchParams.get("limit") || "20");
+  const olderThan = url.searchParams.get("older_than");
+  const { items, total } = await listUnansweredInbox(sb, {
+    limit: Number.isFinite(limit) ? limit : 20,
+    olderThan: olderThan || null,
+  });
+  const enriched = [];
+  for (const row of items) {
+    enriched.push(await inboxItemWithWho(sb, row));
+  }
+  return { total, count: enriched.length, items: enriched };
+}
+
+async function processDispatchThread(url: URL) {
+  const messageId = url.searchParams.get("message_id") || "";
+  const threadKeyParam = url.searchParams.get("thread_key") || "";
+  let threadKey = threadKeyParam;
+  let anchor = null as Awaited<ReturnType<typeof getMessage>>;
+  if (messageId) {
+    anchor = await getMessage(sb, messageId);
+    if (!anchor) throw new Error("message not found");
+    threadKey = anchor.thread_key;
+  }
+  if (!threadKey) throw new Error("thread_key or message_id required");
+  const messages = await listThreadMessages(sb, threadKey);
+  const unanswered = messages.filter((m) => m.direction === "in" && !m.answered_at).length;
+  return {
+    thread_key: threadKey,
+    unanswered,
+    messages: messages.map((m) => ({
+      id: m.id,
+      direction: m.direction,
+      body: m.body,
+      driver_telegram_id: m.driver_telegram_id,
+      driver_id: m.driver_id,
+      application_id: m.application_id,
+      answered_at: m.answered_at,
+      answered_by: m.answered_by,
+      created_at: m.created_at,
+    })),
+  };
+}
+
+async function processDispatchReply(
+  url: URL,
+  body: Record<string, unknown>,
+) {
+  const messageId = String(body.message_id || url.searchParams.get("message_id") || "");
+  const text = clipBody(String(body.text || body.body || url.searchParams.get("text") || ""));
+  if (!messageId) throw new Error("message_id required");
+  if (text.length < 1) throw new Error("text required");
+
+  const prev = await getMessage(sb, messageId);
+  if (!prev) throw new Error("message not found");
+  if (prev.direction !== "in") {
+    // Allow reply anchored on any row in the thread — resolve last inbound if needed.
+  }
+  const targetTg = Number(prev.driver_telegram_id);
+  if (!Number.isFinite(targetTg) || targetTg <= 0) {
+    throw new Error("no driver telegram_id");
+  }
+
+  const replyToId = prev.direction === "in" ? prev.id : (prev.reply_to_id || prev.id);
+  let replyTgMsg: number | undefined;
+  if (prev.direction === "in" && prev.driver_tg_message_id) {
+    replyTgMsg = Number(prev.driver_tg_message_id);
+  } else if (prev.driver_tg_message_id) {
+    replyTgMsg = Number(prev.driver_tg_message_id);
+  }
+
+  const row = await insertMessage(sb, {
+    thread_key: prev.thread_key,
+    direction: "out",
+    body: text,
+    driver_telegram_id: targetTg,
+    driver_id: prev.driver_id,
+    application_id: prev.application_id,
+    staff_id: null,
+    staff_telegram_id: null,
+    reply_to_id: replyToId,
+  });
+
+  const driverText =
+    `💬 <b>Сообщение от диспетчера</b>\n\n` +
+    esc(text);
+  const res = await send(targetTg, driverText, undefined, replyTgMsg);
+  const mid = Number(res?.result?.message_id);
+  if (Number.isFinite(mid)) {
+    try { await updateMessageDriverTgId(sb, row.id, mid); } catch { /* ignore */ }
+  }
+
+  const marked = await markThreadAnswered(sb, prev.thread_key, "agent", replyToId);
+  return {
+    reply_id: row.id,
+    thread_key: prev.thread_key,
+    driver_telegram_id: targetTg,
+    marked_answered: marked,
+    // Guardrail reminder for agents consuming the API.
+    guardrails: "MAIN only; no auto money/Fleet destructive without human when ambiguous",
+  };
+}
+
+async function processDispatchMark(
+  url: URL,
+  body: Record<string, unknown>,
+) {
+  const messageId = String(body.message_id || url.searchParams.get("message_id") || "");
+  const threadKeyParam = String(body.thread_key || url.searchParams.get("thread_key") || "");
+  const answeredBy = String(body.answered_by || "agent").slice(0, 120);
+  let threadKey = threadKeyParam;
+  if (messageId) {
+    const prev = await getMessage(sb, messageId);
+    if (!prev) throw new Error("message not found");
+    threadKey = prev.thread_key;
+  }
+  if (!threadKey) throw new Error("thread_key or message_id required");
+  const marked = await markThreadAnswered(sb, threadKey, answeredBy || "agent", messageId || null);
+  return { thread_key: threadKey, marked_answered: marked };
+}
+
 // ---------- HTTP ----------
 
 Deno.serve(async (req) => {
   const url = new URL(req.url);
   const task = url.searchParams.get("task");
 
-  // Внутренние задачи (cron / ручной вызов).
+  // Внутренние задачи (cron / ручной вызов / agent inbox TP-102).
   if (
     task === "vpn_billing" || task === "shift_report" || task === "shift_billing" ||
-    task === "import_active_shifts" || task === "referral_settle"
+    task === "import_active_shifts" || task === "referral_settle" ||
+    task === "dispatch_inbox" || task === "dispatch_thread" ||
+    task === "dispatch_reply" || task === "dispatch_mark"
   ) {
     try {
       await ensureBotSettings();
@@ -5090,6 +5259,32 @@ Deno.serve(async (req) => {
         }
         const result = await processImportActiveShifts(p, dryRun);
         return new Response(JSON.stringify(result), {
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (task === "dispatch_inbox") {
+        const result = await processDispatchInbox(url);
+        return new Response(JSON.stringify({ ok: true, park: "intercity2", ...result }), {
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (task === "dispatch_thread") {
+        const result = await processDispatchThread(url);
+        return new Response(JSON.stringify({ ok: true, park: "intercity2", ...result }), {
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (task === "dispatch_reply") {
+        const body = req.method === "POST" ? await req.json().catch(() => ({})) : {};
+        const result = await processDispatchReply(url, body);
+        return new Response(JSON.stringify({ ok: true, park: "intercity2", ...result }), {
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (task === "dispatch_mark") {
+        const body = req.method === "POST" ? await req.json().catch(() => ({})) : {};
+        const result = await processDispatchMark(url, body);
+        return new Response(JSON.stringify({ ok: true, park: "intercity2", ...result }), {
           headers: { "Content-Type": "application/json" },
         });
       }

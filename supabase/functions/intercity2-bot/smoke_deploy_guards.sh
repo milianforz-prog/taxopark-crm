@@ -47,9 +47,18 @@ need index.ts \
 need messages.ts \
   "i2_messages" \
   "staffMessagesPage" \
-  "threadKeyForDriverTg"
+  "threadKeyForDriverTg" \
+  "listUnansweredInbox" \
+  "notifyAgentWebhook" \
+  "markThreadAnswered"
+
+need index.ts \
+  "dispatch_inbox" \
+  "dispatch_reply" \
+  "processDispatchReply" \
+  "notifyAgentWebhook"
 
 grep -Fq 'Отправить сообщение' "$DIR/staff.ts" \
   || fail "staff.ts missing application message button"
 
-echo "OK intercity2-bot deploy guards: TP-80 parkWide + TP-93 address + TP-94 messaging present"
+echo "OK intercity2-bot deploy guards: TP-80 parkWide + TP-93 address + TP-94 messaging + TP-102 agent inbox present"
