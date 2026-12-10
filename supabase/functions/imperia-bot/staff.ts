@@ -1206,9 +1206,11 @@ export async function staffOnShiftPage(
       lines.push(`  ${pct}% · Fleet: <b>${esc(row.current_status || "offline")}</b>`);
       const bot = botByDriver.get(String(row.id));
       if (bot) {
-        const charged = Math.min(6, Math.max(0, Number(bot.charge_count || 0)));
-        lines.push(`  в боте смена ${Math.round(Number(bot.price || 0))} ₽/день · оплачено ${charged}/6`);
-        if (Date.now() >= Date.parse(String(bot.min_end_at || ""))) {
+        const charged = Math.max(0, Number(bot.charge_count || 0));
+        lines.push(`  в боте смена ${Math.round(Number(bot.price || 0))} ₽/день · оплачено ${charged}` +
+          (charged < 6 ? `/6` : "") +
+          (charged >= 6 ? " · можно снять" : " · рано снимать"));
+        if (charged >= 6) {
           kb.push([btn(`⛔ Снять смену бота · ${String(name).slice(0, 16)}`, `SHE|${bot.id}`)]);
         }
       }
@@ -1261,7 +1263,7 @@ export async function staffFleetShiftsPage(
   } else {
     const ids = slice.map((r) => r.id);
     const { data: botShifts } = await sb.from("shifts")
-      .select("id, driver_id, min_end_at, price")
+      .select("id, driver_id, min_end_at, price, charge_count")
       .eq("status", "active")
       .in("driver_id", ids);
     const botByDriver = new Map((botShifts || []).map((s) => [String(s.driver_id), s]));
@@ -1278,7 +1280,7 @@ export async function staffFleetShiftsPage(
       const bot = botByDriver.get(row.id);
       if (bot) lines.push(`  в боте смена тоже включена · ${Math.round(Number(bot.price || 0))} ₽/день`);
       kb.push([btn(`ℹ️ ${String(name).slice(0, 28)}`, `SDI|${row.id}`)]);
-      if (bot && Date.now() >= Date.parse(String(bot.min_end_at || ""))) {
+      if (bot && Math.max(0, Number(bot.charge_count || 0)) >= 6) {
         kb.push([btn(`⛔ Снять смену бота · ${String(name).slice(0, 16)}`, `SHE|${bot.id}`)]);
       }
     }
