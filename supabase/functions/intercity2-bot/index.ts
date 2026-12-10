@@ -971,7 +971,6 @@ async function shiftConfirmScreen(
   const city = parseCityCode(d.city);
   const shiftPct = parkPercentForCity(city);
   const cityLabel = CITY_LABEL[city];
-  const until = new Date(Date.now() + MIN_DAYS * 86400_000).toISOString();
   const after = d.balance - offer.price;
   const floorHint = after < 0
     ? `\n📉 Допустимый минус на смене: до <b>${money(SHIFT_BALANCE_FLOOR)}</b>`
