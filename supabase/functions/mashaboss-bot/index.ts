@@ -133,7 +133,7 @@ const VPN_PRICE = 249;
 const CONNECT_FEE = 3000;
 const TZ = "Europe/Moscow";
 const CLASS_RANK: Record<CarClass, number> = {
-  econom: 1, comfort: 2, comfort_plus: 3, business: 4, premier: 5, ultima: 6,
+  econom: 1, minivan: 2, comfort: 3, comfort_plus: 4, business: 5, premier: 6, ultima: 7,
 };
 
 type FleetCar = {
