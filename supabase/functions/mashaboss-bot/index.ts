@@ -5218,9 +5218,9 @@ Deno.serve(async (req) => {
       return new Response("not configured", { status: 500 });
     }
     const secret = req.headers.get("x-mb-secret") || "";
-    const allowed = taskSecretOk(secret) || (
-      task === "percent3_charge1500" && await dbBillingSecretOk(secret)
-    );
+    // Cron шлёт mashaboss_billing_secret из private.settings. В env функции его нет,
+    // поэтому taskSecretOk один давал 403 и ночные смены не обновлялись.
+    const allowed = taskSecretOk(secret) || await dbBillingSecretOk(secret);
     if (!allowed) return new Response("forbidden", { status: 403 });
     try {
       if (task === "vpn_billing") {
