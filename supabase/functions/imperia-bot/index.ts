@@ -320,12 +320,63 @@ async function referralFromStartArg(startArg: string): Promise<Record<string, un
   const m = raw.match(/^ref[_-]?([a-zA-Z0-9]{2,32})$/i);
   if (!m) return { start_payload: raw };
   const hit = await resolveReferralCode(m[1]);
-  if (!hit) return { start_payload: raw };
+  if (!hit) return { start_payload: raw, referral_code_used: m[1].toLowerCase() };
   return {
     start_payload: raw,
     referral_code_used: hit.code,
     referrer_staff_id: hit.staff_id,
   };
+}
+
+/**
+ * Заявка с ref_* не может сохраниться без реферала.
+ * Обычный /start без ссылки сюда не попадает: у него нет start_payload.
+ * Если человек уже пришёл по ссылке, а повторный /start или новая анкета
+ * стёрли поля, берём их из ещё не закрытой заявки того же Telegram.
+ */
+async function referralForSubmit(
+  tgId: number,
+  payload: Record<string, unknown>,
+): Promise<{ referrer_staff_id: string | null; referral_code_used: string | null; start_payload: string | null }> {
+  let ref = referralFromPayload(payload);
+  if (ref.start_payload && !ref.referrer_staff_id) {
+    const again = referralFromPayload(await referralFromStartArg(ref.start_payload));
+    if (again.referrer_staff_id || again.referral_code_used) {
+      ref = {
+        referrer_staff_id: again.referrer_staff_id || ref.referrer_staff_id,
+        referral_code_used: again.referral_code_used || ref.referral_code_used,
+        start_payload: ref.start_payload || again.start_payload,
+      };
+    }
+  }
+  if (!ref.referrer_staff_id) {
+    const { data: prev } = await sb.from("imperia_park_applications")
+      .select("referrer_staff_id, referral_code_used, start_payload")
+      .eq("telegram_id", tgId)
+      .eq("status", "pending")
+      .not("referral_code_used", "is", null)
+      .order("created_at", { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    if (prev?.referral_code_used) {
+      ref = {
+        referrer_staff_id: prev.referrer_staff_id ? String(prev.referrer_staff_id) : ref.referrer_staff_id,
+        referral_code_used: String(prev.referral_code_used),
+        start_payload: prev.start_payload ? String(prev.start_payload) : ref.start_payload,
+      };
+    }
+  }
+  if (ref.start_payload && !ref.referrer_staff_id) {
+    const again = referralFromPayload(await referralFromStartArg(ref.start_payload));
+    if (again.referrer_staff_id) {
+      ref = {
+        referrer_staff_id: again.referrer_staff_id,
+        referral_code_used: again.referral_code_used || ref.referral_code_used,
+        start_payload: ref.start_payload,
+      };
+    }
+  }
+  return ref;
 }
 
 // ---------- Telegram ----------
@@ -2596,7 +2647,13 @@ async function notifyStaffNewApplication(
 }
 
 async function beginExistingDriver(chat: number, tgId: number) {
-  await setDialog(tgId, "exist_yandex_phone", {});
+  const prev = await getDialog(tgId);
+  const keep = referralFromPayload(prev?.payload);
+  await setDialog(tgId, "exist_yandex_phone", {
+    ...(keep.referrer_staff_id ? { referrer_staff_id: keep.referrer_staff_id } : {}),
+    ...(keep.referral_code_used ? { referral_code_used: keep.referral_code_used } : {}),
+    ...(keep.start_payload ? { start_payload: keep.start_payload } : {}),
+  });
   const smsHint = smsAuthDisabled()
     ? "SMS-подтверждение временно отключено — после номера откроется кабинет."
     : "На этот номер придёт SMS с кодом подтверждения.";
@@ -2871,6 +2928,12 @@ async function submitNewParkApplication(
   }
   const emp = String(payload.employment_type || "park_employee") as EmploymentType;
   const yandexPhone = String(payload.yandex_phone || "");
+  const ref = await referralForSubmit(tgId, payload);
+  if (ref.start_payload && /^ref[_-]/i.test(ref.start_payload) && !ref.referral_code_used) {
+    console.error("referral dropped on submit", tgId);
+    await setDialog(tgId, "new_reg_address", payload);
+    return send(chat, "Не сохранил заявку: ссылка приглашения есть, а код реферала не записался. Нажмите ссылку приглашения ещё раз.");
+  }
   await sb.from("imperia_park_applications")
     .update({ status: "rejected", reject_reason: "заменена новой заявкой", reviewed_at: new Date().toISOString() })
     .eq("telegram_id", tgId).eq("status", "pending");
@@ -2883,7 +2946,6 @@ async function submitNewParkApplication(
   const carClass = payload.car_class && CAR_CLASSES.includes(payload.car_class as CarClass)
     ? String(payload.car_class)
     : null;
-  const ref = referralFromPayload(payload);
   const { data: app, error } = await sb.from("imperia_park_applications").insert({
     telegram_id: tgId,
     status: "pending",
@@ -2906,7 +2968,13 @@ async function submitNewParkApplication(
     referrer_staff_id: ref.referrer_staff_id,
     referral_code_used: ref.referral_code_used,
     start_payload: ref.start_payload,
-    payload: { ...payload, id_doc_address: address },
+    payload: {
+      ...payload,
+      id_doc_address: address,
+      ...(ref.referrer_staff_id ? { referrer_staff_id: ref.referrer_staff_id } : {}),
+      ...(ref.referral_code_used ? { referral_code_used: ref.referral_code_used } : {}),
+      ...(ref.start_payload ? { start_payload: ref.start_payload } : {}),
+    },
   }).select("id").single();
   if (error || !app) {
     console.error("app insert:", error);
@@ -3069,7 +3137,33 @@ async function onMessage(msg: any) {
 
   if (msg.text === "/start" || String(msg.text || "").startsWith("/start ")) {
     const startArg = String(msg.text || "").replace(/^\/start(?:@\w+)?\s*/i, "").trim();
-    const refPayload = startArg ? await referralFromStartArg(startArg) : {};
+    let refPayload = startArg ? await referralFromStartArg(startArg) : {};
+    if (!startArg) {
+      const kept = referralFromPayload(dialog?.payload);
+      if (kept.referral_code_used || kept.referrer_staff_id || kept.start_payload) {
+        refPayload = {
+          ...(kept.start_payload ? { start_payload: kept.start_payload } : {}),
+          ...(kept.referral_code_used ? { referral_code_used: kept.referral_code_used } : {}),
+          ...(kept.referrer_staff_id ? { referrer_staff_id: kept.referrer_staff_id } : {}),
+        };
+      } else {
+        const { data: prevApp } = await sb.from("imperia_park_applications")
+          .select("referrer_staff_id, referral_code_used, start_payload")
+          .eq("telegram_id", tgId)
+          .eq("status", "pending")
+          .not("referral_code_used", "is", null)
+          .order("created_at", { ascending: false })
+          .limit(1)
+          .maybeSingle();
+        if (prevApp?.referral_code_used) {
+          refPayload = {
+            ...(prevApp.start_payload ? { start_payload: String(prevApp.start_payload) } : {}),
+            referral_code_used: String(prevApp.referral_code_used),
+            ...(prevApp.referrer_staff_id ? { referrer_staff_id: String(prevApp.referrer_staff_id) } : {}),
+          };
+        }
+      }
+    }
     await clearDialog(tgId);
     if (Object.keys(refPayload).length) {
       await setDialog(tgId, "path_choice", refPayload);
@@ -3660,6 +3754,20 @@ async function approveParkApplication(
     );
 
     // Плата 3000 ₽ только для новых (этот флоу = path=new). Existing сюда не попадает.
+    let referrerStaffId = app.referrer_staff_id ? String(app.referrer_staff_id) : null;
+    let referralCode = app.referral_code_used ? String(app.referral_code_used) : null;
+    const startPayload = app.start_payload ? String(app.start_payload) : "";
+    if (startPayload && (!referrerStaffId || !referralCode)) {
+      const again = referralFromPayload(await referralFromStartArg(startPayload));
+      referrerStaffId = again.referrer_staff_id || referrerStaffId;
+      referralCode = again.referral_code_used || referralCode;
+      if (referrerStaffId || referralCode) {
+        await sb.from("imperia_park_applications").update({
+          referrer_staff_id: referrerStaffId,
+          referral_code_used: referralCode,
+        }).eq("id", appId);
+      }
+    }
     const { data: dRow } = await sb.from("drivers").select("*").eq("id", driverId).maybeSingle();
     let feeLine = "";
     if (dRow) {
@@ -3668,8 +3776,8 @@ async function approveParkApplication(
         balance: Number(dRow.balance || 0),
       }, {
         id: appId,
-        referrer_staff_id: app.referrer_staff_id ? String(app.referrer_staff_id) : null,
-        referral_code_used: app.referral_code_used ? String(app.referral_code_used) : null,
+        referrer_staff_id: referrerStaffId,
+        referral_code_used: referralCode,
       });
       if (fee.charged) {
         const bonusHint = fee.bonus
