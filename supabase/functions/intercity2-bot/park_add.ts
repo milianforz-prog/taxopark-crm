@@ -1,5 +1,6 @@
 /** Создание профиля нового водителя в Fleet «Интерсити 2». */
 import type { SupabaseClient } from "jsr:@supabase/supabase-js@2";
+import { CAR_CLASS_LABEL, CAR_CLASSES, type CarClass } from "./staff.ts";
 
 export type Park = {
   id: string;
@@ -230,6 +231,241 @@ export async function setDriverWorkPercent(
       (opts?.preferShift ? " (shift)" : ""),
   );
   return { workRuleId: rule.id, workRuleName: rule.name, percent };
+}
+
+/** Fleet passenger category → bot CarClass rank (higher = richer tariff). */
+const FLEET_PASSENGER_RANK: Record<string, number> = {
+  econom: 1,
+  eco: 1,
+  start: 1,
+  standart: 1,
+  comfort: 2,
+  comfort_plus: 3,
+  comfortplus: 3,
+  business: 4,
+  vip: 4,
+  premier: 5,
+  ultimate: 5,
+  ultima: 6,
+  maybach: 6,
+  personal_driver: 6,
+  premium_van: 6,
+  premium_suv: 6,
+};
+
+const CLASS_RANK: Record<CarClass, number> = {
+  econom: 1,
+  comfort: 2,
+  comfort_plus: 3,
+  business: 4,
+  premier: 5,
+  ultima: 6,
+};
+
+const CLASS_TO_FLEET_CATEGORY: Record<CarClass, string> = {
+  econom: "econom",
+  comfort: "comfort",
+  comfort_plus: "comfort_plus",
+  business: "business",
+  premier: "premier",
+  ultima: "ultima",
+};
+
+/** Categories Fleet rejects on PUT (loyalty / delivery). Strip from write body. */
+const NON_WRITABLE_VEHICLE_CATEGORIES = new Set([
+  "fastmasters_1",
+  "fastmasters_2",
+  "fastmasters_3",
+  "fastmasters_4",
+  "eda",
+  "lavka",
+]);
+
+/**
+ * Cap passenger tariffs at `target`: drop richer classes, keep service cats
+ * (express/intercity/minivan/…) and cheaper passenger tiers, ensure target present.
+ */
+export function categoriesForTargetClass(
+  cats: string[],
+  target: CarClass,
+): string[] {
+  const maxRank = CLASS_RANK[target];
+  const targetCat = CLASS_TO_FLEET_CATEGORY[target];
+  const out: string[] = [];
+  for (const raw of cats || []) {
+    const c = String(raw || "").trim();
+    if (!c || NON_WRITABLE_VEHICLE_CATEGORIES.has(c)) continue;
+    const rank = FLEET_PASSENGER_RANK[c.toLowerCase().replace(/-/g, "_")];
+    if (rank != null && rank > maxRank) continue;
+    out.push(c);
+  }
+  if (!out.includes(targetCat)) out.push(targetCat);
+  return [...new Set(out)].sort();
+}
+
+async function fleetBoundCarId(p: Park, driverId: string): Promise<string | null> {
+  const resp = await fleetJson(p, "POST", "/v1/parks/driver-profiles/list", {
+    query: { park: { id: p.fleet_park_id, driver_profile: { id: [driverId] } } },
+    fields: { car: ["id"], driver_profile: ["id"] },
+    limit: 1,
+  });
+  const carId = resp?.driver_profiles?.[0]?.car?.id;
+  return carId ? String(carId) : null;
+}
+
+async function getFleetVehicle(p: Park, vehicleId: string): Promise<Record<string, unknown>> {
+  return await fleetJson(
+    p,
+    "GET",
+    `/v2/parks/vehicles/car?vehicle_id=${encodeURIComponent(vehicleId)}`,
+  );
+}
+
+async function putFleetVehicle(
+  p: Park,
+  vehicleId: string,
+  body: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  const idem = `i2cc${vehicleId}${crypto.randomUUID()}`
+    .replace(/[^a-zA-Z0-9]/g, "")
+    .slice(0, 32);
+  return await fleetJson(
+    p,
+    "PUT",
+    `/v2/parks/vehicles/car?vehicle_id=${encodeURIComponent(vehicleId)}`,
+    body,
+    { "X-Idempotency-Token": idem },
+  );
+}
+
+export type SetDriverCarClassResult = {
+  carClass: CarClass;
+  label: string;
+  vehicleId: string;
+  categories: string[];
+  shiftPrice: number | null;
+  shiftUpdated: boolean;
+};
+
+/**
+ * Staff: сменить класс/тариф авто (Эконом…Ультима).
+ * Fleet park_profile.categories (cap) + CRM car_class/catalog + active shift.price sync.
+ * Не трогает work_rule / park_percent / вкл-выкл смены.
+ */
+export async function setDriverCarClass(
+  sb: SupabaseClient,
+  p: Park,
+  driverId: string,
+  carClass: CarClass,
+): Promise<SetDriverCarClassResult> {
+  if (!CAR_CLASSES.includes(carClass)) {
+    throw new Error(`Недопустимый класс: ${carClass}`);
+  }
+  const { data: driver } = await sb.from("drivers")
+    .select("id")
+    .eq("id", driverId)
+    .eq("park_id", p.id)
+    .maybeSingle();
+  if (!driver) throw new Error("Водитель не найден в CRM этого парка");
+
+  const vehicleId = await fleetBoundCarId(p, driverId);
+  if (!vehicleId) throw new Error("У водителя нет привязанного авто в Fleet");
+
+  const vehicle = await getFleetVehicle(p, vehicleId);
+  const parkProfile = { ...((vehicle.park_profile as Record<string, unknown>) || {}) };
+  const before = Array.isArray(parkProfile.categories)
+    ? (parkProfile.categories as unknown[]).map(String)
+    : [];
+  const after = categoriesForTargetClass(before, carClass);
+  const sameCats =
+    before.length === after.length &&
+    [...before].sort().join("|") === after.join("|");
+
+  if (!sameCats) {
+    const body: Record<string, unknown> = {
+      ...vehicle,
+      park_profile: { ...parkProfile, categories: after },
+    };
+    const licenses = {
+      ...((body.vehicle_licenses as Record<string, unknown>) || {}),
+    };
+    const sts = String(licenses.registration_certificate || "").trim();
+    const vin = String(
+      ((body.vehicle_specifications as Record<string, unknown>) || {}).vin || "",
+    ).trim();
+    if (!sts) {
+      if (!vin) {
+        throw new Error(
+          "Fleet: пустые СТС и VIN — нельзя обновить categories авто",
+        );
+      }
+      licenses.registration_certificate = vin;
+      body.vehicle_licenses = licenses;
+      console.warn(
+        `setDriverCarClass: empty STS → filled from VIN for vehicle ${vehicleId}`,
+      );
+    }
+    await putFleetVehicle(p, vehicleId, body);
+    const verify = await getFleetVehicle(p, vehicleId);
+    const verified = Array.isArray((verify.park_profile as Record<string, unknown>)?.categories)
+      ? ((verify.park_profile as Record<string, unknown>).categories as unknown[]).map(String)
+      : [];
+    const targetCat = CLASS_TO_FLEET_CATEGORY[carClass];
+    const maxRank = CLASS_RANK[carClass];
+    const hasTarget = verified.includes(targetCat);
+    const hasRicher = verified.some((c) => {
+      const rank = FLEET_PASSENGER_RANK[c.toLowerCase().replace(/-/g, "_")];
+      return rank != null && rank > maxRank;
+    });
+    if (!hasTarget || hasRicher) {
+      throw new Error(
+        `Fleet categories verify failed: want ≤${carClass}, got [${verified.join(", ")}]`,
+      );
+    }
+  }
+
+  const { error: crmErr } = await sb.from("drivers").update({
+    car_class: carClass,
+    car_class_source: "catalog",
+    updated_at: new Date().toISOString(),
+  }).eq("id", driverId).eq("park_id", p.id);
+  if (crmErr) throw new Error(`CRM car_class: ${crmErr.message}`);
+
+  const { data: priceRow } = await sb.from("i2_shift_class_prices")
+    .select("price")
+    .eq("car_class", carClass)
+    .maybeSingle();
+  const shiftPrice = priceRow != null ? Number(priceRow.price) : null;
+
+  let shiftUpdated = false;
+  if (shiftPrice != null && Number.isFinite(shiftPrice) && shiftPrice > 0) {
+    const { data: shift } = await sb.from("shifts")
+      .select("id, price")
+      .eq("driver_id", driverId)
+      .eq("status", "active")
+      .maybeSingle();
+    if (shift && Math.abs(Number(shift.price) - shiftPrice) > 0.01) {
+      const { error: shErr } = await sb.from("shifts").update({
+        price: shiftPrice,
+      }).eq("id", shift.id);
+      if (shErr) throw new Error(`shift price: ${shErr.message}`);
+      shiftUpdated = true;
+    }
+  }
+
+  console.log(
+    `setDriverCarClass: ${driverId} → ${carClass}` +
+      ` vehicle=${vehicleId} cats=[${after.join(",")}]` +
+      (shiftUpdated ? ` shiftPrice=${shiftPrice}` : ""),
+  );
+  return {
+    carClass,
+    label: CAR_CLASS_LABEL[carClass],
+    vehicleId,
+    categories: after,
+    shiftPrice,
+    shiftUpdated,
+  };
 }
 
 export async function resolveDefaultWorkRuleId(p: Park): Promise<string> {

@@ -111,13 +111,29 @@ need staff.ts \
   "staffEndShiftByDriver" \
   "SDE|" \
   "SDON|" \
-  "Снять смену (force)"
+  "Снять смену (force)" \
+  "staffDriverCarClassPicker" \
+  "staffDriverCarClassConfirm" \
+  "SDT|" \
+  "SDTC|" \
+  "SDTX|" \
+  "Сменить класс/тариф"
 
 need index.ts \
   "SDEX|" \
   "SDOX|" \
   "SDWX|" \
+  "SDT|" \
+  "SDTC|" \
+  "SDTX|" \
+  "setDriverCarClass" \
   "staffEndShiftByDriver" \
-  "staffDriverEndShiftConfirm"
+  "staffDriverEndShiftConfirm" \
+  "staffDriverCarClassPicker"
 
-echo "OK intercity2-bot deploy guards: TP-80 parkWide + TP-93 address + TP-94 messaging + TP-102 agent inbox + TP-106 first-ack + TP-107 staff outbound thread + TP-108 staff approvals + TP-109 approval gate + TP-113 staff driver card shift/tariff present"
+need park_add.ts \
+  "setDriverCarClass" \
+  "categoriesForTargetClass" \
+  "/v2/parks/vehicles/car"
+
+echo "OK intercity2-bot deploy guards: TP-80 parkWide + TP-93 address + TP-94 messaging + TP-102 agent inbox + TP-106 first-ack + TP-107 staff outbound thread + TP-108 staff approvals + TP-109 approval gate + TP-113 staff driver card shift/% + TP-114 staff car class/tariff present"

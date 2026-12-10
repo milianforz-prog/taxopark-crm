@@ -817,6 +817,7 @@ export async function staffDriverCard(
       ),
     ),
   );
+  backKb.push([btn("🏷 Сменить класс/тариф", `SDT|${driverId}`)]);
   if (link?.telegram_id) {
     backKb.push([
       btn("💬 Написать водителю", `MSD|${driverId}`),
@@ -963,6 +964,119 @@ export async function staffDriverWorkRuleConfirm(
   ];
   return [lines.join("\n"), [
     [btn(`✅ Поставить ${percent}%`, `SDWX|${driverId}|${percent}`), btn("❌ Отмена", `SDI|${driverId}`)],
+  ]];
+}
+
+/** Staff picker: class/tariff (Эконом…Ультима) — not commission %. */
+export async function staffDriverCarClassPicker(
+  sb: SupabaseClient,
+  parkId: string,
+  driverId: string,
+): Promise<[string, Btn[][]]> {
+  const { data: driver } = await sb.from("drivers")
+    .select("id, last_name, first_name, middle_name, car_class, car_class_source, car_brand, car_model, car")
+    .eq("id", driverId)
+    .eq("park_id", parkId)
+    .maybeSingle();
+  if (!driver) {
+    return ["Водитель не найден.", [[btn("⬅️ К списку", "SD|0")]]];
+  }
+  const name = [driver.last_name, driver.first_name, driver.middle_name].filter(Boolean).join(" ") || "—";
+  const cur = driver.car_class && CAR_CLASSES.includes(driver.car_class as CarClass) &&
+      driver.car_class_source === "catalog"
+    ? CAR_CLASS_LABEL[driver.car_class as CarClass]
+    : "не задан";
+  const carName = [driver.car_brand, driver.car_model].filter(Boolean).join(" ") || driver.car || "—";
+  const { data: prices } = await sb.from("i2_shift_class_prices").select("car_class, price");
+  const priceBy = new Map(
+    (prices || []).map((r) => [String(r.car_class), Number(r.price)]),
+  );
+  const lines = [
+    `🏷 <b>Класс / тариф авто</b>`,
+    `Водитель: <b>${esc(name)}</b>`,
+    `Авто: <b>${esc(String(carName))}</b>`,
+    `Сейчас: <b>${esc(cur)}</b>`,
+    "",
+    "Меняет Fleet categories + CRM и цену активной смены. Условия 3/6/8% и вкл/выкл смены — отдельно.",
+  ];
+  const kb: Btn[][] = [];
+  const row: Btn[] = [];
+  for (const cls of CAR_CLASSES) {
+    const label = CAR_CLASS_LABEL[cls];
+    const price = priceBy.get(cls);
+    const mark = cur === label ? "✅ " : "";
+    const priceNote = price != null && Number.isFinite(price) ? ` · ${Math.round(price)}₽` : "";
+    row.push(btn(`${mark}${label}${priceNote}`.slice(0, 64), `SDTC|${driverId}|${cls}`));
+    if (row.length === 2) {
+      kb.push([...row]);
+      row.length = 0;
+    }
+  }
+  if (row.length) kb.push([...row]);
+  kb.push([btn("❌ Отмена", `SDI|${driverId}`)]);
+  return [lines.join("\n"), kb];
+}
+
+/** Confirm car class / tariff change. */
+export async function staffDriverCarClassConfirm(
+  sb: SupabaseClient,
+  parkId: string,
+  driverId: string,
+  carClass: CarClass,
+): Promise<[string, Btn[][]]> {
+  if (!CAR_CLASSES.includes(carClass)) {
+    return ["Недопустимый класс.", [[btn("⬅️ Назад", `SDT|${driverId}`)]]];
+  }
+  const { data: driver } = await sb.from("drivers")
+    .select("id, last_name, first_name, middle_name, car_class, car_class_source")
+    .eq("id", driverId)
+    .eq("park_id", parkId)
+    .maybeSingle();
+  if (!driver) {
+    return ["Водитель не найден.", [[btn("⬅️ К списку", "SD|0")]]];
+  }
+  const { data: shift } = await sb.from("shifts")
+    .select("id, price, charge_count")
+    .eq("driver_id", driverId)
+    .eq("status", "active")
+    .maybeSingle();
+  const { data: priceRow } = await sb.from("i2_shift_class_prices")
+    .select("price")
+    .eq("car_class", carClass)
+    .maybeSingle();
+  const newPrice = priceRow != null ? Number(priceRow.price) : null;
+  const name = [driver.last_name, driver.first_name, driver.middle_name].filter(Boolean).join(" ") || "—";
+  const cur = driver.car_class && CAR_CLASSES.includes(driver.car_class as CarClass) &&
+      driver.car_class_source === "catalog"
+    ? CAR_CLASS_LABEL[driver.car_class as CarClass]
+    : "не задан";
+  const lines = [
+    `🏷 <b>Сменить класс на ${esc(CAR_CLASS_LABEL[carClass])}?</b>`,
+    `Водитель: <b>${esc(name)}</b>`,
+    `Сейчас: <b>${esc(cur)}</b> → будет <b>${esc(CAR_CLASS_LABEL[carClass])}</b>`,
+    "Fleet: categories capped под выбранный класс; CRM: car_class=catalog.",
+  ];
+  if (shift) {
+    const oldP = Math.round(Number(shift.price));
+    lines.push(
+      `Смена бота <b>вкл</b> (оплачено ${Math.max(0, Number(shift.charge_count || 0))} дн.)` +
+        (newPrice != null
+          ? `: цена ${oldP} → <b>${Math.round(newPrice)} ₽/день</b>`
+          : `: цена сейчас ${oldP} ₽ (таблица цен пуста — не тронем)`),
+    );
+  } else {
+    lines.push(
+      newPrice != null
+        ? `Смена бота <b>выкл</b>. При включении цена будет <b>${Math.round(newPrice)} ₽</b>.`
+        : "Смена бота <b>выкл</b>.",
+    );
+  }
+  return [lines.join("\n"), [
+    [
+      btn(`✅ ${CAR_CLASS_LABEL[carClass]}`, `SDTX|${driverId}|${carClass}`),
+      btn("❌ Отмена", `SDI|${driverId}`),
+    ],
+    [btn("⬅️ К выбору", `SDT|${driverId}`)],
   ]];
 }
 
