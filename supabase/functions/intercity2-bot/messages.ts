@@ -372,6 +372,14 @@ export type DispatchWebhookConfig = {
   enabled: boolean;
 };
 
+/** Immediate first-ack to driver (does NOT mark thread answered). */
+export const DISPATCH_FIRST_ACK_TEXT =
+  "Приняли ваше сообщение. Диспетчер уже смотрит — ответим здесь в чате.";
+
+export type DispatchAutoAckConfig = {
+  enabled: boolean;
+};
+
 async function readPrivateSetting(
   sb: SupabaseClient,
   key: string,
@@ -405,6 +413,67 @@ export async function loadDispatchWebhookConfig(
   return { url, token, enabled };
 }
 
+/**
+ * First-ack kill-switch. Default ON.
+ * Env `I2_DISPATCH_AUTO_ACK=0` / settings `intercity2_dispatch_auto_ack=0` → off.
+ */
+export async function loadDispatchAutoAckConfig(
+  sb: SupabaseClient,
+): Promise<DispatchAutoAckConfig> {
+  const envAck = Deno.env.get("I2_DISPATCH_AUTO_ACK")?.trim();
+  const setting = envAck ??
+    (await readPrivateSetting(sb, "intercity2_dispatch_auto_ack"));
+  const enabled = setting !== "0" && setting !== "false";
+  return { enabled };
+}
+
+/** True if thread already got a first-ack out in the last `withinMs`. */
+export async function threadHasRecentFirstAck(
+  sb: SupabaseClient,
+  threadKey: string,
+  withinMs = 10 * 60_000,
+): Promise<boolean> {
+  const since = new Date(Date.now() - withinMs).toISOString();
+  const { data } = await sb.from(TABLE)
+    .select("id, body")
+    .eq("thread_key", threadKey)
+    .eq("direction", "out")
+    .gte("created_at", since)
+    .order("created_at", { ascending: false })
+    .limit(20);
+  const needle = DISPATCH_FIRST_ACK_TEXT.slice(0, 40);
+  return (data || []).some((r) => String(r.body || "").includes(needle));
+}
+
+/**
+ * Unanswered inbound older than `olderThanSec` with no later out in the same thread.
+ * Used by stale-ack poller (backup if Edge first-ack missed).
+ */
+export async function listStaleUnansweredNeedingAck(
+  sb: SupabaseClient,
+  opts?: { olderThanSec?: number; limit?: number },
+): Promise<MessageRow[]> {
+  const olderThanSec = Math.min(Math.max(opts?.olderThanSec ?? 30, 5), 3600);
+  const limit = Math.min(Math.max(opts?.limit ?? 20, 1), 50);
+  const cutoff = new Date(Date.now() - olderThanSec * 1000).toISOString();
+  const { items } = await listUnansweredInbox(sb, { limit: 100, olderThan: cutoff });
+  const out: MessageRow[] = [];
+  for (const row of items) {
+    if (out.length >= limit) break;
+    if (await threadHasRecentFirstAck(sb, row.thread_key)) continue;
+    const { data: laterOut } = await sb.from(TABLE)
+      .select("id")
+      .eq("thread_key", row.thread_key)
+      .eq("direction", "out")
+      .gt("created_at", row.created_at)
+      .limit(1)
+      .maybeSingle();
+    if (laterOut?.id) continue;
+    out.push(row);
+  }
+  return out;
+}
+
 export type AgentNotifyPayload = {
   park: "intercity2";
   event: "driver_dispatch_message";
@@ -417,6 +486,9 @@ export type AgentNotifyPayload = {
   who: string;
   created_at: string;
   context: string;
+  /** Explicit fields for Automation to parse without reading prose. */
+  reply_required: true;
+  reply_task: "dispatch_reply";
 };
 
 export function buildAgentNotifyPayload(row: MessageRow, who: string): AgentNotifyPayload {
@@ -432,12 +504,21 @@ export function buildAgentNotifyPayload(row: MessageRow, who: string): AgentNoti
     application_id: row.application_id,
     who,
     created_at: row.created_at,
+    reply_required: true,
+    reply_task: "dispatch_reply",
     // Cursor Automation adds `context` into the agent prompt.
     context:
-      `TP-102 MAIN: водитель написал диспетчеру. who=${who}; ` +
-      `tg=${row.driver_telegram_id}; driver_id=${row.driver_id || "-"}; ` +
+      `TP-106 MAIN ОБЯЗАТЕЛЬНО: водитель написал диспетчеру. ` +
+      `who=${who}; tg=${row.driver_telegram_id}; driver_id=${row.driver_id || "-"}; ` +
       `message_id=${row.id}; thread=${row.thread_key}; text=${preview}. ` +
-      `Ответь через ?task=dispatch_reply (без авто-денег).`,
+      `ПЕРВЫМ делом (до чтения репо/Fleet): POST ?task=dispatch_reply ` +
+      `JSON {"message_id":"${row.id}","text":"<helpful answer>"} ` +
+      `header x-i2-secret. URL=private.settings.intercity2_bot_fn_url ` +
+      `(или env INTERCITY2_BOT_FN_URL); secret=intercity2_billing_secret ` +
+      `(или INTERCITY2_BILLING_SECRET / webhook secret). ` +
+      `Edge мог уже отправить first-ack — всё равно дай полный ответ. ` +
+      `Ясный Comfort→Comfort+: поправь Fleet MAIN, потом ответь. ` +
+      `Деньги/увольнения без ясности — не трогай, эскалируй Алексею после ответа.`,
   };
 }
 

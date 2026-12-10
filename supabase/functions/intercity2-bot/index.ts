@@ -67,11 +67,14 @@ import {
   clipBody,
   composePromptDriver,
   composePromptStaff,
+  DISPATCH_FIRST_ACK_TEXT,
   getMessage,
   inboxItemWithWho,
   insertMessage,
+  listStaleUnansweredNeedingAck,
   listThreadMessages,
   listUnansweredInbox,
+  loadDispatchAutoAckConfig,
   markThreadAnswered,
   notifyAgentWebhook,
   resolveApplicationTarget,
@@ -80,6 +83,7 @@ import {
   staffInboundNotifyText,
   staffMessageCard,
   staffMessagesPage,
+  threadHasRecentFirstAck,
   threadKeyForApplication,
   threadKeyForDriverTg,
   updateMessageDriverTgId,
@@ -2166,6 +2170,66 @@ async function notifyStaffDriverMessage(row: {
   } catch (e) {
     console.error("notify agent webhook:", e);
   }
+  // TP-106: immediate first-ack as «от диспетчера» (does NOT mark answered).
+  // Automation still does the full helpful reply via dispatch_reply.
+  try {
+    await sendDispatchFirstAck({
+      id: row.id,
+      thread_key: row.thread_key,
+      driver_telegram_id: row.driver_telegram_id,
+      driver_id: row.driver_id ?? null,
+      application_id: row.application_id ?? null,
+      driver_tg_message_id: row.driver_tg_message_id ?? null,
+    });
+  } catch (e) {
+    console.error("dispatch first-ack:", e);
+  }
+}
+
+/**
+ * First-ack: driver gets a dispatcher-style TG message immediately.
+ * Does not set answered_at — inbox stays open for Automation full reply.
+ */
+async function sendDispatchFirstAck(row: {
+  id: string;
+  thread_key: string;
+  driver_telegram_id: number;
+  driver_id?: string | null;
+  application_id?: string | null;
+  driver_tg_message_id?: number | null;
+}): Promise<{ ok: boolean; skipped?: boolean; reply_id?: string }> {
+  const cfg = await loadDispatchAutoAckConfig(sb);
+  if (!cfg.enabled) return { ok: true, skipped: true };
+  const targetTg = Number(row.driver_telegram_id);
+  if (!Number.isFinite(targetTg) || targetTg <= 0) return { ok: true, skipped: true };
+  if (await threadHasRecentFirstAck(sb, row.thread_key)) {
+    return { ok: true, skipped: true };
+  }
+  const out = await insertMessage(sb, {
+    thread_key: row.thread_key,
+    direction: "out",
+    body: DISPATCH_FIRST_ACK_TEXT,
+    driver_telegram_id: targetTg,
+    driver_id: row.driver_id ?? null,
+    application_id: row.application_id ?? null,
+    staff_id: null,
+    staff_telegram_id: null,
+    reply_to_id: row.id,
+  });
+  const driverText =
+    `💬 <b>Сообщение от диспетчера</b>\n\n` +
+    esc(DISPATCH_FIRST_ACK_TEXT);
+  let replyTgMsg: number | undefined;
+  if (row.driver_tg_message_id) {
+    const n = Number(row.driver_tg_message_id);
+    if (Number.isFinite(n)) replyTgMsg = n;
+  }
+  const res = await send(targetTg, driverText, undefined, replyTgMsg);
+  const mid = Number(res?.result?.message_id);
+  if (Number.isFinite(mid)) {
+    try { await updateMessageDriverTgId(sb, out.id, mid); } catch { /* ignore */ }
+  }
+  return { ok: true, reply_id: out.id };
 }
 
 async function acceptDriverDispatchText(chat: number, tgId: number, raw: string, linkedDriverId?: string | null) {
@@ -5213,7 +5277,8 @@ Deno.serve(async (req) => {
     task === "vpn_billing" || task === "shift_report" || task === "shift_billing" ||
     task === "import_active_shifts" || task === "referral_settle" ||
     task === "dispatch_inbox" || task === "dispatch_thread" ||
-    task === "dispatch_reply" || task === "dispatch_mark"
+    task === "dispatch_reply" || task === "dispatch_mark" ||
+    task === "dispatch_stale_ack"
   ) {
     try {
       await ensureBotSettings();
@@ -5285,6 +5350,40 @@ Deno.serve(async (req) => {
         const body = req.method === "POST" ? await req.json().catch(() => ({})) : {};
         const result = await processDispatchMark(url, body);
         return new Response(JSON.stringify({ ok: true, park: "intercity2", ...result }), {
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (task === "dispatch_stale_ack") {
+        // Backup: unanswered inbound older than ~30s with no out → first-ack.
+        const olderThanSec = Number(url.searchParams.get("older_than_sec") || "30");
+        const limit = Number(url.searchParams.get("limit") || "20");
+        const stale = await listStaleUnansweredNeedingAck(sb, {
+          olderThanSec: Number.isFinite(olderThanSec) ? olderThanSec : 30,
+          limit: Number.isFinite(limit) ? limit : 20,
+        });
+        const results: Array<{ message_id: string; ok: boolean; skipped?: boolean; reply_id?: string }> = [];
+        for (const row of stale) {
+          try {
+            const r = await sendDispatchFirstAck({
+              id: row.id,
+              thread_key: row.thread_key,
+              driver_telegram_id: row.driver_telegram_id,
+              driver_id: row.driver_id,
+              application_id: row.application_id,
+              driver_tg_message_id: row.driver_tg_message_id,
+            });
+            results.push({ message_id: row.id, ...r });
+          } catch (e) {
+            console.error("dispatch_stale_ack:", row.id, e);
+            results.push({ message_id: row.id, ok: false });
+          }
+        }
+        return new Response(JSON.stringify({
+          ok: true,
+          park: "intercity2",
+          scanned: stale.length,
+          results,
+        }), {
           headers: { "Content-Type": "application/json" },
         });
       }

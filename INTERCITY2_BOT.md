@@ -120,13 +120,18 @@ POST /functions/v1/intercity2-bot?task=shift_report
 Header: x-i2-secret: <секрет billing или webhook>
 ```
 
-## Переписка с диспетчером + agent inbox (TP-94 / TP-102)
+## Переписка с диспетчером + agent inbox (TP-94 / TP-102 / TP-106)
 
 Водитель: «💬 Связаться с диспетчером» → `i2_messages`. Staff отвечает в том же боте.
 Агент/Project: pull `?task=dispatch_inbox|dispatch_thread|dispatch_reply|dispatch_mark`
 (header `x-i2-secret`) или push на webhook из settings. Деньги/деструктивный Fleet
 этот контур сам не трогает. How-to: Project `docs/intercity2-dispatch-agent-inbox.md`.
 Скрипт: `scripts/i2-dispatch-inbox.sh`. Миграция inbox: `019_i2_dispatch_agent_inbox.sql`.
+
+TP-106: на inbound Edge сразу шлёт first-ack «от диспетчера» (без `answered_at`),
+потом webhook будит Automation для полного `dispatch_reply`. Kill-switch:
+`I2_DISPATCH_AUTO_ACK=0` / `intercity2_dispatch_auto_ack=0`. Backup poller:
+`?task=dispatch_stale_ack&older_than_sec=30`.
 
 ## Секреты и настройки (не коммитить, не печатать в чат)
 
@@ -142,6 +147,7 @@ Header: x-i2-secret: <секрет billing или webhook>
 | `intercity2_dispatch_webhook_url` | optional POST URL (Cursor Automation / Slack / ntfy) |
 | `intercity2_dispatch_webhook_token` | Bearer / X-Automation-Key для webhook |
 | `intercity2_dispatch_agent_notify` | `0` — выключить push (pull API остаётся) |
+| `intercity2_dispatch_auto_ack` | `0` — выключить Edge first-ack (TP-106) |
 
 ### Env функции `intercity2-bot`
 | переменная | назначение |
@@ -152,6 +158,7 @@ Header: x-i2-secret: <секрет billing или webhook>
 | `VPN_REMARK_PREFIX` | префикс имени клиента |
 | `INTERCITY2_BILLING_SECRET` | секрет задач billing/report (или webhook secret) |
 | `I2_DISPATCH_WEBHOOK_URL` / `I2_DISPATCH_WEBHOOK_TOKEN` / `I2_DISPATCH_AGENT_NOTIFY` | override push-настроек agent inbox |
+| `I2_DISPATCH_AUTO_ACK` | `0` — выключить Edge first-ack |
 
 ## Что не трогаем
 - `supabase/functions/driver-bot/`

@@ -73,6 +73,8 @@ mustInclude("index.ts", index, [
   "dispatch_reply",
   "processDispatchReply",
   "notifyAgentWebhook",
+  "sendDispatchFirstAck",
+  "dispatch_stale_ack",
 ]);
 
 mustInclude("messages.ts", messages, [
@@ -82,6 +84,10 @@ mustInclude("messages.ts", messages, [
   "listUnansweredInbox",
   "notifyAgentWebhook",
   "markThreadAnswered",
+  "DISPATCH_FIRST_ACK_TEXT",
+  "loadDispatchAutoAckConfig",
+  "listStaleUnansweredNeedingAck",
+  "reply_required",
 ]);
 
 if (!staff.includes("Отправить сообщение")) {

@@ -50,15 +50,21 @@ need messages.ts \
   "threadKeyForDriverTg" \
   "listUnansweredInbox" \
   "notifyAgentWebhook" \
-  "markThreadAnswered"
+  "markThreadAnswered" \
+  "DISPATCH_FIRST_ACK_TEXT" \
+  "loadDispatchAutoAckConfig" \
+  "listStaleUnansweredNeedingAck" \
+  "reply_required"
 
 need index.ts \
   "dispatch_inbox" \
   "dispatch_reply" \
   "processDispatchReply" \
-  "notifyAgentWebhook"
+  "notifyAgentWebhook" \
+  "sendDispatchFirstAck" \
+  "dispatch_stale_ack"
 
 grep -Fq 'Отправить сообщение' "$DIR/staff.ts" \
   || fail "staff.ts missing application message button"
 
-echo "OK intercity2-bot deploy guards: TP-80 parkWide + TP-93 address + TP-94 messaging + TP-102 agent inbox present"
+echo "OK intercity2-bot deploy guards: TP-80 parkWide + TP-93 address + TP-94 messaging + TP-102 agent inbox + TP-106 first-ack present"
