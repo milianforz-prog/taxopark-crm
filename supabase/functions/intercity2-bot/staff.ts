@@ -1,6 +1,9 @@
 /** Кабинет сотрудника в боте «Интерсити 2» (без веб-CRM). */
 import type { SupabaseClient } from "jsr:@supabase/supabase-js@2";
 
+/** Keep in sync with car_catalog.COMFORT_PLUS_MIN_YEAR_NON_MERCEDES (avoid circular import). */
+const COMFORT_PLUS_MIN_YEAR_NON_MERCEDES = 2022;
+
 export type Staff = {
   id: string;
   telegram_id: number | null;
@@ -987,6 +990,8 @@ export async function staffDriverCarClassPicker(
     ? CAR_CLASS_LABEL[driver.car_class as CarClass]
     : "не задан";
   const carName = [driver.car_brand, driver.car_model].filter(Boolean).join(" ") || driver.car || "—";
+  const brandBlob = `${driver.car_brand || ""} ${driver.car || ""}`.toLowerCase();
+  const mercedes = brandBlob.includes("mercedes") || brandBlob.includes("мерседес");
   const { data: prices } = await sb.from("i2_shift_class_prices").select("car_class, price");
   const priceBy = new Map(
     (prices || []).map((r) => [String(r.car_class), Number(r.price)]),
@@ -996,6 +1001,9 @@ export async function staffDriverCarClassPicker(
     `Водитель: <b>${esc(name)}</b>`,
     `Авто: <b>${esc(String(carName))}</b>`,
     `Сейчас: <b>${esc(cur)}</b>`,
+    "",
+    `Правило парка: год ≤${COMFORT_PLUS_MIN_YEAR_NON_MERCEDES - 1} — не Комфорт+` +
+      (mercedes ? " (Mercedes: исключение)." : " (кроме Mercedes)."),
     "",
     "Меняет Fleet categories + CRM и цену активной смены. Условия 3/6/8% и вкл/выкл смены — отдельно.",
   ];
@@ -1056,6 +1064,11 @@ export async function staffDriverCarClassConfirm(
     `Сейчас: <b>${esc(cur)}</b> → будет <b>${esc(CAR_CLASS_LABEL[carClass])}</b>`,
     "Fleet: categories capped под выбранный класс; CRM: car_class=catalog.",
   ];
+  if (carClass === "comfort_plus") {
+    lines.push(
+      `⚠️ Правило: год ≤${COMFORT_PLUS_MIN_YEAR_NON_MERCEDES - 1} и не Mercedes → обычно Комфорт, не Комфорт+.`,
+    );
+  }
   if (shift) {
     const oldP = Math.round(Number(shift.price));
     lines.push(

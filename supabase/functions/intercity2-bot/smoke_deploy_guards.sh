@@ -143,4 +143,23 @@ need park_add.ts \
   "categoriesForTargetClass" \
   "/v2/parks/vehicles/car"
 
-echo "OK intercity2-bot deploy guards: TP-80 parkWide + TP-93 address + TP-94 messaging + TP-102 agent inbox + TP-106 first-ack + TP-107 staff outbound thread + TP-108 staff approvals + TP-109 approval gate + TP-113 staff driver card shift/% + TP-114 staff car class/tariff + TP-120 pricing typo/amount gate present"
+# TP-126: year≤2021 never Comfort+ unless Mercedes
+need car_catalog.ts \
+  "COMFORT_PLUS_MIN_YEAR_NON_MERCEDES" \
+  "applyYearComfortPlusCap" \
+  "isMercedesBrand" \
+  "classForYear"
+need staff.ts \
+  "COMFORT_PLUS_MIN_YEAR_NON_MERCEDES" \
+  "не Комфорт+" \
+  "кроме Mercedes"
+need index.ts \
+  "car.year" \
+  "never Comfort+"
+
+# Logic fixtures (Deno); skip if deno unavailable — marker checks above still gate deploy.
+if command -v deno >/dev/null 2>&1; then
+  deno run --allow-read "$DIR/smoke_deploy_guards.ts" >/dev/null
+fi
+
+echo "OK intercity2-bot deploy guards: TP-80 parkWide + TP-93 address + TP-94 messaging + TP-102 agent inbox + TP-106 first-ack + TP-107 staff outbound thread + TP-108 staff approvals + TP-109 approval gate + TP-113 staff driver card shift/% + TP-114 staff car class/tariff + TP-120 pricing typo/amount gate + TP-126 year≤2021 Comfort+ cap (Mercedes except) present"
