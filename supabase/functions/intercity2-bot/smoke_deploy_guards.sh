@@ -38,6 +38,18 @@ need park_add.ts \
 need index.ts \
   "missing_required_field_address" \
   "taxpayer_unregistred" \
-  "duplicate_driver_license"
+  "duplicate_driver_license" \
+  "BTN_DISPATCH" \
+  "staff_msg_compose" \
+  "dispatch_compose" \
+  "beginDriverDispatchCompose"
 
-echo "OK intercity2-bot deploy guards: TP-80 parkWide + TP-93 address present"
+need messages.ts \
+  "i2_messages" \
+  "staffMessagesPage" \
+  "threadKeyForDriverTg"
+
+grep -Fq 'Отправить сообщение' "$DIR/staff.ts" \
+  || fail "staff.ts missing application message button"
+
+echo "OK intercity2-bot deploy guards: TP-80 parkWide + TP-93 address + TP-94 messaging present"
