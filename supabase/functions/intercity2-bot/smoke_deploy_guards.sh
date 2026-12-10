@@ -91,7 +91,14 @@ need approvals.ts \
   "approval_required" \
   "shouldDeferAgentWake" \
   "shouldWakeAgentAfterConfirm" \
-  "textClaimsPrematureOps"
+  "textClaimsPrematureOps" \
+  "кафрот" \
+  "amountWithCharge" \
+  "comfortLike"
+
+# TP-120: defer Automation by classified kinds even if insertApproval fails
+grep -Eq 'const deferAgent = shouldDeferAgentWake\(kinds\)' "$DIR/index.ts" \
+  || fail "index.ts: deferAgent must use shouldDeferAgentWake(kinds)"
 
 grep -Fq 'Отправить сообщение' "$DIR/staff.ts" \
   || fail "staff.ts missing application message button"
@@ -136,4 +143,4 @@ need park_add.ts \
   "categoriesForTargetClass" \
   "/v2/parks/vehicles/car"
 
-echo "OK intercity2-bot deploy guards: TP-80 parkWide + TP-93 address + TP-94 messaging + TP-102 agent inbox + TP-106 first-ack + TP-107 staff outbound thread + TP-108 staff approvals + TP-109 approval gate + TP-113 staff driver card shift/% + TP-114 staff car class/tariff present"
+echo "OK intercity2-bot deploy guards: TP-80 parkWide + TP-93 address + TP-94 messaging + TP-102 agent inbox + TP-106 first-ack + TP-107 staff outbound thread + TP-108 staff approvals + TP-109 approval gate + TP-113 staff driver card shift/% + TP-114 staff car class/tariff + TP-120 pricing typo/amount gate present"
