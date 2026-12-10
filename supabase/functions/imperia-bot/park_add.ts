@@ -32,6 +32,23 @@ export function phoneKey(phone: string): string {
   return d.length >= 10 ? d.slice(-10) : "";
 }
 
+/** Адрес для Fleet. Короче 5 символов Яндекс не принимает как адрес. */
+export function normalizeFleetAddress(raw: string | null | undefined): string | null {
+  const address = String(raw || "").replace(/\s+/g, " ").trim();
+  if (address.length < 5) return null;
+  return address;
+}
+
+/** Метка в начале idempotency-токена, чтобы повтор с адресом не совпал с 400 без адреса. */
+function addressIdempotencyMark(address: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < address.length; i++) {
+    h ^= address.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(36);
+}
+
 export function splitFio(raw: string): { last_name: string; first_name: string; middle_name: string | null } {
   const parts = raw.trim().split(/\s+/).filter(Boolean);
   if (parts.length === 0) return { last_name: "Водитель", first_name: "Новый", middle_name: null };
@@ -248,7 +265,11 @@ export type CreateDriverInput = {
   /** Телефон для «Мой налог» (самозанятый); по умолчанию = phone */
   selfemployedPhone?: string;
   taxSystem?: TaxSystem;
-  /** Адрес регистрации (обязателен для ИП) */
+  /**
+   * Адрес регистрации или пребывания.
+   * Fleet требует его у всех типов занятости: уходит в
+   * `person.contact_info.address` и `person.id_doc.address`.
+   */
   idDocAddress?: string;
   /** НДС для УСН/УСНП: true/false */
   valueAddedTax?: boolean;
@@ -283,9 +304,12 @@ export async function createDriverInPark(
     console.error("work rule by percent fallback:", parkPercent, e);
     workRuleId = await resolveDefaultWorkRuleId(p);
   }
+  const address = normalizeFleetAddress(input.idDocAddress);
+  if (!address) throw new Error("Нужен адрес регистрации или пребывания");
   const hire = new Date().toISOString().slice(0, 10);
   const country = input.licenseCountry.toLowerCase().slice(0, 3);
-  const idem = `imnew${input.telegramId}${phoneKey(phone)}${input.licenseNumber}${input.employmentType}`
+  // Префикс с хешем адреса: прошлый POST без адреса уже мог занять токен `imnew…`.
+  const idem = `ima${addressIdempotencyMark(address)}${input.telegramId}${phoneKey(phone)}`
     .replace(/[^a-zA-Z0-9]/g, "")
     .slice(0, 32);
 
@@ -296,7 +320,6 @@ export async function createDriverInPark(
     employment = { type: "selfemployed", phone: taxPhone };
   } else if (input.employmentType === "individual_entrepreneur") {
     if (!input.taxSystem) throw new Error("Укажите систему налогообложения ИП");
-    if (!input.idDocAddress?.trim()) throw new Error("Для ИП нужен адрес регистрации");
     employment = { type: "individual_entrepreneur", tax_system: input.taxSystem };
   } else {
     employment = { type: "park_employee" };
@@ -308,18 +331,16 @@ export async function createDriverInPark(
       first_name: fio.first_name,
       ...(fio.middle_name ? { middle_name: fio.middle_name } : {}),
     },
-    contact_info: { phone },
+    contact_info: { phone, address },
     driver_license: {
       country,
       number: input.licenseNumber.replace(/\s/g, ""),
       issue_date: input.licenseIssue,
       expiry_date: input.licenseExpiry,
     },
+    id_doc: { address },
   };
   if (input.inn) person.tax_identification_number = String(input.inn).replace(/\D/g, "");
-  if (input.employmentType === "individual_entrepreneur") {
-    person.id_doc = { address: String(input.idDocAddress).trim() };
-  }
   if (
     input.employmentType === "individual_entrepreneur" &&
     (input.taxSystem === "USN" || input.taxSystem === "USNP") &&

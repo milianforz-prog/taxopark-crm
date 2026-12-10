@@ -1092,7 +1092,9 @@ export async function staffAppCard(
     formatDriverCatalogClass(row),
     row.selfemployed_phone ? `Мой налог: ${esc(row.selfemployed_phone)}` : "",
     row.tax_system ? `Налогообложение: ${esc(row.tax_system)}` : "",
-    row.id_doc_address ? `Адрес ИП: ${esc(row.id_doc_address)}` : "",
+    row.id_doc_address
+      ? `Адрес: ${esc(row.id_doc_address)}`
+      : (row.status === "pending" ? "Адрес: <b>нет</b> — бот спросит перед отправкой в Fleet" : ""),
     row.value_added_tax != null ? `НДС: ${row.value_added_tax ? "да" : "нет"}` : "",
     `ВУ: ${esc(row.license_number)} · ${esc(row.license_country)}`,
     `ВУ даты: ${esc(row.license_issue)} — ${esc(row.license_expiry)}`,
