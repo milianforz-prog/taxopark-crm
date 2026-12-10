@@ -53,6 +53,10 @@ export const APPROVAL_CONFIRM_PRICING_TEXT =
 export const APPROVAL_CONFIRM_GENERIC_TEXT =
   "Запрос согласован. Диспетчер уже выполняет.";
 
+/** Safe text when Automation tries to claim ops before staff ✅. */
+export const APPROVAL_PENDING_SAFE_REPLY =
+  "Передали ваш запрос на согласование сотруднику. Как только подтвердят — выполним и напишем сюда.";
+
 const esc = (s: unknown) =>
   String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const fmt = (iso: string) =>
@@ -79,19 +83,61 @@ export function classifyDriverRequest(body: string): ApprovalKind[] {
 
   if (
     /(выключ\w*|отключ\w*|заверш\w*|законч\w*|снять|стоп)\s*\w*\s*смен/i.test(t) ||
-    /смен\w*\s*(выключ|отключ|заверш|стоп)/i.test(t)
+    /смен\w*\s*(выключ|отключ|заверш|стоп)/i.test(t) ||
+    /отключ(и|ите|у|айте)\s*(мне\s*)?(пожалуйста\s*)?смен/i.test(t)
   ) {
     kinds.push("shift_off");
   }
 
   if (
-    /цен[аыуе]|тариф|списан|спиш|верн(ите|уть|ите)|возврат|refund|переплат|комфорт|comfort|класс|категори|комисси|баланс|долг|списан/i
+    /цен[аыуе]|тариф|списан|спиш|верн(ите|уть|ите)|возврат|refund|переплат|комфорт|comfort|класс|категори|комисси|баланс|долг|списан|эконом|econom/i
       .test(t)
   ) {
     kinds.push("pricing");
   }
 
   return [...new Set(kinds)];
+}
+
+/** Any gated kind → do NOT wake Automation on inbound (only after staff ✅). */
+export function shouldDeferAgentWake(kinds: ApprovalKind[]): boolean {
+  return kinds.length > 0;
+}
+
+/** After Confirm, wake Automation only when pricing/class/money still needs agent ops. */
+export function shouldWakeAgentAfterConfirm(kinds: ApprovalKind[]): boolean {
+  return kinds.includes("pricing");
+}
+
+/**
+ * TP-109: detect Automation claiming shift-off / refund / class change
+ * before staff Confirm (e.g. «Смену отключаю…»).
+ */
+export function textClaimsPrematureOps(text: string): boolean {
+  const t = text.toLowerCase().replace(/ё/g, "е");
+  if (
+    /(отключаю|выключаю|отключил|выключил|завершаю|закончил|гашу|погасил)\w*\s*.{0,24}смен/i
+      .test(t) ||
+    /смен\w*\s*(отключаю|выключаю|отключил|выключил|завершаю|уже\s*отключ)/i.test(t) ||
+    /смен[ауы]?\s*(отключена|выключена|завершена)/i.test(t)
+  ) {
+    return true;
+  }
+  if (
+    /(вернул|возвращаю|возвращ|сделал\s*возврат|refund|списал|списываю|начисл|удержал)\w*/i
+      .test(t)
+  ) {
+    return true;
+  }
+  if (
+    /(поставил|ставлю|сменил|меняю|исправил|поменял|перевёл|перевел|сделал)\w*.{0,40}(comfort|комфорт|класс|тариф|econom|эконом|категори)/i
+      .test(t) ||
+    /(comfort\+|комфорт\+|comfort\s*\+|комфорт\s*\+)\w*.{0,20}(постав|смен|исправ|сделал|готов)/i
+      .test(t)
+  ) {
+    return true;
+  }
+  return false;
 }
 
 export function kindsLabel(kinds: ApprovalKind[]): string {
@@ -348,10 +394,11 @@ export async function staffApprovalCard(
 export function approvalContextSuffix(approval: ApprovalRow): string {
   const kinds = approval.kinds.join(",");
   return (
-    ` TP-108 approval_required=true approval_id=${approval.id} kinds=${kinds}. ` +
-    `Можно ответить текстом через dispatch_reply. ` +
-    `Деньги/возвраты/смену/класс/Fleet ops НЕ выполнять, пока status!=confirmed. ` +
-    `После staff Confirm придёт event=staff_approval_confirmed — тогда можно исполнять.`
+    ` TP-108/TP-109 approval_required=true execute_allowed=false approval_id=${approval.id} kinds=${kinds}. ` +
+    `ТОЛЬКО этот message_id / driver_telegram_id из payload — чужих водителей не трогать. ` +
+    `НЕ пиши «отключаю/вернул/поставил класс». НЕ заканчивай смену, НЕ делай возврат/списание, ` +
+    `НЕ меняй класс/тариф/Fleet, пока status=confirmed ИЛИ event=staff_approval_confirmed. ` +
+    `Текстом можно только «передали на согласование».`
   );
 }
 
@@ -394,11 +441,12 @@ export async function notifyApprovalConfirmedWebhook(
     who,
     execute_allowed: true,
     context:
-      `TP-108 MAIN: staff ПОДТВЕРДИЛ запрос. approval_id=${approval.id}; kinds=${kinds}; ` +
+      `TP-108/TP-109 MAIN: staff ПОДТВЕРДИЛ (✅) запрос. approval_id=${approval.id}; kinds=${kinds}; ` +
       `message_id=${approval.message_id}; driver_id=${approval.driver_id || "-"}; ` +
       `tg=${approval.driver_telegram_id}; text=${clipBody(body, 400).replace(/\s+/g, " ")}. ` +
-      `Можно выполнять ops (смена/класс/возврат) только MAIN, затем dispatch_reply с фактом. ` +
-      `Чужие парки / неоднозначные деньги — не трогай.`,
+      `execute_allowed=true ТОЛЬКО для этого driver_telegram_id / message_id. ` +
+      `shift_off Edge мог уже выполнить; pricing/класс/возврат — твоя зона MAIN. ` +
+      `Потом dispatch_reply с фактом. Чужие водители / парки / неоднозначные деньги — не трогай.`,
   };
   try {
     const headers: Record<string, string> = {

@@ -64,18 +64,22 @@ import {
   type ReportPeriod,
 } from "./reports_xlsx.ts";
 import {
-  approvalContextSuffix,
+  APPROVAL_PENDING_SAFE_REPLY,
   APPROVAL_REJECT_DRIVER_TEXT,
   classifyDriverRequest,
   decideApproval,
   driverConfirmText,
   getApproval,
+  getApprovalByMessageId,
   insertApproval,
   notifyApprovalConfirmedWebhook,
+  shouldDeferAgentWake,
+  shouldWakeAgentAfterConfirm,
   staffApprovalCard,
   staffApprovalNotifyKb,
   staffApprovalNotifyText,
   staffApprovalsPage,
+  textClaimsPrematureOps,
   type ApprovalKind,
   type ApprovalRow,
 } from "./approvals.ts";
@@ -2202,35 +2206,33 @@ async function notifyStaffDriverMessage(row: {
     try { await updateMessageNotifyId(sb, row.id, firstNotifyId); } catch { /* ignore */ }
   }
   // TP-102: wake Cursor Automation / Slack / ntfy (optional; kill-switch in settings).
-  // TP-108: if approval pending → reply ok, execute_allowed=false until Confirm.
-  try {
-    await notifyAgentWebhook(sb, {
-      id: row.id,
-      thread_key: row.thread_key,
-      direction: "in",
-      body: row.body,
-      driver_telegram_id: row.driver_telegram_id,
-      driver_id: row.driver_id ?? null,
-      application_id: row.application_id ?? null,
-      staff_id: row.staff_id ?? null,
-      staff_telegram_id: row.staff_telegram_id ?? null,
-      reply_to_id: row.reply_to_id ?? null,
-      driver_tg_message_id: row.driver_tg_message_id ?? null,
-      staff_notify_tg_message_id: row.staff_notify_tg_message_id ?? null,
-      answered_at: row.answered_at ?? null,
-      answered_by: row.answered_by ?? null,
-      agent_notified_at: row.agent_notified_at ?? null,
-      created_at: row.created_at || new Date().toISOString(),
-    }, who, approval
-      ? {
-        approvalRequired: true,
-        approvalId: approval.id,
-        approvalKinds: approval.kinds,
-        contextSuffix: approvalContextSuffix(approval),
-      }
-      : undefined);
-  } catch (e) {
-    console.error("notify agent webhook:", e);
+  // TP-109: shift_off / pricing / contact → НЕ будить Automation на inbound.
+  // First-ack + staff ⏳ Согласования; wake только после ✅ (staff_approval_confirmed),
+  // и то преимущественно для pricing (класс/возврат). Edge сам гасит смену на Confirm.
+  const deferAgent = approval ? shouldDeferAgentWake(approval.kinds) : false;
+  if (!deferAgent) {
+    try {
+      await notifyAgentWebhook(sb, {
+        id: row.id,
+        thread_key: row.thread_key,
+        direction: "in",
+        body: row.body,
+        driver_telegram_id: row.driver_telegram_id,
+        driver_id: row.driver_id ?? null,
+        application_id: row.application_id ?? null,
+        staff_id: row.staff_id ?? null,
+        staff_telegram_id: row.staff_telegram_id ?? null,
+        reply_to_id: row.reply_to_id ?? null,
+        driver_tg_message_id: row.driver_tg_message_id ?? null,
+        staff_notify_tg_message_id: row.staff_notify_tg_message_id ?? null,
+        answered_at: row.answered_at ?? null,
+        answered_by: row.answered_by ?? null,
+        agent_notified_at: row.agent_notified_at ?? null,
+        created_at: row.created_at || new Date().toISOString(),
+      }, who, undefined);
+    } catch (e) {
+      console.error("notify agent webhook:", e);
+    }
   }
   // TP-106: immediate first-ack as «от диспетчера» (does NOT mark answered).
   // Ordinary chat and approval-gated requests both get auto-ack.
@@ -3665,21 +3667,24 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
     } catch (e) {
       console.error("approval confirm driver reply:", e);
     }
-    // Wake Automation for pricing/class ops (and any leftover work).
-    try {
-      const who = await messagePartyLabel({
-        driver_telegram_id: pending.driver_telegram_id,
-        driver_id: pending.driver_id,
-        application_id: pending.application_id,
-      });
-      await notifyApprovalConfirmedWebhook(
-        sb,
-        decided,
-        who,
-        msgRow?.body || pending.body_preview,
-      );
-    } catch (e) {
-      console.error("approval confirmed webhook:", e);
+    // TP-109: wake Automation after ✅ only when pricing/class/money still needs agent.
+    // shift_off / contact Edge уже закрыл текстом (+ смена на Confirm).
+    if (shouldWakeAgentAfterConfirm(kinds)) {
+      try {
+        const who = await messagePartyLabel({
+          driver_telegram_id: pending.driver_telegram_id,
+          driver_id: pending.driver_id,
+          application_id: pending.application_id,
+        });
+        await notifyApprovalConfirmedWebhook(
+          sb,
+          decided,
+          who,
+          msgRow?.body || pending.body_preview,
+        );
+      } catch (e) {
+        console.error("approval confirmed webhook:", e);
+      }
     }
     const [text, kb] = await staffApprovalCard(sb, approvalId);
     return edit(chat, msgId, `✅ <b>Подтверждено</b>\n\n${text}`, kb);
@@ -5516,7 +5521,7 @@ async function processDispatchReply(
   body: Record<string, unknown>,
 ) {
   const messageId = String(body.message_id || url.searchParams.get("message_id") || "");
-  const text = clipBody(String(body.text || body.body || url.searchParams.get("text") || ""));
+  let text = clipBody(String(body.text || body.body || url.searchParams.get("text") || ""));
   if (!messageId) throw new Error("message_id required");
   if (text.length < 1) throw new Error("text required");
 
@@ -5528,6 +5533,64 @@ async function processDispatchReply(
   const targetTg = Number(prev.driver_telegram_id);
   if (!Number.isFinite(targetTg) || targetTg <= 0) {
     throw new Error("no driver telegram_id");
+  }
+  // TP-109: Automation may only address the driver of this message_id.
+  if (body.driver_telegram_id != null && body.driver_telegram_id !== "") {
+    const claimed = Number(body.driver_telegram_id);
+    if (Number.isFinite(claimed) && claimed !== targetTg) {
+      throw new Error(
+        "driver_telegram_id mismatch: reply only to message_id's driver",
+      );
+    }
+  }
+  if (body.driver_id != null && body.driver_id !== "" && prev.driver_id) {
+    if (String(body.driver_id) !== String(prev.driver_id)) {
+      throw new Error("driver_id mismatch: reply only to message_id's driver");
+    }
+  }
+
+  // TP-109 hard gate: pending approval → never claim shift_off / refund / class.
+  let rewrittenForApprovalGate = false;
+  let approvalGate: {
+    approval_id: string;
+    status: string;
+    kinds: ApprovalKind[];
+  } | null = null;
+  try {
+    const approval = await getApprovalByMessageId(sb, replyAnchorMessageId(prev));
+    if (approval) {
+      approvalGate = {
+        approval_id: approval.id,
+        status: approval.status,
+        kinds: approval.kinds,
+      };
+      if (approval.status === "pending" && textClaimsPrematureOps(text)) {
+        text = APPROVAL_PENDING_SAFE_REPLY;
+        rewrittenForApprovalGate = true;
+      }
+      if (
+        approval.status !== "confirmed" &&
+        shouldDeferAgentWake(approval.kinds) &&
+        textClaimsPrematureOps(text)
+      ) {
+        text = APPROVAL_PENDING_SAFE_REPLY;
+        rewrittenForApprovalGate = true;
+      }
+    } else {
+      // No row yet, but inbound itself looks gated — still block premature claims.
+      const kinds = classifyDriverRequest(prev.body || "");
+      if (shouldDeferAgentWake(kinds) && textClaimsPrematureOps(text)) {
+        text = APPROVAL_PENDING_SAFE_REPLY;
+        rewrittenForApprovalGate = true;
+        approvalGate = {
+          approval_id: "",
+          status: "pending",
+          kinds,
+        };
+      }
+    }
+  } catch (e) {
+    console.error("dispatch_reply approval gate:", e);
   }
 
   const replyToId = prev.direction === "in" ? prev.id : (prev.reply_to_id || prev.id);
@@ -5570,9 +5633,22 @@ async function processDispatchReply(
     thread_key: prev.thread_key,
     driver_telegram_id: targetTg,
     marked_answered: marked,
+    rewritten_for_approval_gate: rewrittenForApprovalGate || undefined,
+    approval: approvalGate || undefined,
+    execute_allowed: approvalGate
+      ? approvalGate.status === "confirmed"
+      : true,
     // Guardrail reminder for agents consuming the API.
-    guardrails: "MAIN only; no auto money/Fleet destructive without human when ambiguous",
+    guardrails:
+      "MAIN only; scope=message_id driver only; " +
+      "shift_off/pricing/class/refund ONLY after i2_staff_approvals status=confirmed",
   };
+}
+
+/** Anchor inbound UUID for approval lookup (reply may be tied to out-row). */
+function replyAnchorMessageId(prev: { id: string; direction: string; reply_to_id?: string | null }): string {
+  if (prev.direction === "in") return prev.id;
+  return prev.reply_to_id || prev.id;
 }
 
 async function processDispatchMark(

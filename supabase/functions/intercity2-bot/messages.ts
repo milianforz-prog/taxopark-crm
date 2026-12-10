@@ -639,14 +639,18 @@ export function buildAgentNotifyPayload(
     `(или env INTERCITY2_BOT_FN_URL); secret=intercity2_billing_secret ` +
     `(или INTERCITY2_BILLING_SECRET / webhook secret). ` +
     `Edge мог уже отправить first-ack — всё равно дай полный ответ. `;
+  context +=
+    `SCOPE: только driver_telegram_id=${row.driver_telegram_id} / message_id=${row.id} — чужих водителей НЕ трогать. `;
   if (approvalRequired) {
     context +=
-      `TP-108: approval_required=true — текстовый ответ ок, ` +
-      `но деньги/смену/класс/Fleet ops НЕ выполнять до staff Confirm. `;
+      `TP-108/TP-109: approval_required=true execute_allowed=false — ` +
+      `можно «передали на согласование», но НИКОГДА не пиши «отключаю/вернул/поставил класс», ` +
+      `НЕ заканчивай смену, НЕ возврат/списание, НЕ меняй класс/тариф/Fleet до staff ✅ ` +
+      `(event=staff_approval_confirmed / status=confirmed). `;
   } else {
     context +=
-      `Ясный Comfort→Comfort+: поправь Fleet MAIN, потом ответь. ` +
-      `Деньги/увольнения без ясности — не трогай, эскалируй Алексею после ответа.`;
+      `Ясный Comfort→Comfort+ только если это НЕ запрос на согласование: поправь Fleet MAIN, потом ответь. ` +
+      `Деньги/увольнения/смена без ясности и без Confirm — не трогай, эскалируй Алексею после ответа.`;
   }
   if (opts?.contextSuffix) context += opts.contextSuffix;
   return {
