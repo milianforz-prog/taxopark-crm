@@ -168,6 +168,7 @@ type FleetCar = {
   brand: string | null;
   model: string | null;
   number: string | null;
+  year?: number | null;
   category: string[];
   status?: string | null;
 };
@@ -575,11 +576,16 @@ function carLabel(car: FleetCar): string {
 function normalizeCar(raw: Record<string, unknown> | null | undefined): FleetCar | null {
   if (!raw?.id) return null;
   const cats = raw.category ?? raw.categories;
+  const yearRaw = raw.year;
+  const year = typeof yearRaw === "number"
+    ? yearRaw
+    : (yearRaw != null && String(yearRaw).match(/^(19|20)\d{2}$/) ? Number(yearRaw) : null);
   return {
     id: String(raw.id),
     brand: raw.brand ? String(raw.brand) : null,
     model: raw.model ? String(raw.model) : null,
     number: raw.number ? String(raw.number) : null,
+    year,
     category: Array.isArray(cats) ? cats.map(String) : [],
     status: raw.status ? String(raw.status) : null,
   };
@@ -590,7 +596,7 @@ async function driverBoundCar(p: Park, driverId: string): Promise<FleetCar | nul
     const resp = await fleet(p, "/v1/parks/driver-profiles/list", {
       query: { park: { id: p.fleet_park_id, driver_profile: { id: [driverId] } } },
       fields: {
-        car: ["id", "brand", "model", "number", "category", "status"],
+        car: ["id", "brand", "model", "number", "year", "category", "status"],
         driver_profile: ["id"],
       },
       limit: 1,
@@ -607,7 +613,7 @@ async function findCarsByPlate(p: Park, plate: string): Promise<FleetCar[]> {
   if (text.length < 3) return [];
   const resp = await fleet(p, "/v1/parks/cars/list", {
     query: { park: { id: p.fleet_park_id }, text },
-    fields: { car: ["id", "brand", "model", "number", "category", "status"] },
+    fields: { car: ["id", "brand", "model", "number", "year", "category", "status"] },
     limit: 12,
   });
   return (resp.cars || []).map((c: Record<string, unknown>) => normalizeCar(c)).filter(Boolean) as FleetCar[];
@@ -616,7 +622,7 @@ async function findCarsByPlate(p: Park, plate: string): Promise<FleetCar[]> {
 async function getCarById(p: Park, carId: string): Promise<FleetCar | null> {
   const resp = await fleet(p, "/v1/parks/cars/list", {
     query: { park: { id: p.fleet_park_id, car: { id: [carId] } } },
-    fields: { car: ["id", "brand", "model", "number", "category", "status"] },
+    fields: { car: ["id", "brand", "model", "number", "year", "category", "status"] },
     limit: 1,
   });
   return normalizeCar(resp.cars?.[0]);
@@ -679,7 +685,7 @@ async function plateSearchResultsKb(
 ): Promise<[string, Btn[][]]> {
   const kb: Btn[][] = cars.map((c) => {
     const offerClass = resolveClassFromCar(
-      c.brand, c.model, undefined, undefined, carLabel(c),
+      c.brand, c.model, undefined, undefined, carLabel(c), c.year,
     ).carClass;
     const label = offerClass ? CAR_CLASS_LABEL[offerClass] : "?";
     return [btn(`${carLabel(c).slice(0, 48)} · ${label}`, `${selectPrefix}|${c.id}`)];
@@ -698,6 +704,7 @@ async function addCarConfirmScreen(car: FleetCar): Promise<[string, Btn[][]] | {
     undefined,
     undefined,
     carLabel(car),
+    car.year,
   );
   if (!resolved.carClass) {
     return {
@@ -856,8 +863,8 @@ async function resolveShiftOffer(p: Park, driverId: string, driver?: Driver | nu
 }
 
 /**
- * Класс смены: 1) залоченный catalog у водителя, 2) каталог по марке/модели авто.
- * Fleet category не используется.
+ * Класс смены: каталог brand+model+year (K5/Camry 2021→comfort; ≤2021 never Comfort+ unless Mercedes).
+ * Fleet category не используется. Год из Fleet поправляет устаревший catalog lock.
  */
 async function resolveShiftOfferForCar(
   car: FleetCar,
@@ -865,6 +872,33 @@ async function resolveShiftOfferForCar(
 ): Promise<{
   carClass: CarClass | null; price: number | null; label: string; car: FleetCar; source: string | null;
 }> {
+  const resolved = resolveClassFromCar(
+    car.brand,
+    car.model,
+    undefined,
+    undefined,
+    [car.brand, car.model].filter(Boolean).join(" "),
+    car.year,
+  );
+  if (resolved.carClass) {
+    if (driver && driver.car_class !== resolved.carClass) {
+      await persistCatalogClass(driver.id, {
+        carClass: resolved.carClass,
+        brand: resolved.row?.brand || car.brand,
+        model: resolved.row?.model || car.model,
+        car: [car.brand, car.model].filter(Boolean).join(" ") || null,
+        carNumber: car.number,
+      });
+    }
+    const price = await classShiftPrice(resolved.carClass);
+    return {
+      carClass: resolved.carClass,
+      price,
+      label: CAR_CLASS_LABEL[resolved.carClass],
+      car,
+      source: resolved.source,
+    };
+  }
   if (driver && isCatalogLocked(driver)) {
     const carClass = driver.car_class as CarClass;
     const price = await classShiftPrice(carClass);
@@ -876,24 +910,7 @@ async function resolveShiftOfferForCar(
       source: "catalog",
     };
   }
-  const resolved = resolveClassFromCar(
-    car.brand,
-    car.model,
-    undefined,
-    undefined,
-    [car.brand, car.model].filter(Boolean).join(" "),
-  );
-  if (!resolved.carClass) {
-    return { carClass: null, price: null, label: "класс авто не определён", car, source: null };
-  }
-  const price = await classShiftPrice(resolved.carClass);
-  return {
-    carClass: resolved.carClass,
-    price,
-    label: CAR_CLASS_LABEL[resolved.carClass],
-    car,
-    source: resolved.source,
-  };
+  return { carClass: null, price: null, label: "класс авто не определён", car, source: null };
 }
 
 /** Починить незалоченные/fleet классы из каталога (Kia Rio → econom). Catalog lock не трогаем. */
@@ -959,8 +976,9 @@ async function persistCatalogClass(
 }
 
 /**
- * Класс кабинета: залоченный catalog в CRM — источник истины.
+ * Класс кабинета: каталог brand+model+year.
  * Fleet category никогда не пишет car_class. Sync тоже не трогает.
+ * Год из Fleet уточняет класс (K5/Camry 2021 → comfort; ≤2021 never Comfort+ unless Mercedes).
  */
 async function resolveDriverDisplayClass(
   p: Park,
@@ -973,7 +991,20 @@ async function resolveDriverDisplayClass(
 }> {
   const bound = await driverBoundCar(p, d.id).catch(() => null);
 
-  // 1) Уже назначен каталогом (регистрация) — не даём Fleet/sync перебить
+  // 1) Привязанное авто + год из Fleet → каталог (может поправить устаревший lock)
+  if (bound) {
+    const offer = await resolveShiftOfferForCar(bound, d);
+    if (offer.carClass) {
+      return {
+        carClass: offer.carClass,
+        label: offer.label,
+        car: bound,
+        source: "catalog",
+      };
+    }
+  }
+
+  // 2) Уже назначен каталогом без года/авто — оставляем lock
   if (isCatalogLocked(d)) {
     return {
       carClass: d.car_class as CarClass,
@@ -983,25 +1014,7 @@ async function resolveDriverDisplayClass(
     };
   }
 
-  // 2) Иначе пробуем каталог по привязанному авто / CRM полям и ЛОЧИМ
-  if (bound) {
-    const offer = await resolveShiftOfferForCar(bound);
-    if (offer.carClass) {
-      await persistCatalogClass(d.id, {
-        carClass: offer.carClass,
-        brand: bound.brand,
-        model: bound.model,
-        car: [bound.brand, bound.model].filter(Boolean).join(" ") || null,
-        carNumber: bound.number,
-      });
-      return {
-        carClass: offer.carClass,
-        label: offer.label,
-        car: bound,
-        source: "catalog",
-      };
-    }
-  }
+  // 3) CRM brand/model без года
   const fromCrm = resolveClassFromCar(
     d.car_brand,
     d.car_model,
@@ -4677,7 +4690,7 @@ async function onCallback(cq: any) {
       ]);
     }
     const resolved = resolveClassFromCar(
-      car.brand, car.model, undefined, undefined, carLabel(car),
+      car.brand, car.model, undefined, undefined, carLabel(car), car.year,
     );
     await setDialog(cq.from.id, "add_car_confirm", {
       car_id: car.id,
