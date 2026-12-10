@@ -68,6 +68,7 @@ import {
   canAffordShiftCharge,
   createDriverInPark,
   ensureShiftBalanceLimit,
+  findInFleetByLicense,
   findInParkByPhone,
   isBelowShiftBalanceFloor,
   listWorkRules,
@@ -78,6 +79,7 @@ import {
   SHIFT_OFF_PARK_PERCENT,
   SHIFT_ON_PARK_PERCENT,
   toFleetPhone,
+  upsertCrmDriverFromFleet,
   type EmploymentType,
   type TaxSystem,
 } from "./park_add.ts";
@@ -3074,7 +3076,7 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
         : "spb";
       // Все новые водители — 3% (смена потом поднимает до 6%).
       const parkPercent = NEW_DRIVER_PARK_PERCENT;
-      const { driverId } = await createDriverInPark(sb, p, {
+      const createInput = {
         phone: String(app.yandex_phone),
         fullName: String(app.full_name),
         licenseNumber: String(app.license_number),
@@ -3092,8 +3094,45 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
         carBrand: app.car_brand ? String(app.car_brand) : undefined,
         carModel: app.car_model ? String(app.car_model) : undefined,
         carClass: app.car_class ? String(app.car_class) : undefined,
-        carClassSource: app.car_class ? "catalog" : undefined,
-      });
+        carClassSource: (app.car_class ? "catalog" : undefined) as "catalog" | undefined,
+      };
+      let driverId = "";
+      let linkNote = "";
+      try {
+        ({ driverId } = await createDriverInPark(sb, p, createInput));
+      } catch (createErr) {
+        const errText = String(createErr);
+        const emp = createInput.employmentType;
+        // СМЗ без регистрации в «Мой налог» / адрес — fallback на штатного.
+        const seFallback = emp === "selfemployed" &&
+          /missing_required_field_address|taxpayer_unregistred|taxpayer_unregistered/i.test(errText);
+        if (seFallback) {
+          console.warn("approve SE→park_employee fallback:", errText.slice(0, 200));
+          ({ driverId } = await createDriverInPark(sb, p, {
+            ...createInput,
+            employmentType: "park_employee",
+            selfemployedPhone: undefined,
+          }));
+          linkNote = " (СМЗ недоступен → штатный)";
+        } else if (/duplicate_driver_license/i.test(errText)) {
+          const existing = await findInFleetByLicense(p, createInput.licenseNumber);
+          if (!existing?.driverId) throw createErr;
+          driverId = existing.driverId;
+          await upsertCrmDriverFromFleet(sb, p, driverId, {
+            fullName: createInput.fullName,
+            phone: createInput.phone,
+            city,
+            parkPercent,
+            carBrand: createInput.carBrand || null,
+            carModel: createInput.carModel || null,
+            carClass: createInput.carClass || null,
+          });
+          linkNote = " (уже был в Fleet → привязали)";
+          console.warn("approve link existing by license:", driverId, existing.workStatus);
+        } else {
+          throw createErr;
+        }
+      }
       await sb.from("i2_park_applications").update({
         status: "approved",
         driver_id: driverId,
@@ -3137,7 +3176,7 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
       // finishParkAdd sends to driver chat; also confirm to staff
       const [text, kb] = await staffAppsPage(sb, 0);
       return edit(chat, msgId,
-        `✅ <b>${esc(app.full_name)}</b> добавлен в парк.${feeLine}\n\n` + text, kb);
+        `✅ <b>${esc(app.full_name)}</b> добавлен в парк${esc(linkNote)}.${feeLine}\n\n` + text, kb);
     } catch (e) {
       console.error("approve app:", e);
       return send(chat, `❌ Не удалось добавить в Fleet: ${esc(String(e).slice(0, 280))}`);
