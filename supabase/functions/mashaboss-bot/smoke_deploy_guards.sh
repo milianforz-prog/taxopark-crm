@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Guards before deploy of mashaboss-bot only.
+# Keeps billing auth, continuous 6-day charges, staff card, referrals,
+# K5/Camry/Octavia/Cerato/Solaris/minivan classes, and dispatch approvals.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+fail() { echo "FAIL: $*" >&2; exit 1; }
+
+need() {
+  local file="$1" needle="$2"
+  grep -aF -q -- "$needle" "$ROOT/$file" || fail "$file missing marker: $needle"
+}
+
+need index.ts 'dbBillingSecretOk'
+need index.ts 'taskSecretOk(secret) || await dbBillingSecretOk(secret)'
+need index.ts 'const MIN_DAYS = 6'
+need index.ts 'x-mb-secret'
+need index.ts 'task === "dispatch_reply"'
+need index.ts 'executeApprovedShiftOff'
+need index.ts 'classifyDriverRequest'
+need index.ts 'shouldDeferAgentWake'
+need index.ts 'sendDispatchFirstAck'
+need index.ts 'BTN_DISPATCH'
+need index.ts 'SAPC|'
+need index.ts 'APPROVAL_PENDING_SAFE_REPLY'
+need approvals.ts 'кафрот'
+need approvals.ts 'mb_staff_approvals'
+need approvals.ts 'staff_approval_confirmed'
+need approvals.ts 'execute_allowed: true'
+need approvals.ts 'Передали ваш запрос на согласование'
+need messages.ts 'mb_messages'
+need messages.ts 'Приняли ваше сообщение'
+need messages.ts 'MASHABOSS_DISPATCH_WEBHOOK_URL'
+need messages.ts 'MASHABOSS_DISPATCH_AGENT_NOTIFY'
+need messages.ts 'MASHABOSS_DISPATCH_AUTO_ACK'
+need messages.ts 'x-mb-secret'
+need staff.ts 'formatDriverCatalogClass'
+need staff.ts 'Смена бота'
+need staff.ts 'staffReferralPage'
+need staff.ts 'mb_referral_payouts'
+need staff.ts 'SAP|0'
+need staff.ts 'SMG|0'
+need staff.ts 'minivan: "Минивен"'
+need car_catalog.ts 'cerato'
+need car_catalog.ts 'camry'
+need car_catalog.ts 'solaris'
+
+need data/spb_classifier.ts '"model":"K5","classes":{"econom":2012,"comfort":2019,"comfort_plus":2022}'
+need data/spb_classifier.ts '"model":"Camry","classes":{"econom":2012,"comfort":2019,"comfort_plus":2022}'
+need data/spb_classifier.ts '"model":"Octavia","classes":{"econom":2017,"comfort":2020}'
+need data/spb_classifier.ts '"model":"Solaris","classes":{"econom":2014}'
+need data/spb_classifier.ts '"model":"HS","classes":{"econom":2012}'
+need data/spb_classifier.ts '"model":"Cerato","classes":{"econom":2004,"comfort":2021}'
+need data/spb_classifier.ts '"bot_classes":["econom","minivan","comfort","comfort_plus","business","premier","ultima"]'
+grep -aF -q "values ('minivan', 2200)" "$ROOT/../../migrations/021_mashaboss_minivan_cerato1.sql" \
+  || fail "minivan 2200 price migration missing"
+
+# parkWide owner referrals live on intercity2-bot, not on this mashaboss tip.
+# Fail only if a mashaboss file starts calling the i2 helper or drops referrals.
+if grep -R --include='*.ts' -n 'ownerUsesParkWideReferrals' "$ROOT" >/dev/null; then
+  echo "note: parkWide marker present, keep it"
+fi
+if grep -R --include='*.ts' -n 'intercity2' "$ROOT" >/dev/null; then
+  fail "mashaboss function references intercity2"
+fi
+
+echo "mashaboss smoke_deploy_guards: ok"
