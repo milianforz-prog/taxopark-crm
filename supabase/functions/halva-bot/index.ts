@@ -2060,6 +2060,19 @@ async function askPhone(chat: number) {
   await send(chat, text, { inline_keyboard: kb });
 }
 
+/** Экран /start ref_<code>, как у Интерсити 2, с именем «Халва». */
+async function sendReferralWelcome(chat: number, code: string) {
+  await send(chat,
+    `🎁 Вы открыли бота по приглашению (<code>${esc(code)}</code>).` +
+    `\nПосле регистрации и подтверждения сотрудником с баланса спишется <b>${CONNECT_FEE} ₽</b> за подключение.`);
+  await send(chat,
+    "👋 <b>Бот парка «Халва»</b>\n\n" +
+    "Выберите режим. Сотрудникам из whitelist достаточно /start (или отправить контакт).",
+    { remove_keyboard: true });
+  const [text, kb] = pathChoiceText("Водитель");
+  await send(chat, text, { inline_keyboard: kb });
+}
+
 async function beginNewDriver(chat: number, tgId: number) {
   const prev = await getDialog(tgId);
   const keep = referralFromPayload(prev?.payload);
@@ -2577,9 +2590,7 @@ async function onMessage(msg: any) {
       return;
     }
     if (refPayload.referral_code_used) {
-      await send(chat,
-        `🎁 Вы открыли бота по приглашению (<code>${esc(String(refPayload.referral_code_used))}</code>).` +
-        `\nПосле регистрации и подтверждения сотрудником с баланса спишется <b>${CONNECT_FEE} ₽</b> за подключение.`);
+      return sendReferralWelcome(chat, String(refPayload.referral_code_used));
     }
     return askPhone(chat);
   }
