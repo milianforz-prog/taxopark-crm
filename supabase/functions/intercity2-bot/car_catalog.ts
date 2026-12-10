@@ -340,7 +340,7 @@ export function resolveCatalogQuery(raw: string): CatalogModel | null {
 
 /**
  * Класс кабинета/смены: ТОЛЬКО каталог марка+модель (+ год, если есть).
- * Пример: Kia K5 2021 → comfort (comfort_plus только с 2022); Kia Rio → econom.
+ * Примеры: Kia K5 / Toyota Camry 2021 → comfort (comfort_plus с 2022); Kia Rio → econom.
  * Fleet category / max(business) НЕ используется — иначе перетирает эконом.
  */
 export function resolveClassFromCar(
