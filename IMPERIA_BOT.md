@@ -89,12 +89,11 @@ Cron (заголовок `x-imperia-secret`). URL функции уже запи
 | `imperia-shift-report-evening` | `0 18 * * *` | `shift_report` |
 | `imperia-referral-settle` | `*/15 * * * *` | `referral_settle` |
 | `imperia-morning-flat-2026-12-10` | `*/5 5 10 12 *` (08:00–08:55 МСК только 10.12.2026) | `morning_flat` |
-| `imperia-keep-flat-3-2026-12-10` | `*/5 5-20 10 12 *` (каждые 5 минут до конца 10.12.2026 МСК) | `keep_flat_3` |
 
 10 декабря 2026 в 08:00 МСК, только парк «Империя»: у кого условие «6% смена» или «8% смена», оно становится 3%. Затем 1500 ₽ списывается тем, у кого в итоге 3%, включая тех, у кого 3% уже было. Кто остался на 6% или 8%, не списывается. Уволенные не переключаются и не списываются. До 08:00 МСК и после 10:00 МСК этого дня функция выходит без Fleet и без записей. Повтор тика ту же 1500 ₽ второй раз не снимает. Секрет этого задания лежит в `imperia_morning_flat_secret` и не подставляется в остальные cron.
 
-Если в тот же день Яндекс снова ставит рабочему водителю 6% или 8%, `keep_flat_3` до конца 10.12.2026 МСК возвращает 3%. Новых списаний нет. Уволенных эта проверка не меняет.
+Повторная проверка, которая возвращала 6% и 8% на 3%, снята. Водитель сам включает смену в боте, и условие становится 6% или 8% по городу.
 
-Ручной вызов: `POST /functions/v1/imperia-bot?task=shift_billing` (также `vpn_billing`, `shift_report`, `referral_settle`, `import_active_shifts`, `morning_flat`, `keep_flat_3`) с заголовком `x-imperia-secret`.
+Ручной вызов: `POST /functions/v1/imperia-bot?task=shift_billing` (также `vpn_billing`, `shift_report`, `referral_settle`, `import_active_shifts`, `morning_flat`) с заголовком `x-imperia-secret`.
 
 Функция по желанию принимает env `IMPERIA_BILLING_SECRET` как ещё один секрет этих task. Он не обязателен: достаточно webhook secret из окружения функции или из `private.settings`. SMS и VPN-панель — те же имена env, что у `intercity2-bot` (`SMS_RU_*`, `VPN_*`), без отдельных значений в этом репозитории.

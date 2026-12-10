@@ -5297,17 +5297,8 @@ Deno.serve(async (req) => {
         });
       }
       if (task === "keep_flat_3") {
-        const clock = moscowClock();
-        if (clock.date !== MORNING_FLAT_DATE) {
-          await sb.rpc("imperia_unschedule_keep_flat_3");
-          return new Response(JSON.stringify({ ok: true, skipped: "date", date: clock.date }), {
-            headers: { "Content-Type": "application/json" },
-          });
-        }
-        const p = await park();
-        if (!p || !/импери/i.test(p.name || "")) return new Response("no park", { status: 500 });
-        const result = await processKeepFlat3(p);
-        return new Response(JSON.stringify({ ok: true, ...result }), {
+        // Водители сами включают смену: 6% или 8% по городу. Обратно на 3% не переводим.
+        return new Response(JSON.stringify({ ok: true, skipped: "stopped" }), {
           headers: { "Content-Type": "application/json" },
         });
       }
