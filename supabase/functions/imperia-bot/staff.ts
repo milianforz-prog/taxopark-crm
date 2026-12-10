@@ -1,5 +1,6 @@
 /** Кабинет сотрудника в боте «Империя» (без веб-CRM). */
 import type { SupabaseClient } from "jsr:@supabase/supabase-js@2";
+import { normalizePersonInn } from "./park_add.ts";
 
 export type Staff = {
   id: string;
@@ -1030,6 +1031,7 @@ export type ParkApplication = {
   referral_code_used?: string | null;
   start_payload?: string | null;
   driver_id?: string | null;
+  payload?: Record<string, unknown> | null;
 };
 
 export async function staffAppsPage(
@@ -1090,7 +1092,14 @@ export async function staffAppCard(
       ? `Авто: <b>${esc([row.car_brand, row.car_model].filter(Boolean).join(" "))}</b>`
       : "",
     formatDriverCatalogClass(row),
-    row.selfemployed_phone ? `Мой налог: ${esc(row.selfemployed_phone)}` : "",
+    row.employment_type === "selfemployed"
+      ? `Мой налог: телефон ${row.selfemployed_phone ? esc(row.selfemployed_phone) : "<b>нет</b>"}`
+      : (row.selfemployed_phone ? `Мой налог: ${esc(row.selfemployed_phone)}` : ""),
+    row.employment_type === "selfemployed"
+      ? (normalizePersonInn(row.payload && typeof row.payload.inn === "string" ? row.payload.inn : "")
+        ? `ИНН: <code>${esc(String(row.payload?.inn || ""))}</code>`
+        : "ИНН: <b>нет</b> — бот спросит 12 цифр, телефон в ИНН не отправит")
+      : "",
     row.tax_system ? `Налогообложение: ${esc(row.tax_system)}` : "",
     row.id_doc_address
       ? `Адрес: ${esc(row.id_doc_address)}`

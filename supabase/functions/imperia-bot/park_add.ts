@@ -49,6 +49,37 @@ function addressIdempotencyMark(address: string): string {
   return (h >>> 0).toString(36);
 }
 
+/** ИНН физлица: ровно 12 цифр и верные контрольные. Телефон (10–11 цифр) сюда не проходит. */
+export function normalizePersonInn(raw: string | null | undefined): string | null {
+  const digits = String(raw || "").replace(/\D/g, "");
+  if (digits.length !== 12) return null;
+  const n = digits.split("").map((ch) => Number(ch));
+  const mod = (coef: number[], len: number) => {
+    let sum = 0;
+    for (let i = 0; i < len; i++) sum += n[i] * coef[i];
+    return (sum % 11) % 10;
+  };
+  const ok11 = mod([7, 2, 4, 10, 3, 5, 9, 4, 6, 8], 10) === n[10];
+  const ok12 = mod([3, 7, 2, 4, 10, 3, 5, 9, 4, 6, 8], 11) === n[11];
+  return ok11 && ok12 ? digits : null;
+}
+
+/** Текст сотруднику вместо сырого JSON Fleet. */
+export function explainFleetCreateError(err: unknown, taxPhone: string | null): string {
+  const raw = String(err instanceof Error ? err.message : err);
+  if (/taxpayer_unregistered/i.test(raw)) {
+    const phone = taxPhone ? ` ${taxPhone}` : "";
+    return (
+      `Яндекс не нашёл самозанятого по телефону «Мой налог»${phone}. ` +
+      `Этот номер не стоит на учёте в «Мой налог». ` +
+      `Телефон в ИНН не отправлялся. ` +
+      `Нужен номер, на который оформлен «Мой налог», и ИНН из 12 цифр. ` +
+      `Если самозанятости нет — отклоните заявку, пусть водитель подаст её как штатный.`
+    );
+  }
+  return `Не удалось добавить в Fleet: ${raw.slice(0, 280)}`;
+}
+
 export function splitFio(raw: string): { last_name: string; first_name: string; middle_name: string | null } {
   const parts = raw.trim().split(/\s+/).filter(Boolean);
   if (parts.length === 0) return { last_name: "Водитель", first_name: "Новый", middle_name: null };
@@ -306,10 +337,18 @@ export async function createDriverInPark(
   }
   const address = normalizeFleetAddress(input.idDocAddress);
   if (!address) throw new Error("Нужен адрес регистрации или пребывания");
+  const innDigits = String(input.inn || "").replace(/\D/g, "");
+  const inn = normalizePersonInn(input.inn);
+  if (innDigits && !inn) {
+    throw new Error("ИНН должен быть 12 цифр физлица. Телефон в ИНН не отправляю.");
+  }
+  if (input.employmentType === "selfemployed" && !inn) {
+    throw new Error("Для самозанятого нужен ИНН из 12 цифр. Телефон «Мой налог» в ИНН не отправляю.");
+  }
   const hire = new Date().toISOString().slice(0, 10);
   const country = input.licenseCountry.toLowerCase().slice(0, 3);
-  // Префикс с хешем адреса: прошлый POST без адреса уже мог занять токен `imnew…`.
-  const idem = `ima${addressIdempotencyMark(address)}${input.telegramId}${phoneKey(phone)}`
+  // Хеш адреса и ИНН в начале: повтор не должен попасть в токен прошлого 400.
+  const idem = `imi${addressIdempotencyMark(`${inn || "noinn"}|${address}|${input.telegramId}`)}`
     .replace(/[^a-zA-Z0-9]/g, "")
     .slice(0, 32);
 
@@ -340,7 +379,7 @@ export async function createDriverInPark(
     },
     id_doc: { address },
   };
-  if (input.inn) person.tax_identification_number = String(input.inn).replace(/\D/g, "");
+  if (inn) person.tax_identification_number = inn;
   if (
     input.employmentType === "individual_entrepreneur" &&
     (input.taxSystem === "USN" || input.taxSystem === "USNP") &&

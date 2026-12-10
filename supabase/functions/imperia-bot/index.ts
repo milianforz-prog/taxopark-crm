@@ -69,8 +69,10 @@ import {
   canAffordShiftCharge,
   createDriverInPark,
   ensureShiftBalanceLimit,
+  explainFleetCreateError,
   findInParkByPhone,
   normalizeFleetAddress,
+  normalizePersonInn,
   isBelowShiftBalanceFloor,
   listWorkRules,
   NEW_DRIVER_PARK_PERCENT,
@@ -3043,8 +3045,10 @@ async function onMessage(msg: any) {
     if (step === "new_self_phone") {
       const fleet = toFleetPhone(phone);
       if (!fleet) return send(chat, "Не понял номер. Введите ещё раз или кнопкой контакта.");
-      await setDialog(tgId, "new_yandex_phone", { ...dialog!.payload, selfemployed_phone: fleet });
-      return askYandexPhone(chat);
+      await setDialog(tgId, "new_self_inn", { ...dialog!.payload, selfemployed_phone: fleet });
+      return send(chat,
+        "ИНН самозанятого: <b>12 цифр</b>.\nТелефон сюда не подходит — в ИНН его не отправлю.",
+        { remove_keyboard: true });
     }
 
     if (staffByPhone) {
@@ -3122,6 +3126,16 @@ async function onMessage(msg: any) {
       const fleet = toFleetPhone(String(msg.text));
       if (!fleet) return send(chat, "Введите телефон для «Мой налог», например <code>+79991234567</code>.");
       payload.selfemployed_phone = fleet;
+      await setDialog(tgId, "new_self_inn", payload);
+      return send(chat,
+        "ИНН самозанятого: <b>12 цифр</b>.\nТелефон сюда не подходит — в ИНН его не отправлю.");
+    }
+    if (dialog.step === "new_self_inn") {
+      const inn = normalizePersonInn(String(msg.text));
+      if (!inn) {
+        return send(chat, "Нужен ИНН физлица из <b>12 цифр</b>. Номер телефона не записываю.");
+      }
+      payload.inn = inn;
       await setDialog(tgId, "new_yandex_phone", payload);
       return askYandexPhone(chat);
     }
@@ -3243,6 +3257,56 @@ async function onMessage(msg: any) {
     await clearDialog(tgId);
     await send(chat, "Адрес сохранил, добавляю в парк…");
     return approveParkApplication(chat, 0, tgId, appId, pOk);
+  }
+  if (staff && dialog?.step === "staff_app_inn" && msg.text && !msg.text.startsWith("/")) {
+    const pOk = await park();
+    if (!pOk) {
+      await clearDialog(tgId);
+      return send(chat, "Парк недоступен.", staffKeyboard(!!linked));
+    }
+    const appId = String(dialog.payload.app_id || "");
+    if (!appId) {
+      await clearDialog(tgId);
+      return send(chat, "Сессия сброшена. Откройте заявку и нажмите «В парк» ещё раз.", staffKeyboard(!!linked));
+    }
+    const digits = String(msg.text).replace(/\D/g, "");
+    const inn = normalizePersonInn(String(msg.text));
+    if (digits.length === 12) {
+      if (!inn) {
+        return send(chat, "Контрольные цифры ИНН не сходятся. Телефон в ИНН не записываю. Пришлите ИНН из 12 цифр.");
+      }
+      const { data: row } = await sb.from("imperia_park_applications")
+        .select("payload").eq("id", appId).eq("status", "pending").maybeSingle();
+      if (!row) {
+        await clearDialog(tgId);
+        return send(chat, "Заявка уже обработана или не найдена.", staffKeyboard(!!linked));
+      }
+      const prev = row.payload && typeof row.payload === "object" ? row.payload as Record<string, unknown> : {};
+      const { error } = await sb.from("imperia_park_applications")
+        .update({ payload: { ...prev, inn } })
+        .eq("id", appId)
+        .eq("status", "pending");
+      if (error) {
+        return send(chat, `❌ Не сохранил ИНН: ${esc(error.message.slice(0, 160))}`);
+      }
+      await clearDialog(tgId);
+      await send(chat, "ИНН сохранил. Телефон в ИНН не подставлял, добавляю в парк…");
+      return approveParkApplication(chat, 0, tgId, appId, pOk);
+    }
+    if (digits.length === 10 || digits.length === 11) {
+      const phone = toFleetPhone(String(msg.text));
+      if (!phone) return send(chat, "Не понял номер. Нужен +7… или ИНН из 12 цифр.");
+      const { error } = await sb.from("imperia_park_applications")
+        .update({ selfemployed_phone: phone })
+        .eq("id", appId)
+        .eq("status", "pending");
+      if (error) return send(chat, `❌ Не сохранил телефон: ${esc(error.message.slice(0, 160))}`);
+      return send(chat,
+        `Телефон «Мой налог» заменил на <b>${esc(phone)}</b>.\n` +
+        "Это по-прежнему телефон, не ИНН. В Fleet не отправляю.\n" +
+        "Теперь пришлите <b>ИНН из 12 цифр</b>.");
+    }
+    return send(chat, "Нужен ИНН из 12 цифр или другой телефон «Мой налог» (+7…). Телефон в ИНН не записываю.");
   }
   if (staff && dialog?.step?.startsWith("staff_add") && msg.text && !msg.text.startsWith("/")) {
     const asOwner = dialog.step === "staff_add_owner";
@@ -3537,6 +3601,25 @@ async function approveParkApplication(
       "В анкете его нет, поэтому в Fleet ещё ничего не отправлял.\n" +
       "Напишите адрес одним сообщением — после этого добавлю заявку в парк.");
   }
+  const payloadInn = app.payload && typeof app.payload === "object"
+    ? (app.payload as Record<string, unknown>).inn
+    : "";
+  const inn = normalizePersonInn(payloadInn ? String(payloadInn) : "");
+  if (app.employment_type === "selfemployed" && !inn) {
+    await setDialog(staffTg, "staff_app_inn", { app_id: appId });
+    const taxPhone = app.selfemployed_phone ? String(app.selfemployed_phone) : "не указан";
+    const yandex = app.yandex_phone ? String(app.yandex_phone) : "";
+    const different = yandex && yandex !== taxPhone
+      ? `\nТелефон Яндекс Про другой: <b>${esc(yandex)}</b>.`
+      : "";
+    return send(chat,
+      `Самозанятый. В «Мой налог» записан <b>телефон</b> <b>${esc(taxPhone)}</b> — это не ИНН, в ИНН его не отправляю.` +
+      different +
+      `\n\nЯндекс проверяет этот телефон в «Мой налог». Если самозанятый на нём не стоит на учёте, ответ <b>taxpayer_unregistered</b>.` +
+      `\n\nВ Fleet ничего не отправляю, пока нет <b>ИНН из 12 цифр</b>.` +
+      `\nПришлите ИНН. Если телефон «Мой налог» неверный — сначала номер +7…, затем ИНН.` +
+      `\nЕсли самозанятости нет — отклоните заявку, пусть водитель подаст её как штатный.`);
+  }
   try {
     const city = (app.city === "msk" || app.city === "other" || app.city === "spb")
       ? app.city
@@ -3554,6 +3637,7 @@ async function approveParkApplication(
       employmentType: app.employment_type as EmploymentType,
       selfemployedPhone: app.selfemployed_phone ? String(app.selfemployed_phone) : undefined,
       taxSystem: app.tax_system as TaxSystem | undefined,
+      inn: inn || undefined,
       idDocAddress: address,
       valueAddedTax: typeof app.value_added_tax === "boolean" ? app.value_added_tax : undefined,
       city,
@@ -3609,7 +3693,13 @@ async function approveParkApplication(
     return send(chat, done, { inline_keyboard: kb });
   } catch (e) {
     console.error("approve app:", e);
-    return send(chat, `❌ Не удалось добавить в Fleet: ${esc(String(e).slice(0, 280))}`);
+    if (/taxpayer_unregistered/i.test(String(e))) {
+      await setDialog(staffTg, "staff_app_inn", { app_id: appId });
+    }
+    return send(chat, `❌ ${esc(explainFleetCreateError(
+      e,
+      app.selfemployed_phone ? String(app.selfemployed_phone) : null,
+    ))}`);
   }
 }
 
@@ -4265,8 +4355,8 @@ async function onCallback(cq: any) {
     if (emp === "selfemployed") {
       await setDialog(cq.from.id, "new_self_phone", payload);
       return send(chat,
-        "🧾 Самозанятый.\nВведите телефон для «Мой налог» (часто тот же, что в Яндекс Про),\n" +
-        "или отправьте контактом:",
+        "🧾 Самозанятый.\nВведите <b>телефон</b> из «Мой налог» (часто тот же, что в Яндекс Про).\n" +
+        "Следующим сообщением бот спросит ИНН из 12 цифр — телефон вместо ИНН не примет.",
         PHONE_KB);
     }
     if (emp === "individual_entrepreneur") {
