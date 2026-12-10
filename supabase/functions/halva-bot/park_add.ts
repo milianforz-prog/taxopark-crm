@@ -304,7 +304,8 @@ export async function createDriverInPark(
   }
   const hire = new Date().toISOString().slice(0, 10);
   const country = input.licenseCountry.toLowerCase().slice(0, 3);
-  const idem = `hvnew${input.telegramId}${phoneKey(phone)}${input.licenseNumber}${input.employmentType}`
+  // hvadr, not hvnew: Fleet caches a failed create on the old token (the 400 without address).
+  const idem = `hvadr${input.telegramId}${phoneKey(phone)}${input.licenseNumber}${input.employmentType}`
     .replace(/[^a-zA-Z0-9]/g, "")
     .slice(0, 32);
 
