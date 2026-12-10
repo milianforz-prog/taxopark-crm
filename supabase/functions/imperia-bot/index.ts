@@ -91,6 +91,7 @@ import {
   type OtpPurpose,
 } from "./sms_otp.ts";
 import {
+  catalogClassForVehicle,
   catalogMeta,
   classForYear,
   formatCatalogClass,
@@ -145,6 +146,7 @@ type FleetCar = {
   model: string | null;
   number: string | null;
   category: string[];
+  year?: number | null;
   status?: string | null;
 };
 
@@ -612,6 +614,9 @@ function normalizeCar(raw: Record<string, unknown> | null | undefined): FleetCar
     model: raw.model ? String(raw.model) : null,
     number: raw.number ? String(raw.number) : null,
     category: Array.isArray(cats) ? cats.map(String) : [],
+    year: raw.year == null || raw.year === "" || !Number.isFinite(Number(raw.year))
+      ? null
+      : Number(raw.year),
     status: raw.status ? String(raw.status) : null,
   };
 }
@@ -638,7 +643,7 @@ async function findCarsByPlate(p: Park, plate: string): Promise<FleetCar[]> {
   if (text.length < 3) return [];
   const resp = await fleet(p, "/v1/parks/cars/list", {
     query: { park: { id: p.fleet_park_id }, text },
-    fields: { car: ["id", "brand", "model", "number", "category", "status"] },
+    fields: { car: ["id", "brand", "model", "year", "number", "category", "status"] },
     limit: 12,
   });
   return (resp.cars || []).map((c: Record<string, unknown>) => normalizeCar(c)).filter(Boolean) as FleetCar[];
@@ -647,7 +652,7 @@ async function findCarsByPlate(p: Park, plate: string): Promise<FleetCar[]> {
 async function getCarById(p: Park, carId: string): Promise<FleetCar | null> {
   const resp = await fleet(p, "/v1/parks/cars/list", {
     query: { park: { id: p.fleet_park_id, car: { id: [carId] } } },
-    fields: { car: ["id", "brand", "model", "number", "category", "status"] },
+    fields: { car: ["id", "brand", "model", "year", "number", "category", "status"] },
     limit: 1,
   });
   return normalizeCar(resp.cars?.[0]);
@@ -709,8 +714,8 @@ async function plateSearchResultsKb(
   backData: string,
 ): Promise<[string, Btn[][]]> {
   const kb: Btn[][] = cars.map((c) => {
-    const offerClass = resolveClassFromCar(
-      c.brand, c.model, undefined, undefined, carLabel(c),
+    const offerClass = catalogClassForVehicle(
+      c.brand, c.model, c.year, carLabel(c),
     ).carClass;
     const label = offerClass ? CAR_CLASS_LABEL[offerClass] : "?";
     return [btn(`${carLabel(c).slice(0, 48)} · ${label}`, `${selectPrefix}|${c.id}`)];
@@ -4425,8 +4430,8 @@ async function onCallback(cq: any) {
         [btn("⬅️ В кабинет", "R")],
       ]);
     }
-    const resolved = resolveClassFromCar(
-      car.brand, car.model, undefined, undefined, carLabel(car),
+    const resolved = catalogClassForVehicle(
+      car.brand, car.model, car.year, carLabel(car),
     );
     await setDialog(cq.from.id, "add_car_confirm", {
       car_id: car.id,
