@@ -1,0 +1,14 @@
+# Connect the GitHub repo in Netlify and publish only the Loom Message landing.
+# `base` is the site directory; `publish` is relative to `base`.
+
+[build]
+  base = "loom-message-site"
+  publish = "."
+  command = "true"
+
+[[headers]]
+  for = "/*"
+  [headers.values]
+    X-Content-Type-Options = "nosniff"
+    Referrer-Policy = "strict-origin-when-cross-origin"
+    X-Frame-Options = "DENY"
