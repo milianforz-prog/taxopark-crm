@@ -64,6 +64,23 @@ import {
   type ReportKind,
   type ReportPeriod,
 } from "./reports_xlsx.ts";
+import {
+  clipBody,
+  composePromptDriver,
+  composePromptStaff,
+  getMessage,
+  insertMessage,
+  resolveApplicationTarget,
+  resolveDriverTelegram,
+  staffInboundNotifyKb,
+  staffInboundNotifyText,
+  staffMessageCard,
+  staffMessagesPage,
+  threadKeyForApplication,
+  threadKeyForDriverTg,
+  updateMessageDriverTgId,
+  updateMessageNotifyId,
+} from "./messages.ts";
 import { createVpnIssuer } from "./vpn/index.ts";
 import {
   canAffordShiftCharge,
@@ -349,12 +366,16 @@ async function tgForm(method: string, form: FormData) {
   return res.json();
 }
 
-const send = (chat: number, text: string, markup?: unknown) => {
+const send = (chat: number, text: string, markup?: unknown, replyToMessageId?: number) => {
   const params: Record<string, unknown> = {
     chat_id: chat, text, parse_mode: "HTML", disable_web_page_preview: true,
   };
   // не слать reply_markup: undefined — и всегда передавать валидную клавиатуру целиком
   if (markup != null) params.reply_markup = markup;
+  if (replyToMessageId != null && Number.isFinite(replyToMessageId)) {
+    params.reply_to_message_id = replyToMessageId;
+    params.allow_sending_without_reply = true;
+  }
   return tg("sendMessage", params);
 };
 
@@ -372,11 +393,13 @@ const btn = (text: string, data: string): Btn => ({ text, callback_data: data })
 const BTN_CABINET = "👤 Кабинет";
 const BTN_CONTRACT = "📄 Трудовой договор";
 const BTN_VPN = "🔐 Получить VPN";
+const BTN_DISPATCH = "💬 Связаться с диспетчером";
 const BTN_LOGOUT = "🚪 Выйти";
 const MAIN_KB = {
   keyboard: [
     [{ text: BTN_CABINET }, { text: BTN_CONTRACT }],
-    [{ text: BTN_VPN }, { text: BTN_LOGOUT }],
+    [{ text: BTN_VPN }, { text: BTN_DISPATCH }],
+    [{ text: BTN_LOGOUT }],
   ],
   resize_keyboard: true,
   is_persistent: true,
@@ -384,8 +407,8 @@ const MAIN_KB = {
 const MAIN_KB_WITH_ADMIN = {
   keyboard: [
     [{ text: BTN_CABINET }, { text: BTN_CONTRACT }],
-    [{ text: BTN_VPN }, { text: BTN_ADMIN }],
-    [{ text: BTN_LOGOUT }],
+    [{ text: BTN_VPN }, { text: BTN_DISPATCH }],
+    [{ text: BTN_ADMIN }, { text: BTN_LOGOUT }],
   ],
   resize_keyboard: true,
   is_persistent: true,
@@ -1134,6 +1157,7 @@ function pathChoiceText(name: string): [string, Btn[][]] {
   const kb: Btn[][] = [
     [btn("🆕 Новый водитель", "P|new")],
     [btn("✅ Уже работаю", "P|existing")],
+    [btn("💬 Связаться с диспетчером", "MSG")],
   ];
   return [text, kb];
 }
@@ -1259,6 +1283,7 @@ async function cabinet(p: Park, d: Driver, _link: Link): Promise<[string, Btn[][
   else if (contract.status === "issued") lines.push("📄 Договор на подписи у администрации");
   else lines.push("📄 Анкета договора не завершена");
   kb.push([btn("📄 Трудовой договор", "C")]);
+  kb.push([btn("💬 Связаться с диспетчером", "MSG")]);
   kb.push([btn("🔄 Обновить", "R")]);
   kb.push([btn("↩️ Сменить режим (новый / уже работаю)", "P")]);
   return [lines.join("\n"), kb];
@@ -2499,6 +2524,152 @@ async function processVpnBilling(p: Park) {
 
 // ---------- обработка ----------
 
+// ---------- переписка водитель ↔ диспетчер ----------
+
+async function beginDriverDispatchCompose(chat: number, tgId: number) {
+  await setDialog(tgId, "dispatch_compose", {});
+  await send(chat, composePromptDriver());
+}
+
+async function notifyStaffDriverMessage(row: {
+  id: string;
+  body: string;
+  driver_telegram_id: number;
+  driver_id?: string | null;
+  application_id?: string | null;
+}) {
+  let who = `TG ${row.driver_telegram_id}`;
+  if (row.driver_id) {
+    const { data } = await sb.from("drivers")
+      .select("last_name, first_name, middle_name, phone")
+      .eq("id", row.driver_id).maybeSingle();
+    if (data) {
+      const name = [data.last_name, data.first_name, data.middle_name].filter(Boolean).join(" ") || "Без имени";
+      who = data.phone ? `${name} · ${data.phone}` : name;
+    }
+  } else if (row.application_id) {
+    const { data } = await sb.from("imperia_park_applications")
+      .select("full_name, yandex_phone")
+      .eq("id", row.application_id).maybeSingle();
+    if (data) who = `${data.full_name || "Заявка"} · ${data.yandex_phone || ""}`.trim();
+  }
+  const text = staffInboundNotifyText(who, row.body, { applicationId: row.application_id });
+  const kb = staffInboundNotifyKb(row.id, {
+    driverId: row.driver_id,
+    applicationId: row.application_id,
+  });
+  const ids = await listStaffTelegramIds(sb);
+  let firstNotifyId: number | null = null;
+  for (const id of ids) {
+    try {
+      const res = await send(id, text, { inline_keyboard: kb });
+      const mid = Number(res?.result?.message_id);
+      if (!firstNotifyId && Number.isFinite(mid)) firstNotifyId = mid;
+    } catch (e) {
+      console.error("notify staff message:", id, e);
+    }
+  }
+  if (firstNotifyId) {
+    try { await updateMessageNotifyId(sb, row.id, firstNotifyId); } catch { /* ignore */ }
+  }
+}
+
+async function acceptDriverDispatchText(chat: number, tgId: number, raw: string, linkedDriverId?: string | null) {
+  const body = clipBody(raw);
+  if (body.length < 2) {
+    await send(chat, "Слишком коротко. Напишите текст или /cancel.");
+    return;
+  }
+  // если есть pending-заявка этого TG — привяжем к ней
+  let applicationId: string | null = null;
+  const { data: app } = await sb.from("imperia_park_applications")
+    .select("id")
+    .eq("telegram_id", tgId)
+    .eq("status", "pending")
+    .order("created_at", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  if (app?.id) applicationId = String(app.id);
+
+  const thread_key = applicationId
+    ? threadKeyForApplication(applicationId)
+    : threadKeyForDriverTg(tgId);
+  const row = await insertMessage(sb, {
+    thread_key,
+    direction: "in",
+    body,
+    driver_telegram_id: tgId,
+    driver_id: linkedDriverId || null,
+    application_id: applicationId,
+    driver_tg_message_id: undefined,
+  });
+  await clearDialog(tgId);
+  await notifyStaffDriverMessage(row);
+  await send(chat,
+    "✅ Сообщение отправлено диспетчеру. Ответ придёт в этот чат.",
+    driverKb(!!(await loadStaff(sb, tgId))));
+}
+
+async function acceptStaffComposeText(
+  chat: number,
+  tgId: number,
+  staff: Staff,
+  payload: Record<string, unknown>,
+  raw: string,
+) {
+  const body = clipBody(raw);
+  if (body.length < 1) {
+    await send(chat, "Пусто. Напишите текст или /cancel.");
+    return;
+  }
+  const targetTg = Number(payload.target_tg);
+  if (!Number.isFinite(targetTg) || targetTg <= 0) {
+    await clearDialog(tgId);
+    await send(chat, "❌ Нет telegram_id получателя.");
+    return;
+  }
+  const replyToId = payload.reply_to_id ? String(payload.reply_to_id) : null;
+  let replyTgMsg: number | undefined;
+  let thread_key = payload.thread_key ? String(payload.thread_key) : threadKeyForDriverTg(targetTg);
+  let driverId = payload.driver_id ? String(payload.driver_id) : null;
+  let applicationId = payload.application_id ? String(payload.application_id) : null;
+  if (replyToId) {
+    const prev = await getMessage(sb, replyToId);
+    if (prev) {
+      thread_key = prev.thread_key;
+      driverId = driverId || prev.driver_id;
+      applicationId = applicationId || prev.application_id;
+      if (prev.driver_tg_message_id) replyTgMsg = Number(prev.driver_tg_message_id);
+    }
+  }
+  const row = await insertMessage(sb, {
+    thread_key,
+    direction: "out",
+    body,
+    driver_telegram_id: targetTg,
+    driver_id: driverId,
+    application_id: applicationId,
+    staff_id: staff.id,
+    staff_telegram_id: staff.telegram_id,
+    reply_to_id: replyToId,
+  });
+  const driverText =
+    `💬 <b>Сообщение от диспетчера</b>\n\n` +
+    esc(body);
+  const res = await send(
+    targetTg,
+    driverText,
+    undefined,
+    replyTgMsg,
+  );
+  const mid = Number(res?.result?.message_id);
+  if (Number.isFinite(mid)) {
+    try { await updateMessageDriverTgId(sb, row.id, mid); } catch { /* ignore */ }
+  }
+  await clearDialog(tgId);
+  await send(chat, "✅ Отправлено водителю.");
+}
+
 async function askPhone(chat: number) {
   await send(chat,
     "👋 <b>Бот парка «Империя»</b>\n\n" +
@@ -3001,6 +3172,23 @@ async function onMessage(msg: any) {
   let staff = await loadStaff(sb, tgId, linked?.link.phone || linked?.driver.phone);
   const dialog = await getDialog(tgId);
 
+  // --- переписка: cancel / compose / кнопка ---
+  if (msg.text === "/cancel" && dialog?.step && (
+    dialog.step === "dispatch_compose" || dialog.step === "staff_msg_compose"
+  )) {
+    await clearDialog(tgId);
+    return send(chat, "Ок, отменил.", linked ? driverKb(!!staff) : (staff ? staffKeyboard(false) : undefined));
+  }
+  if (dialog?.step === "dispatch_compose" && msg.text && !msg.text.startsWith("/")) {
+    return acceptDriverDispatchText(chat, tgId, String(msg.text), linked?.driver.id || null);
+  }
+  if (staff && dialog?.step === "staff_msg_compose" && msg.text && !msg.text.startsWith("/")) {
+    return acceptStaffComposeText(chat, tgId, staff, dialog.payload || {}, String(msg.text));
+  }
+  if (msg.text === BTN_DISPATCH || msg.text === "/dispatch") {
+    return beginDriverDispatchCompose(chat, tgId);
+  }
+
   if (msg.text === "/start" || String(msg.text || "").startsWith("/start ")) {
     const startArg = String(msg.text || "").replace(/^\/start(?:@\w+)?\s*/i, "").trim();
     const refPayload = startArg ? await referralFromStartArg(startArg) : {};
@@ -3497,6 +3685,57 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
     await answer(cq.id);
     const [text, kb] = await staffSection(sb, p.id, staff, section);
     return edit(chat, msgId, text, kb);
+  }
+
+  // --- переписка (TP-94) ---
+  if (data.startsWith("SMG|")) {
+    await answer(cq.id);
+    const page = Number(data.split("|")[1] || 0);
+    const [text, kb] = await staffMessagesPage(sb, page);
+    return edit(chat, msgId, text, kb);
+  }
+  if (data.startsWith("SMI|")) {
+    await answer(cq.id);
+    const [text, kb] = await staffMessageCard(sb, data.slice(4));
+    return edit(chat, msgId, text, kb);
+  }
+  if (data.startsWith("MSR|")) {
+    const msgRow = await getMessage(sb, data.slice(4));
+    if (!msgRow) return answer(cq.id, "Сообщение не найдено", true);
+    await answer(cq.id);
+    await setDialog(cq.from.id, "staff_msg_compose", {
+      target_tg: msgRow.driver_telegram_id,
+      driver_id: msgRow.driver_id,
+      application_id: msgRow.application_id,
+      reply_to_id: msgRow.id,
+      thread_key: msgRow.thread_key,
+    });
+    return send(chat, composePromptStaff(`TG ${msgRow.driver_telegram_id}`));
+  }
+  if (data.startsWith("MSA|")) {
+    const appId = data.slice(4);
+    const target = await resolveApplicationTarget(sb, appId);
+    if (!target) return answer(cq.id, "Заявка не найдена", true);
+    await answer(cq.id);
+    await setDialog(cq.from.id, "staff_msg_compose", {
+      target_tg: target.telegram_id,
+      driver_id: target.driver_id,
+      application_id: appId,
+      thread_key: threadKeyForApplication(appId),
+    });
+    return send(chat, composePromptStaff(`${target.full_name} · заявка`));
+  }
+  if (data.startsWith("MSD|")) {
+    const driverId = data.slice(4);
+    const tgLink = await resolveDriverTelegram(sb, driverId);
+    if (!tgLink) return answer(cq.id, "У водителя нет привязки Telegram", true);
+    await answer(cq.id);
+    await setDialog(cq.from.id, "staff_msg_compose", {
+      target_tg: tgLink.telegram_id,
+      driver_id: driverId,
+      thread_key: threadKeyForDriverTg(tgLink.telegram_id),
+    });
+    return send(chat, composePromptStaff(`TG ${tgLink.telegram_id}`));
   }
   if (data.startsWith("SA|")) {
     await answer(cq.id);
@@ -4020,7 +4259,9 @@ async function onCallback(cq: any) {
       data === "ST" || data.startsWith("STA") || data.startsWith("STR") ||
       data === "STG" ||
       data.startsWith("SC|") || data.startsWith("SCR|") || data.startsWith("SCI|") ||
-      data.startsWith("SCU|") || data.startsWith("SCS|")) {
+      data.startsWith("SCU|") || data.startsWith("SCS|") ||
+      data.startsWith("SMG|") || data.startsWith("SMI|") || data.startsWith("MSR|") ||
+      data.startsWith("MSA|") || data.startsWith("MSD|")) {
     if (!staff) return answer(cq.id, "Нет доступа сотрудника", true);
     return onStaffCallback(cq, staff, !!linked);
   }
@@ -4252,6 +4493,11 @@ async function onCallback(cq: any) {
   }
 
   // выбор режима — можно без привязки к парку
+  if (data === "MSG") {
+    await answer(cq.id);
+    return beginDriverDispatchCompose(chat, cq.from.id);
+  }
+
   if (data === "P" || data === "P|new" || data === "P|existing") {
     if (data === "P") {
       await answer(cq.id);

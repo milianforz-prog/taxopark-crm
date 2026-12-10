@@ -142,6 +142,8 @@ type Counts = {
   regs_new: number;
   /** Привязки imperia_telegram с path=existing («Уже работаю»). */
   regs_existing: number;
+  /** Сообщения driver↔staff за 48ч. */
+  messages_recent: number;
   contracts_issued: number;
   contracts_requested: number;
   /** Не уволенные на условии смены: 6% или 8%. */
@@ -172,11 +174,12 @@ async function countParkDriverIds(
 }
 
 async function counts(sb: SupabaseClient, parkId: string): Promise<Counts> {
+  const sinceMsg = new Date(Date.now() - 48 * 3600_000).toISOString();
   const [
     vpnOff, shifts, apps,
     driversTotal, driversActive, driversFired, driversOnline,
     vpnActiveRows, tgRows, regNewRows, regExistingRows,
-    contractsIssued, contractsRequested, onShift,
+    contractsIssued, contractsRequested, onShift, messagesRecent,
   ] = await Promise.all([
     sb.from("imperia_vpn").select("id", { count: "exact", head: true }).eq("status", "disabled"),
     sb.from("shifts").select("id", { count: "exact", head: true }).eq("park_id", parkId).eq("status", "active"),
@@ -196,6 +199,7 @@ async function counts(sb: SupabaseClient, parkId: string): Promise<Counts> {
       .eq("park_id", parkId)
       .neq("work_status", "fired")
       .in("park_percent", [6, 8]),
+    sb.from("imperia_messages").select("id", { count: "exact", head: true }).gte("created_at", sinceMsg),
   ]);
 
   const vpnIds = [...new Set((vpnActiveRows.data || []).map((r) => String(r.driver_id)).filter(Boolean))];
@@ -221,6 +225,7 @@ async function counts(sb: SupabaseClient, parkId: string): Promise<Counts> {
     tg_linked,
     regs_new,
     regs_existing,
+    messages_recent: messagesRecent.count ?? 0,
     contracts_issued: contractsIssued.count ?? 0,
     contracts_requested: contractsRequested.count ?? 0,
     on_shift: onShift.count ?? 0,
@@ -428,6 +433,7 @@ export async function staffSection(
     const kb: Btn[][] = [];
     const queueBtns: Array<[number, string, string]> = [
       [c.apps_pending, `🆕 Заявки в парк (${c.apps_pending})`, "SA|0"],
+      [c.messages_recent, `💬 Переписка (48ч: ${c.messages_recent})`, "SMG|0"],
       [c.regs_new, `📲 Новые через бота (${c.regs_new})`, "SRN|0"],
       [c.regs_existing, `✅ Уже в парке (${c.regs_existing})`, "SRE|0"],
       [c.vpn_disabled, `🔐 VPN проблемы (${c.vpn_disabled})`, "SV|0"],
@@ -754,6 +760,9 @@ export async function staffDriverCard(
     `<code>${esc(driverId)}</code>`,
   ].filter(Boolean).join("\n");
   const backKb: Btn[][] = [[btn("⬅️ К списку", "SD|0")]];
+  if (link?.telegram_id) {
+    backKb.push([btn("💬 Написать водителю", `MSD|${driverId}`)]);
+  }
   if (data.work_rule_id) {
     backKb.push([btn("📊 Этот тариф", `SF|${data.work_rule_id}|0`)]);
   } else {
@@ -1250,6 +1259,10 @@ export async function staffAppCard(
   const kb: Btn[][] = [];
   if (row.status === "pending") {
     kb.push([btn("✅ В парк", `SAA|${row.id}`), btn("❌ Отклонить", `SAR|${row.id}`)]);
+    // Если не хватает данных (адрес и т.п.) — написать водителю в этом же боте.
+    kb.push([btn("💬 Отправить сообщение", `MSA|${row.id}`)]);
+  } else if (row.telegram_id) {
+    kb.push([btn("💬 Отправить сообщение", `MSA|${row.id}`)]);
   }
   kb.push([btn("⬅️ К заявкам", "SA|0")]);
   return [text, kb];
