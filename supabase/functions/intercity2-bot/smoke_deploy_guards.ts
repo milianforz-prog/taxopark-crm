@@ -121,7 +121,30 @@ mustInclude("approvals.ts", approvals, [
   "shouldDeferAgentWake",
   "shouldWakeAgentAfterConfirm",
   "textClaimsPrematureOps",
+  "кафрот",
+  "amountWithCharge",
+  "comfortLike",
 ]);
+
+// TP-120: typo / «снимает 2500» must classify as pricing (else Automation wakes, no ⏳).
+{
+  const classifySrc = approvals.slice(
+    approvals.indexOf("export function classifyDriverRequest"),
+    approvals.indexOf("export function shouldDeferAgentWake"),
+  );
+  for (const needle of ["кафрот", "снима(ет", "2500", "amountWithCharge", "comfortLike"] as const) {
+    if (!classifySrc.includes(needle)) {
+      throw new Error(`approvals.ts classifyDriverRequest missing ${needle} (TP-120 typo/amount gate)`);
+    }
+  }
+}
+
+// TP-120: defer Automation by kinds even when insertApproval fails.
+if (!/const deferAgent = shouldDeferAgentWake\(kinds\)/.test(index)) {
+  throw new Error(
+    "index.ts: deferAgent must use shouldDeferAgentWake(kinds) (not only approval row)",
+  );
+}
 
 if (!staff.includes("Отправить сообщение")) {
   throw new Error("staff.ts missing application message button");
@@ -199,5 +222,5 @@ mustNotMatch(
 );
 
 console.log(
-  "OK intercity2-bot deploy guards: TP-80 parkWide + TP-93 address + TP-94 messaging + TP-102 agent inbox + TP-106 first-ack + TP-107 staff outbound thread + TP-108 staff approvals + TP-109 approval gate + TP-113 staff driver card shift/% + TP-114 staff car class/tariff present",
+  "OK intercity2-bot deploy guards: TP-80 parkWide + TP-93 address + TP-94 messaging + TP-102 agent inbox + TP-106 first-ack + TP-107 staff outbound thread + TP-108 staff approvals + TP-109 approval gate + TP-113 staff driver card shift/% + TP-114 staff car class/tariff + TP-120 pricing typo/amount gate present",
 );

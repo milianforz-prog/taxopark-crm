@@ -89,9 +89,31 @@ export function classifyDriverRequest(body: string): ApprovalKind[] {
     kinds.push("shift_off");
   }
 
+  // Pricing / class / money. Typo-tolerant: «кафрот», «умина снимает 2500», «к+».
+  const comfortLike =
+    /комфорт|comfort|кафрот|камфорт|комфот|комфор|comfot|comfrot|komfort|к\s*\+|к\s*плюс/i
+      .test(t);
+  const economLike = /эконом|econom|економ/i.test(t);
+  const tariffLike =
+    /цен[аыуе]|тариф|класс|категори|комисси|баланс|долг|переплат|refund/i.test(t);
+  const chargeLike =
+    /списан|спиш|снима(ет|ют|й|йте)|снял[аи]?|снимет|удерж|верн(ите|уть|и)|возврат/i
+      .test(t);
+  const amountLike = /\b(1500|2000|2200|2500|3000|4000)\b/.test(t);
+  const amountWithCharge =
+    amountLike &&
+    (chargeLike ||
+      /смен/i.test(t) ||
+      comfortLike ||
+      economLike ||
+      /(р\.?|руб)/i.test(t));
+
   if (
-    /цен[аыуе]|тариф|списан|спиш|верн(ите|уть|ите)|возврат|refund|переплат|комфорт|comfort|класс|категори|комисси|баланс|долг|списан|эконом|econom/i
-      .test(t)
+    comfortLike ||
+    economLike ||
+    tariffLike ||
+    chargeLike ||
+    amountWithCharge
   ) {
     kinds.push("pricing");
   }

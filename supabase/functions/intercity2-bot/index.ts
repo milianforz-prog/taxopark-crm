@@ -2218,7 +2218,8 @@ async function notifyStaffDriverMessage(row: {
   // TP-109: shift_off / pricing / contact → НЕ будить Automation на inbound.
   // First-ack + staff ⏳ Согласования; wake только после ✅ (staff_approval_confirmed),
   // и то преимущественно для pricing (класс/возврат). Edge сам гасит смену на Confirm.
-  const deferAgent = approval ? shouldDeferAgentWake(approval.kinds) : false;
+  // Defer by classified kinds even if insertApproval failed (else agent promises without ⏳).
+  const deferAgent = shouldDeferAgentWake(kinds);
   if (!deferAgent) {
     try {
       await notifyAgentWebhook(sb, {
