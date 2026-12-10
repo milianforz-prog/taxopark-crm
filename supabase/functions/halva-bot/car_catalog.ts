@@ -89,6 +89,8 @@ const BRAND_ALIASES: Record<string, string> = {
   porsche: "porsche",
   тесла: "tesla",
   tesla: "tesla",
+  солярис: "solaris",
+  solaris: "solaris",
 };
 
 const MODEL_ALIASES: Record<string, string> = {
