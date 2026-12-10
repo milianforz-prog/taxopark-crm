@@ -201,7 +201,9 @@ export async function setDriverWorkPercent(
     account.block_orders_on_balance_below_limit = false;
   }
   const body = { ...profile, account };
-  const idem = `imwr${driverId}p${percent}${crypto.randomUUID()}`
+  // Случайная часть спереди: иначе uuid срезается и повторный PUT в тот же день
+  // Яндекс считает уже выполненным и не возвращает условие на 3%.
+  const idem = `${crypto.randomUUID()}imwr${driverId}p${percent}`
     .replace(/[^a-zA-Z0-9]/g, "")
     .slice(0, 32);
   await fleetJson(

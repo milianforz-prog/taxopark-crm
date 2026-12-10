@@ -2228,6 +2228,92 @@ async function processMorningFlat(p: Park): Promise<Record<string, unknown>> {
   };
 }
 
+/** До конца 10.12.2026 МСК: если у рабочего водителя «Империи» снова 6% или 8%, вернуть 3%. Без списаний. */
+async function processKeepFlat3(p: Park): Promise<Record<string, unknown>> {
+  if (!/импери/i.test(p.name || "")) return { skipped: "park" };
+  const clock = moscowClock();
+  if (clock.date !== MORNING_FLAT_DATE) {
+    await sb.rpc("imperia_unschedule_keep_flat_3");
+    return { skipped: "date", date: clock.date };
+  }
+
+  const rules = await listWorkRules(p);
+  const highIds = new Set<string>();
+  for (const rule of rules) {
+    const percent = parseWorkRulePercent(String(rule.name || ""));
+    if ((percent === 6 || percent === 8) && rule.id) highIds.add(String(rule.id));
+  }
+  const offRule = await resolveWorkRuleByPercent(p, SHIFT_OFF_PARK_PERCENT, { preferShift: false });
+
+  const fleetRule = new Map<string, string | null>();
+  let offset = 0;
+  while (true) {
+    const resp = await fleet(p, "/v1/parks/driver-profiles/list", {
+      query: { park: { id: p.fleet_park_id } },
+      fields: { driver_profile: ["id", "work_status", "work_rule_id"] },
+      limit: 1000,
+      offset,
+    });
+    const page = (resp.driver_profiles ?? []) as Array<{ driver_profile?: { id?: string; work_rule_id?: string } }>;
+    for (const item of page) {
+      const dp = item.driver_profile ?? {};
+      if (!dp.id) continue;
+      fleetRule.set(String(dp.id), dp.work_rule_id ? String(dp.work_rule_id) : null);
+    }
+    offset += page.length;
+    const total = Number(resp.total ?? 0);
+    if (!page.length || offset >= total) break;
+  }
+
+  const drivers: FlatDriver[] = [];
+  for (let from = 0; ; from += SB_ROW_PAGE) {
+    const { data, error } = await sb.from("drivers")
+      .select("id, first_name, last_name, middle_name, phone, work_status, balance, park_percent, work_rule_id")
+      .eq("park_id", p.id)
+      .order("id")
+      .range(from, from + SB_ROW_PAGE - 1);
+    if (error) throw new Error(error.message);
+    drivers.push(...((data || []) as FlatDriver[]));
+    if (!data || data.length < SB_ROW_PAGE) break;
+  }
+
+  const switched: { name: string; phone: string | null; from_percent: number | null }[] = [];
+  const errors: { name: string; phone: string | null; error: string }[] = [];
+  for (const d of drivers) {
+    if (d.work_status === "fired") continue;
+    const fromPercent = d.park_percent == null ? null : Number(d.park_percent);
+    const liveRule = fleetRule.get(d.id) ?? (d.work_rule_id ? String(d.work_rule_id) : null);
+    const high = (fromPercent === 6 || fromPercent === 8) || (!!liveRule && highIds.has(liveRule));
+    if (!high) continue;
+    const name = flatDriverName(d);
+    try {
+      await setDriverWorkPercent(sb, p, d.id, SHIFT_OFF_PARK_PERCENT, {
+        preferShift: false,
+        rule: offRule,
+      });
+      switched.push({ name, phone: d.phone, from_percent: fromPercent });
+    } catch (e) {
+      errors.push({ name, phone: d.phone, error: (e instanceof Error ? e.message : String(e)).slice(0, 180) });
+    }
+  }
+
+  const { data: left } = await sb.from("drivers")
+    .select("last_name, first_name, phone, park_percent, current_status")
+    .eq("park_id", p.id)
+    .neq("work_status", "fired")
+    .in("park_percent", [6, 8]);
+  return {
+    switched,
+    errors,
+    on_shift: (left || []).map((row) => ({
+      name: [row.last_name, row.first_name].filter(Boolean).join(" "),
+      phone: row.phone,
+      percent: row.park_percent,
+      fleet: row.current_status,
+    })),
+  };
+}
+
 /** Показать подтверждение оплаты VPN (без списания). */
 async function askVpnPaymentConfirm(chat: number, p: Park, d: Driver, _link: Link) {
   const vpn = await getVpn(d.id);
@@ -5177,7 +5263,8 @@ Deno.serve(async (req) => {
   // Внутренние задачи (cron / ручной вызов).
   if (
     task === "vpn_billing" || task === "shift_report" || task === "shift_billing" ||
-    task === "import_active_shifts" || task === "referral_settle" || task === "morning_flat"
+    task === "import_active_shifts" || task === "referral_settle" || task === "morning_flat" ||
+    task === "keep_flat_3"
   ) {
     try {
       await ensureBotSettings();
@@ -5205,6 +5292,21 @@ Deno.serve(async (req) => {
         const p = await park();
         if (!p) return new Response("no park", { status: 500 });
         const result = await processReferralSettle(p);
+        return new Response(JSON.stringify({ ok: true, ...result }), {
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (task === "keep_flat_3") {
+        const clock = moscowClock();
+        if (clock.date !== MORNING_FLAT_DATE) {
+          await sb.rpc("imperia_unschedule_keep_flat_3");
+          return new Response(JSON.stringify({ ok: true, skipped: "date", date: clock.date }), {
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        const p = await park();
+        if (!p || !/импери/i.test(p.name || "")) return new Response("no park", { status: 500 });
+        const result = await processKeepFlat3(p);
         return new Response(JSON.stringify({ ok: true, ...result }), {
           headers: { "Content-Type": "application/json" },
         });
