@@ -339,7 +339,8 @@ export function resolveCatalogQuery(raw: string): CatalogModel | null {
 }
 
 /**
- * Класс кабинета/смены: ТОЛЬКО каталог марка+модель (Kia Rio → econom).
+ * Класс кабинета/смены: ТОЛЬКО каталог марка+модель (+ год, если есть).
+ * Пример: Kia K5 2021 → comfort (comfort_plus только с 2022); Kia Rio → econom.
  * Fleet category / max(business) НЕ используется — иначе перетирает эконом.
  */
 export function resolveClassFromCar(
@@ -348,6 +349,7 @@ export function resolveClassFromCar(
   _fleetCategories?: unknown,
   _pickFleetClass?: (categories: unknown) => CarClass | null,
   combined?: string | null,
+  year?: number | null,
 ): { carClass: CarClass | null; source: "catalog" | "fleet" | null; row: CatalogModel | null } {
   const tries: Array<[string | null | undefined, string | null | undefined]> = [];
   if (brand && model) tries.push([brand, model]);
@@ -358,7 +360,9 @@ export function resolveClassFromCar(
   for (const [b, m] of tries) {
     if (b && m) {
       const row = findCatalogModel(b, m) || resolveCatalogQuery(`${b} ${m}`);
-      if (row) return { carClass: row.default_class, source: "catalog", row };
+      if (row) {
+        return { carClass: classForYear(row, year), source: "catalog", row };
+      }
     }
   }
 
@@ -367,7 +371,9 @@ export function resolveClassFromCar(
     .map(String);
   for (const blob of blobs) {
     const row = resolveCatalogQuery(blob);
-    if (row) return { carClass: row.default_class, source: "catalog", row };
+    if (row) {
+      return { carClass: classForYear(row, year), source: "catalog", row };
+    }
   }
 
   // Явно не используем Fleet category — даже если передан pickFleetClass.
