@@ -124,6 +124,10 @@ mustInclude("approvals.ts", approvals, [
   "кафрот",
   "amountWithCharge",
   "comfortLike",
+  "isCashPaymentRequest",
+  "cashLike",
+  "наличн",
+  "APPROVAL_CONFIRM_CASHLESS_TEXT",
 ]);
 
 // TP-120: typo / «снимает 2500» must classify as pricing (else Automation wakes, no ⏳).
@@ -132,11 +136,30 @@ mustInclude("approvals.ts", approvals, [
     approvals.indexOf("export function classifyDriverRequest"),
     approvals.indexOf("export function shouldDeferAgentWake"),
   );
-  for (const needle of ["кафрот", "снима(ет", "2500", "amountWithCharge", "comfortLike"] as const) {
+  for (const needle of ["кафрот", "снима(ет", "2500", "amountWithCharge", "comfortLike", "cashLike", "isCashPaymentRequest"] as const) {
     if (!classifySrc.includes(needle)) {
-      throw new Error(`approvals.ts classifyDriverRequest missing ${needle} (TP-120 typo/amount gate)`);
+      throw new Error(`approvals.ts classifyDriverRequest missing ${needle} (TP-120/TP-136 gate)`);
     }
   }
+}
+
+// TP-136: cash/payment-method must gate + durable restore after shift −8000.
+mustInclude("park_add.ts", await read("park_add.ts"), [
+  "CASHLESS_BALANCE_LIMIT",
+  "CASHLESS_DRIVERS_SETTING_KEY",
+  "ensureCashlessBalanceLimit",
+  "restoreCashlessBalanceLimitIfNeeded",
+  "markCashlessDriver",
+  "isCashlessDriver",
+]);
+if (!/restoreCashlessBalanceLimitIfNeeded/.test(index)) {
+  throw new Error("index.ts missing restoreCashlessBalanceLimitIfNeeded after shift ops (TP-136)");
+}
+if (!/executeApprovedCashless/.test(index)) {
+  throw new Error("index.ts missing executeApprovedCashless on staff Confirm (TP-136)");
+}
+if (!/isCashPaymentRequest\(bodyForKind\)/.test(index) && !/isCashPaymentRequest\(/.test(index)) {
+  throw new Error("index.ts must call isCashPaymentRequest on SAPC Confirm (TP-136)");
 }
 
 // TP-120: defer Automation by kinds even when insertApproval fails.
@@ -222,5 +245,5 @@ mustNotMatch(
 );
 
 console.log(
-  "OK intercity2-bot deploy guards: TP-80 parkWide + TP-93 address + TP-94 messaging + TP-102 agent inbox + TP-106 first-ack + TP-107 staff outbound thread + TP-108 staff approvals + TP-109 approval gate + TP-113 staff driver card shift/% + TP-114 staff car class/tariff + TP-120 pricing typo/amount gate present",
+  "OK intercity2-bot deploy guards: TP-80 parkWide + TP-93 address + TP-94 messaging + TP-102 agent inbox + TP-106 first-ack + TP-107 staff outbound thread + TP-108 staff approvals + TP-109 approval gate + TP-113 staff driver card shift/% + TP-114 staff car class/tariff + TP-120 pricing typo/amount gate + TP-136 cash/payment approval + cashless restore present",
 );
