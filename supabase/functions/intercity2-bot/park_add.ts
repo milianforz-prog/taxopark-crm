@@ -88,6 +88,13 @@ export const SHIFT_OFF_PARK_PERCENT = 3;
 export const SHIFT_ON_PARK_PERCENT = 6;
 /** Списания смены могут уводить баланс до этого пола (включительно). */
 export const SHIFT_BALANCE_FLOOR = -8000;
+/**
+ * TP-104/TP-136: «только карта / наличные off».
+ * Наличные заказы приходят только когда баланс выше balance_limit —
+ * высокий лимит фактически гасит cash при обычном балансе.
+ */
+export const CASHLESS_BALANCE_LIMIT = 100000;
+export const CASHLESS_DRIVERS_SETTING_KEY = "intercity2_cashless_driver_ids";
 
 export function canAffordShiftCharge(balance: number, price: number): boolean {
   return Number(balance) - Number(price) >= SHIFT_BALANCE_FLOOR;
@@ -95,6 +102,59 @@ export function canAffordShiftCharge(balance: number, price: number): boolean {
 
 export function isBelowShiftBalanceFloor(balance: number): boolean {
   return Number(balance) < SHIFT_BALANCE_FLOOR;
+}
+
+async function readCashlessDriverIds(sb: SupabaseClient): Promise<string[]> {
+  try {
+    const { data } = await sb.schema("private").from("settings")
+      .select("value")
+      .eq("key", CASHLESS_DRIVERS_SETTING_KEY)
+      .maybeSingle();
+    const raw = data?.value;
+    if (!raw) return [];
+    const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
+    if (!Array.isArray(parsed)) return [];
+    return [...new Set(parsed.map((x) => String(x || "").trim()).filter(Boolean))];
+  } catch {
+    return [];
+  }
+}
+
+async function writeCashlessDriverIds(sb: SupabaseClient, ids: string[]): Promise<void> {
+  const uniq = [...new Set(ids.map((x) => String(x || "").trim()).filter(Boolean))];
+  const { error } = await sb.schema("private").from("settings").upsert({
+    key: CASHLESS_DRIVERS_SETTING_KEY,
+    value: JSON.stringify(uniq),
+  });
+  if (error) throw new Error(error.message || "cashless settings upsert failed");
+}
+
+export async function isCashlessDriver(
+  sb: SupabaseClient,
+  driverId: string | null | undefined,
+): Promise<boolean> {
+  if (!driverId) return false;
+  const ids = await readCashlessDriverIds(sb);
+  return ids.includes(driverId);
+}
+
+export async function markCashlessDriver(
+  sb: SupabaseClient,
+  driverId: string,
+): Promise<string[]> {
+  const ids = await readCashlessDriverIds(sb);
+  if (!ids.includes(driverId)) ids.push(driverId);
+  await writeCashlessDriverIds(sb, ids);
+  return ids;
+}
+
+export async function unmarkCashlessDriver(
+  sb: SupabaseClient,
+  driverId: string,
+): Promise<string[]> {
+  const ids = (await readCashlessDriverIds(sb)).filter((x) => x !== driverId);
+  await writeCashlessDriverIds(sb, ids);
+  return ids;
 }
 
 /** Из названия условия Fleet («6 смена», «3 проц», «4 ») достаём процент. */
@@ -181,6 +241,50 @@ export async function ensureShiftBalanceLimit(p: Park, driverId: string): Promis
     body,
     { "X-Idempotency-Token": idem },
   );
+}
+
+/**
+ * TP-136: включить «только карта» через высокий balance_limit.
+ * После сменного −8000 нужно снова вызвать, иначе cash вернётся.
+ */
+export async function ensureCashlessBalanceLimit(
+  p: Park,
+  driverId: string,
+  limit: number = CASHLESS_BALANCE_LIMIT,
+): Promise<void> {
+  const profile = await fleetJson(
+    p,
+    "GET",
+    `/v2/parks/contractors/driver-profile?contractor_profile_id=${encodeURIComponent(driverId)}`,
+  );
+  const account = {
+    ...(profile?.account || {}),
+    balance_limit: String(limit),
+    block_orders_on_balance_below_limit: false,
+  };
+  const body = { ...profile, account };
+  const idem = `i2cash${driverId}${crypto.randomUUID()}`
+    .replace(/[^a-zA-Z0-9]/g, "")
+    .slice(0, 32);
+  await fleetJson(
+    p,
+    "PUT",
+    `/v2/parks/contractors/driver-profile?contractor_profile_id=${encodeURIComponent(driverId)}`,
+    body,
+    { "X-Idempotency-Token": idem },
+  );
+}
+
+/** Если водитель в cashless-списке — вернуть высокий лимит после shift ops. */
+export async function restoreCashlessBalanceLimitIfNeeded(
+  sb: SupabaseClient,
+  p: Park,
+  driverId: string | null | undefined,
+): Promise<boolean> {
+  if (!driverId) return false;
+  if (!(await isCashlessDriver(sb, driverId))) return false;
+  await ensureCashlessBalanceLimit(p, driverId);
+  return true;
 }
 
 /**
