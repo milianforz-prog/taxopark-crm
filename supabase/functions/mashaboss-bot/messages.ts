@@ -457,6 +457,23 @@ export async function listThreadMessages(
   return (data || []) as MessageRow[];
 }
 
+/** Last bubbles of a thread, for the approval card. */
+export async function threadExcerpt(
+  sb: SupabaseClient,
+  threadKey: string,
+  limit = 8,
+): Promise<string> {
+  const rows = await listThreadMessages(sb, threadKey, 40);
+  if (!rows.length) return "Пока пусто.";
+  const recent = rows.slice(-Math.min(Math.max(limit, 1), 12));
+  const lines: string[] = [];
+  if (rows.length > recent.length) lines.push("… более ранние сообщения скрыты");
+  appendThreadBubbles(lines, recent);
+  let text = lines.join("\n").trim();
+  if (text.length > 2200) text = "…\n" + text.slice(-2200);
+  return text;
+}
+
 /** Mark all unanswered inbound rows in a thread as answered. */
 export async function markThreadAnswered(
   sb: SupabaseClient,

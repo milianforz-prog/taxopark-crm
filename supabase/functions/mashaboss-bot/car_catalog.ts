@@ -20,12 +20,12 @@ type CatalogFile = {
 
 const RANK: Record<CarClass, number> = {
   econom: 1,
-  minivan: 2,
-  comfort: 3,
-  comfort_plus: 4,
-  business: 5,
-  premier: 6,
-  ultima: 7,
+  minivan: 6,
+  comfort: 2,
+  comfort_plus: 3,
+  business: 4,
+  premier: 5,
+  ultima: 6,
 };
 
 /** Частые кириллические написания → латиница каталога. */
@@ -90,6 +90,8 @@ const BRAND_ALIASES: Record<string, string> = {
   porsche: "porsche",
   тесла: "tesla",
   tesla: "tesla",
+  солярис: "solaris",
+  solaris: "solaris",
 };
 
 const MODEL_ALIASES: Record<string, string> = {
@@ -339,8 +341,47 @@ export function resolveCatalogQuery(raw: string): CatalogModel | null {
   return null;
 }
 
+
+/** Park policy: year ≤ this never maps to Comfort+ unless brand is Mercedes. */
+export const COMFORT_PLUS_MIN_YEAR_NON_MERCEDES = 2022;
+
+export function isMercedesBrand(brand: string | null | undefined): boolean {
+  return brandKey(String(brand || "")).includes("mercedes");
+}
+
 /**
- * Класс кабинета/смены: ТОЛЬКО каталог марка+модель (Kia Rio → econom).
+ * Overlay: year≤2021 ⇒ never Comfort+ unless Mercedes.
+ * Lower classes (econom/comfort) and higher (business+) stay as catalog/year said.
+ */
+export function applyYearComfortPlusCap(
+  carClass: CarClass,
+  year: number | null | undefined,
+  brand: string | null | undefined,
+  row: CatalogModel,
+): CarClass {
+  if (year == null || !Number.isFinite(year) || year >= COMFORT_PLUS_MIN_YEAR_NON_MERCEDES) {
+    return carClass;
+  }
+  if (isMercedesBrand(brand) || isMercedesBrand(row.brand)) return carClass;
+  if (carClass !== "comfort_plus") return carClass;
+
+  let best: CarClass | null = null;
+  for (const cls of CAR_CLASSES) {
+    if (RANK[cls] >= RANK.comfort_plus) continue;
+    const from = row.classes[cls];
+    if (from == null) continue;
+    if (year >= from && (!best || RANK[cls] > RANK[best])) best = cls;
+  }
+  if (best) return best;
+  if (row.classes.comfort != null) return "comfort";
+  if (row.classes.econom != null) return "econom";
+  return "comfort";
+}
+
+/**
+ * Класс кабинета/смены: каталог марка+модель (+ год).
+ * Примеры: Kia K5 / Toyota Camry 2021 → comfort (comfort_plus с 2022); Kia Rio → econom.
+ * Park overlay: year≤2021 never Comfort+ unless Mercedes.
  * Fleet category / max(business) НЕ используется — иначе перетирает эконом.
  */
 export function resolveClassFromCar(
@@ -349,6 +390,7 @@ export function resolveClassFromCar(
   _fleetCategories?: unknown,
   _pickFleetClass?: (categories: unknown) => CarClass | null,
   combined?: string | null,
+  year?: number | null,
 ): { carClass: CarClass | null; source: "catalog" | "fleet" | null; row: CatalogModel | null } {
   const tries: Array<[string | null | undefined, string | null | undefined]> = [];
   if (brand && model) tries.push([brand, model]);
@@ -359,7 +401,9 @@ export function resolveClassFromCar(
   for (const [b, m] of tries) {
     if (b && m) {
       const row = findCatalogModel(b, m) || resolveCatalogQuery(`${b} ${m}`);
-      if (row) return { carClass: row.default_class, source: "catalog", row };
+      if (row) {
+        return { carClass: classForYear(row, year, brand || row.brand), source: "catalog", row };
+      }
     }
   }
 
@@ -368,22 +412,33 @@ export function resolveClassFromCar(
     .map(String);
   for (const blob of blobs) {
     const row = resolveCatalogQuery(blob);
-    if (row) return { carClass: row.default_class, source: "catalog", row };
+    if (row) {
+      return { carClass: classForYear(row, year, brand || row.brand), source: "catalog", row };
+    }
   }
 
   // Явно не используем Fleet category — даже если передан pickFleetClass.
   return { carClass: null, source: null, row: null };
 }
 
-export function classForYear(row: CatalogModel, year?: number | null): CarClass {
-  if (year == null || !Number.isFinite(year)) return row.default_class;
-  let best: CarClass | null = null;
-  for (const cls of CAR_CLASSES) {
-    const from = row.classes[cls];
-    if (from == null) continue;
-    if (year >= from && (!best || RANK[cls] > RANK[best])) best = cls;
+export function classForYear(
+  row: CatalogModel,
+  year?: number | null,
+  brand?: string | null,
+): CarClass {
+  let best: CarClass;
+  if (year == null || !Number.isFinite(year)) {
+    best = row.default_class;
+  } else {
+    let hit: CarClass | null = null;
+    for (const cls of CAR_CLASSES) {
+      const from = row.classes[cls];
+      if (from == null) continue;
+      if (year >= from && (!hit || RANK[cls] > RANK[hit])) hit = cls;
+    }
+    best = hit || row.default_class;
   }
-  return best || row.default_class;
+  return applyYearComfortPlusCap(best, year, brand ?? row.brand, row);
 }
 
 export function formatCatalogClass(carClass: CarClass | null | undefined): string {
