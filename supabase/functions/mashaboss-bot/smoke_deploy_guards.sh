@@ -16,6 +16,12 @@ need index.ts 'mb_bot_billing_secret'
 need index.ts 'taskSecretOk(secret) || await dbBillingSecretOk(secret)'
 need index.ts 'shift_billing accepts x-mb-secret: dbBillingSecretOk'
 need index.ts 'shift_billing continue'
+need index.ts 'result.left > 0'
+if grep -n 'async function processShiftBilling' -A30 "$ROOT/index.ts" | grep -Eq '\.limit\(100\)|\.limit\(500\)'; then
+  fail "processShiftBilling must not use .limit(100/500); keep small batch + continue"
+fi
+grep -Fq '.lt("charge_count", MIN_DAYS)' "$ROOT/index.ts" \
+  && fail "must not stop midnight billing at charge_count < 6"
 # A later deploy must not put the settings secret behind percent3 only.
 if grep -aF -q 'percent3_charge1500" && await dbBillingSecretOk(secret)' "$ROOT/index.ts"; then
   if ! grep -aF -q 'taskSecretOk(secret) || await dbBillingSecretOk(secret)' "$ROOT/index.ts"; then
