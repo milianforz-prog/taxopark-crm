@@ -17,9 +17,13 @@ need "$ROOT/staff.ts" \
   "staffDriverEndShiftConfirm" "staffDriverEnableShiftCity" "staffDriverWorkRuleConfirm" \
   "staffDriverCarClassPicker" "staffDriverCarClassConfirm" \
   "SDE|" "SDON|" "SDW|" "SDT|"
-need "$ROOT/park_add.ts" "setDriverCarClass" "categoriesForTargetClass"
+need "$ROOT/park_add.ts" "setDriverCarClass" "categoriesForTargetClass" \
+  "defaultRegistrationAddress" "missing_required_field_address" "contact_info: { phone, address }" \
+  "findInFleetByLicense" "upsertCrmDriverFromFleet"
 need "$ROOT/index.ts" "SDE|" "SDEX|" "SDON|" "SDC|" "SDOX|" "SDW|" "SDWX|" "SDT|" "SDTC|" "SDTX|" \
-  "setDriverCarClass" "staffEndShiftByDriver" "STAFF_WORK_RULE_PERCENTS"
+  "setDriverCarClass" "staffEndShiftByDriver" "STAFF_WORK_RULE_PERCENTS" \
+  "SE→park_employee" "duplicate_driver_license" "findInFleetByLicense" "upsertCrmDriverFromFleet" \
+  "FNS_UNAVAILABLE"
 # Keep owner park-wide referrals if present in tip
 if rg -F "parkWide" "$ROOT/staff.ts" >/dev/null; then
   need "$ROOT/staff.ts" "parkWide"
@@ -28,4 +32,4 @@ if [[ "$fail" -ne 0 ]]; then
   echo "SMOKE FAIL"
   exit 1
 fi
-echo "SMOKE OK ($ROOT)"
+echo "SMOKE OK ($ROOT): staff card + address approve + parkWide"
