@@ -416,11 +416,30 @@ function driverKb(isStaffMember: boolean) {
   return isStaffMember ? MAIN_KB_WITH_ADMIN : MAIN_KB;
 }
 /** Контакт TG — только для whitelist сотрудников / «Мой налог», не для Яндекс Про. */
+const BTN_SHARE_PHONE = "📱 Отправить номер телефона";
 const PHONE_KB = {
-  keyboard: [[{ text: "📱 Отправить номер телефона", request_contact: true }]],
+  keyboard: [[{ text: BTN_SHARE_PHONE, request_contact: true }]],
   resize_keyboard: true,
   one_time_keyboard: true,
 };
+
+function isSharePhoneLabel(text: string): boolean {
+  const t = text.replace(/\s+/g, " ").trim();
+  return t === BTN_SHARE_PHONE || t === "Отправить номер телефона";
+}
+
+/** После share contact привязать telegram_id к whitelist-строке (даже если раньше был другой TG). */
+async function bindStaffTelegram(staff: Staff, tgId: number): Promise<Staff> {
+  if (Number(staff.telegram_id) === tgId) return staff;
+  // unique(telegram_id): освободить этот TG у других строк, затем записать на whitelist.
+  await sb.from("mb_staff").update({ telegram_id: null }).eq("telegram_id", tgId).neq("id", staff.id);
+  const { error } = await sb.from("mb_staff").update({ telegram_id: tgId }).eq("id", staff.id);
+  if (error) {
+    console.error("bindStaffTelegram:", error.message);
+    return staff;
+  }
+  return { ...staff, telegram_id: tgId };
+}
 
 function otpResendKb(purpose: OtpPurpose): { inline_keyboard: Btn[][] } {
   return {
@@ -2327,14 +2346,16 @@ async function acceptStaffComposeText(
 }
 
 async function askPhone(chat: number) {
-  await send(chat,
-    "👋 <b>Бот парка «Маша Босс»</b>\n\n" +
-    "Сотрудникам из whitelist: нажмите «📱 Отправить номер телефона».\n" +
-    "Это должен быть номер этого Telegram, не текст. Кабинет откроется сразу, дальше хватит /start.\n\n" +
-    "Водителям — кнопки в следующем сообщении.",
-    PHONE_KB);
   const [text, kb] = pathChoiceText("Водитель");
-  await send(chat, text, { inline_keyboard: kb });
+  await send(chat,
+    "👋 <b>Бот парка «Маша Босс»</b>\n\n" + text,
+    { inline_keyboard: kb });
+  // request_contact last: a later message makes Telegram show the label
+  // as a plain reply button that does not share the phone number.
+  await send(chat,
+    "Сотрудникам из whitelist: нажмите <b>«📱 Отправить номер телефона»</b> внизу.\n" +
+    "Telegram передаст номер этого аккаунта (не текст). Кабинет откроется сразу, дальше хватит /start.",
+    PHONE_KB);
 }
 
 async function beginNewDriver(chat: number, tgId: number) {
@@ -2823,15 +2844,24 @@ async function onMessage(msg: any) {
     }
 
     if (staffByPhone) {
+      const staffBound = await bindStaffTelegram(staffByPhone, tgId);
       await clearDialog(tgId);
       await send(chat, "✅ Вход сотрудника по телефону из whitelist.", staffKeyboard(false));
-      return openStaffHome(chat, staffByPhone, false);
+      return openStaffHome(chat, staffBound, false);
     }
     await send(chat,
       "Сначала выберите режим на экране /start:\n«🆕 Новый водитель» или «✅ Уже работаю».",
       { remove_keyboard: true });
     const [text, kb] = pathChoiceText("Водитель");
     await send(chat, text, { inline_keyboard: kb });
+    return;
+  }
+
+  if (msg.text && isSharePhoneLabel(String(msg.text))) {
+    await send(chat,
+      "Кнопка прислала текст, а не номер.\n" +
+      "Нажмите <b>«📱 Отправить номер телефона»</b> внизу ещё раз — Telegram спросит «Поделиться номером».",
+      PHONE_KB);
     return;
   }
 
