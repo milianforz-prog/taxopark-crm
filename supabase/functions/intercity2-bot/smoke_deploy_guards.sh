@@ -42,7 +42,13 @@ need index.ts \
   "BTN_DISPATCH" \
   "staff_msg_compose" \
   "dispatch_compose" \
-  "beginDriverDispatchCompose"
+  "beginDriverDispatchCompose" \
+  "request_contact: true" \
+  "request_contact last" \
+  "bindStaffTelegram" \
+  "isSharePhoneLabel" \
+  "one_time_keyboard: false" \
+  "i2 staff contact miss"
 
 need messages.ts \
   "i2_messages" \
