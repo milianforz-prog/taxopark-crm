@@ -1,5 +1,6 @@
 /** Создание профиля нового водителя в Fleet «Империя». */
 import type { SupabaseClient } from "jsr:@supabase/supabase-js@2";
+import { fleetIdempotencyToken } from "./idempotency.ts";
 
 export type Park = {
   id: string;
@@ -27,9 +28,91 @@ export function toFleetPhone(phone: string): string | null {
   return `+${d}`;
 }
 
+/** Обычный мобильный +7 9XX. ИНН из 12 цифр и номер вида +0… сюда не проходит. */
+export function russianMobile(raw: string | null | undefined): string | null {
+  const d = phoneDigits(raw || "");
+  let national = "";
+  if (d.length === 11 && (d.startsWith("7") || d.startsWith("8"))) national = d.slice(1);
+  else if (d.length === 10) national = d;
+  else return null;
+  if (!/^9\d{9}$/.test(national)) return null;
+  return `+7${national}`;
+}
+
+/**
+ * Телефон, по которому Fleet ищет уже стоящего на учёте самозанятого.
+ * Если в «Мой налог» лежит не +7, а те же цифры, что в ИНН, берём телефон Яндекс Про.
+ * ИНН в это поле не подставляем: иначе Яндекс пытается создать ИНН.
+ */
+export function selfemployedLookupPhone(
+  moyNalog: string | null | undefined,
+  yandexPhone: string | null | undefined,
+  inn?: string | null,
+): string | null {
+  const innDigits = phoneDigits(inn || "");
+  const moy = russianMobile(moyNalog);
+  if (moy && phoneDigits(moy) !== innDigits) return moy;
+  const yandex = russianMobile(yandexPhone);
+  if (yandex && phoneDigits(yandex) !== innDigits) return yandex;
+  return null;
+}
+
 export function phoneKey(phone: string): string {
   const d = phoneDigits(phone);
   return d.length >= 10 ? d.slice(-10) : "";
+}
+
+/** Адрес для Fleet. Короче 5 символов Яндекс не принимает как адрес. */
+export function normalizeFleetAddress(raw: string | null | undefined): string | null {
+  const address = String(raw || "").replace(/\s+/g, " ").trim();
+  if (address.length < 5) return null;
+  return address;
+}
+
+/** Метка в начале idempotency-токена, чтобы повтор с адресом не совпал с 400 без адреса. */
+function addressIdempotencyMark(address: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < address.length; i++) {
+    h ^= address.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(36);
+}
+
+/** ИНН физлица: ровно 12 цифр и верные контрольные. Телефон (10–11 цифр) сюда не проходит. */
+export function normalizePersonInn(raw: string | null | undefined): string | null {
+  const digits = String(raw || "").replace(/\D/g, "");
+  if (digits.length !== 12) return null;
+  const n = digits.split("").map((ch) => Number(ch));
+  const mod = (coef: number[], len: number) => {
+    let sum = 0;
+    for (let i = 0; i < len; i++) sum += n[i] * coef[i];
+    return (sum % 11) % 10;
+  };
+  const ok11 = mod([7, 2, 4, 10, 3, 5, 9, 4, 6, 8], 10) === n[10];
+  const ok12 = mod([3, 7, 2, 4, 10, 3, 5, 9, 4, 6, 8], 11) === n[11];
+  return ok11 && ok12 ? digits : null;
+}
+
+/** Текст сотруднику вместо сырого JSON Fleet. */
+export function explainFleetCreateError(err: unknown, taxPhone: string | null): string {
+  const raw = String(err instanceof Error ? err.message : err);
+  if (/cannot_create_inn_for_selfemployed/i.test(raw)) {
+    return (
+      "Яндекс отказался создавать ИНН для самозанятого. " +
+      "В запрос ИНН не кладётся: самозанятого ищем по телефону «Мой налог», " +
+      "а ИНН Яндекс берёт сам. Тип занятости не меняю и плату не списываю."
+    );
+  }
+  if (/taxpayer_unregistered/i.test(raw)) {
+    const phone = taxPhone ? ` ${taxPhone}` : "";
+    return (
+      `Яндекс не нашёл самозанятого по телефону «Мой налог»${phone}. ` +
+      `Этот номер не стоит на учёте. ИНН в запрос не отправлялся, Яндекс сам его не создаёт. ` +
+      `Если самозанятости нет — отклоните заявку, пусть водитель подаст её как штатный.`
+    );
+  }
+  return `Не удалось добавить в Fleet: ${raw.slice(0, 280)}`;
 }
 
 export function splitFio(raw: string): { last_name: string; first_name: string; middle_name: string | null } {
@@ -162,9 +245,7 @@ export async function ensureShiftBalanceLimit(p: Park, driverId: string): Promis
     block_orders_on_balance_below_limit: false,
   };
   const body = { ...profile, account };
-  const idem = `imbl${driverId}${crypto.randomUUID()}`
-    .replace(/[^a-zA-Z0-9]/g, "")
-    .slice(0, 32);
+  const idem = fleetIdempotencyToken(`imbl${driverId}${crypto.randomUUID()}`);
   await fleetJson(
     p,
     "PUT",
@@ -203,9 +284,7 @@ export async function setDriverWorkPercent(
   const body = { ...profile, account };
   // Случайная часть спереди: иначе uuid срезается и повторный PUT в тот же день
   // Яндекс считает уже выполненным и не возвращает условие на 3%.
-  const idem = `${crypto.randomUUID()}imwr${driverId}p${percent}`
-    .replace(/[^a-zA-Z0-9]/g, "")
-    .slice(0, 32);
+  const idem = fleetIdempotencyToken(`${crypto.randomUUID()}imwr${driverId}p${percent}`);
   await fleetJson(
     p,
     "PUT",
@@ -248,7 +327,11 @@ export type CreateDriverInput = {
   /** Телефон для «Мой налог» (самозанятый); по умолчанию = phone */
   selfemployedPhone?: string;
   taxSystem?: TaxSystem;
-  /** Адрес регистрации (обязателен для ИП) */
+  /**
+   * Адрес регистрации или пребывания.
+   * Fleet требует его у всех типов занятости: уходит в
+   * `person.contact_info.address` и `person.id_doc.address`.
+   */
   idDocAddress?: string;
   /** НДС для УСН/УСНП: true/false */
   valueAddedTax?: boolean;
@@ -283,20 +366,41 @@ export async function createDriverInPark(
     console.error("work rule by percent fallback:", parkPercent, e);
     workRuleId = await resolveDefaultWorkRuleId(p);
   }
+  const address = normalizeFleetAddress(input.idDocAddress);
+  if (!address) throw new Error("Нужен адрес регистрации или пребывания");
+  const innDigits = String(input.inn || "").replace(/\D/g, "");
+  const inn = normalizePersonInn(input.inn);
+  if (input.employmentType !== "selfemployed" && innDigits && !inn) {
+    throw new Error("ИНН должен быть 12 цифр физлица. Телефон в ИНН не отправляю.");
+  }
+  const taxPhone = input.employmentType === "selfemployed"
+    ? selfemployedLookupPhone(input.selfemployedPhone, input.phone, inn || innDigits)
+    : null;
+  if (input.employmentType === "selfemployed" && !taxPhone) {
+    throw new Error(
+      "Телефон «Мой налог» должен быть обычным +7. ИНН в телефон и в запрос Fleet не кладу.",
+    );
+  }
   const hire = new Date().toISOString().slice(0, 10);
   const country = input.licenseCountry.toLowerCase().slice(0, 3);
-  const idem = `imnew${input.telegramId}${phoneKey(phone)}${input.licenseNumber}${input.employmentType}`
-    .replace(/[^a-zA-Z0-9]/g, "")
-    .slice(0, 32);
+  // Хеш в начале: повтор не должен попасть в токен прошлого 400.
+  // Для самозанятого в хеш входит телефон поиска, не ИНН: ИНН в запрос не кладём.
+  // Сам хеш — base36 от 32 бит, вместе с «imi» это 4–10 символов.
+  // Fleet принимает только 16–64 символа. Короткий токен даёт 400, водителя не создаёт.
+  const idemSeed = input.employmentType === "selfemployed"
+    ? `se|${taxPhone}|${address}|${input.telegramId}`
+    : `${inn || "noinn"}|${address}|${input.telegramId}`;
+  const idem = fleetIdempotencyToken(
+    `imi${addressIdempotencyMark(idemSeed)}`,
+  );
 
   let employment: Record<string, unknown>;
   if (input.employmentType === "selfemployed") {
-    const taxPhone = toFleetPhone(input.selfemployedPhone || input.phone);
-    if (!taxPhone) throw new Error("Некорректный телефон для самозанятого");
+    // Только телефон. tax_identification_number заставляет Яндекс создавать ИНН
+    // и отвечает cannot_create_inn_for_selfemployed.
     employment = { type: "selfemployed", phone: taxPhone };
   } else if (input.employmentType === "individual_entrepreneur") {
     if (!input.taxSystem) throw new Error("Укажите систему налогообложения ИП");
-    if (!input.idDocAddress?.trim()) throw new Error("Для ИП нужен адрес регистрации");
     employment = { type: "individual_entrepreneur", tax_system: input.taxSystem };
   } else {
     employment = { type: "park_employee" };
@@ -308,18 +412,16 @@ export async function createDriverInPark(
       first_name: fio.first_name,
       ...(fio.middle_name ? { middle_name: fio.middle_name } : {}),
     },
-    contact_info: { phone },
+    contact_info: { phone, address },
     driver_license: {
       country,
       number: input.licenseNumber.replace(/\s/g, ""),
       issue_date: input.licenseIssue,
       expiry_date: input.licenseExpiry,
     },
+    id_doc: { address },
   };
-  if (input.inn) person.tax_identification_number = String(input.inn).replace(/\D/g, "");
-  if (input.employmentType === "individual_entrepreneur") {
-    person.id_doc = { address: String(input.idDocAddress).trim() };
-  }
+  if (inn && input.employmentType !== "selfemployed") person.tax_identification_number = inn;
   if (
     input.employmentType === "individual_entrepreneur" &&
     (input.taxSystem === "USN" || input.taxSystem === "USNP") &&
@@ -369,7 +471,7 @@ export async function createDriverInPark(
         "POST",
         `/v1/parks/contractors/approval?contractor_profile_id=${encodeURIComponent(driverId)}`,
         { decision: "accept" },
-        { "X-Idempotency-Token": idem.slice(0, 30) + "ap" },
+        { "X-Idempotency-Token": fleetIdempotencyToken(idem.slice(0, 30) + "ap") },
       );
     }
   } catch (e) {

@@ -1,5 +1,6 @@
 /** Кабинет сотрудника в боте «Империя» (без веб-CRM). */
 import type { SupabaseClient } from "jsr:@supabase/supabase-js@2";
+import { normalizePersonInn } from "./park_add.ts";
 
 export type Staff = {
   id: string;
@@ -911,15 +912,34 @@ export async function staffReferralPage(
     .select("id, referral_code, bonus_balance, phone, note")
     .eq("id", staff.id)
     .maybeSingle();
-  const code = fresh?.referral_code || staff.referral_code || null;
-  const balance = Number(fresh?.bonus_balance ?? staff.bonus_balance ?? 0);
+  let code = fresh?.referral_code || staff.referral_code || null;
+  let balance = Number(fresh?.bonus_balance ?? staff.bonus_balance ?? 0);
+  let payoutStaffId = staff.id;
+  let programNote = fresh?.note || staff.note || "";
+  let viewingOwnCode = true;
+  if (!code && staff.role === "owner") {
+    const { data: program } = await sb.from("imperia_staff")
+      .select("id, referral_code, bonus_balance, note")
+      .eq("active", true)
+      .not("referral_code", "is", null)
+      .order("referral_code")
+      .limit(1)
+      .maybeSingle();
+    if (program?.referral_code) {
+      code = String(program.referral_code);
+      balance = Number(program.bonus_balance || 0);
+      payoutStaffId = String(program.id);
+      programNote = program.note ? String(program.note) : programNote;
+      viewingOwnCode = false;
+    }
+  }
   const link = code && botUsername
     ? `https://t.me/${botUsername}?start=ref_${code}`
     : null;
 
   const { data: payouts } = await sb.from("imperia_referral_payouts")
     .select("amount, status, driver_id, created_at, paid_at, note")
-    .eq("staff_id", staff.id)
+    .eq("staff_id", payoutStaffId)
     .order("created_at", { ascending: false })
     .limit(12);
 
@@ -930,10 +950,12 @@ export async function staffReferralPage(
 
   const lines = [
     "🎁 <b>Рефералка</b>",
-    fresh?.note ? `Сотрудник: ${esc(fresh.note)}` : "",
+    viewingOwnCode
+      ? (programNote ? `Сотрудник: ${esc(programNote)}` : "")
+      : `Кабинет админа. Своего кода нет. Ниже код, который уже выдан: ${esc(programNote || "сотрудник")}.`,
     code
       ? `Код: <code>${esc(code)}</code>`
-      : "Код не выдан. Owner может прописать <code>referral_code</code> в imperia_staff.",
+      : "У этой учётки кода нет. Уже выданный код бот не стирает.",
     link ? `Ссылка:\n<code>${esc(link)}</code>` : (botUsername ? "" : "Username бота пока неизвестен — откройте раздел ещё раз."),
     `Бонусный баланс: <b>${balance.toFixed(0)} ₽</b>` +
       (pendingCount
@@ -1030,6 +1052,7 @@ export type ParkApplication = {
   referral_code_used?: string | null;
   start_payload?: string | null;
   driver_id?: string | null;
+  payload?: Record<string, unknown> | null;
 };
 
 export async function staffAppsPage(
@@ -1090,9 +1113,18 @@ export async function staffAppCard(
       ? `Авто: <b>${esc([row.car_brand, row.car_model].filter(Boolean).join(" "))}</b>`
       : "",
     formatDriverCatalogClass(row),
-    row.selfemployed_phone ? `Мой налог: ${esc(row.selfemployed_phone)}` : "",
+    row.employment_type === "selfemployed"
+      ? `Мой налог: телефон ${row.selfemployed_phone ? esc(row.selfemployed_phone) : "<b>нет</b>"}`
+      : (row.selfemployed_phone ? `Мой налог: ${esc(row.selfemployed_phone)}` : ""),
+    row.employment_type === "selfemployed"
+      ? (normalizePersonInn(row.payload && typeof row.payload.inn === "string" ? row.payload.inn : "")
+        ? `ИНН: <code>${esc(String(row.payload?.inn || ""))}</code>`
+        : "ИНН: <b>нет</b> — бот спросит 12 цифр, телефон в ИНН не отправит")
+      : "",
     row.tax_system ? `Налогообложение: ${esc(row.tax_system)}` : "",
-    row.id_doc_address ? `Адрес ИП: ${esc(row.id_doc_address)}` : "",
+    row.id_doc_address
+      ? `Адрес: ${esc(row.id_doc_address)}`
+      : (row.status === "pending" ? "Адрес: <b>нет</b> — бот спросит перед отправкой в Fleet" : ""),
     row.value_added_tax != null ? `НДС: ${row.value_added_tax ? "да" : "нет"}` : "",
     `ВУ: ${esc(row.license_number)} · ${esc(row.license_country)}`,
     `ВУ даты: ${esc(row.license_issue)} — ${esc(row.license_expiry)}`,

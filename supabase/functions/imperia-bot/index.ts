@@ -69,7 +69,10 @@ import {
   canAffordShiftCharge,
   createDriverInPark,
   ensureShiftBalanceLimit,
+  explainFleetCreateError,
   findInParkByPhone,
+  normalizeFleetAddress,
+  normalizePersonInn,
   isBelowShiftBalanceFloor,
   listWorkRules,
   NEW_DRIVER_PARK_PERCENT,
@@ -79,10 +82,12 @@ import {
   SHIFT_BALANCE_FLOOR,
   SHIFT_OFF_PARK_PERCENT,
   SHIFT_ON_PARK_PERCENT,
+  russianMobile,
   toFleetPhone,
   type EmploymentType,
   type TaxSystem,
 } from "./park_add.ts";
+import { fleetIdempotencyToken } from "./idempotency.ts";
 import {
   issueOtp,
   smsAuthDisabled,
@@ -316,12 +321,63 @@ async function referralFromStartArg(startArg: string): Promise<Record<string, un
   const m = raw.match(/^ref[_-]?([a-zA-Z0-9]{2,32})$/i);
   if (!m) return { start_payload: raw };
   const hit = await resolveReferralCode(m[1]);
-  if (!hit) return { start_payload: raw };
+  if (!hit) return { start_payload: raw, referral_code_used: m[1].toLowerCase() };
   return {
     start_payload: raw,
     referral_code_used: hit.code,
     referrer_staff_id: hit.staff_id,
   };
+}
+
+/**
+ * Заявка с ref_* не может сохраниться без реферала.
+ * Обычный /start без ссылки сюда не попадает: у него нет start_payload.
+ * Если человек уже пришёл по ссылке, а повторный /start или новая анкета
+ * стёрли поля, берём их из ещё не закрытой заявки того же Telegram.
+ */
+async function referralForSubmit(
+  tgId: number,
+  payload: Record<string, unknown>,
+): Promise<{ referrer_staff_id: string | null; referral_code_used: string | null; start_payload: string | null }> {
+  let ref = referralFromPayload(payload);
+  if (ref.start_payload && !ref.referrer_staff_id) {
+    const again = referralFromPayload(await referralFromStartArg(ref.start_payload));
+    if (again.referrer_staff_id || again.referral_code_used) {
+      ref = {
+        referrer_staff_id: again.referrer_staff_id || ref.referrer_staff_id,
+        referral_code_used: again.referral_code_used || ref.referral_code_used,
+        start_payload: ref.start_payload || again.start_payload,
+      };
+    }
+  }
+  if (!ref.referrer_staff_id) {
+    const { data: prev } = await sb.from("imperia_park_applications")
+      .select("referrer_staff_id, referral_code_used, start_payload")
+      .eq("telegram_id", tgId)
+      .eq("status", "pending")
+      .not("referral_code_used", "is", null)
+      .order("created_at", { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    if (prev?.referral_code_used) {
+      ref = {
+        referrer_staff_id: prev.referrer_staff_id ? String(prev.referrer_staff_id) : ref.referrer_staff_id,
+        referral_code_used: String(prev.referral_code_used),
+        start_payload: prev.start_payload ? String(prev.start_payload) : ref.start_payload,
+      };
+    }
+  }
+  if (ref.start_payload && !ref.referrer_staff_id) {
+    const again = referralFromPayload(await referralFromStartArg(ref.start_payload));
+    if (again.referrer_staff_id) {
+      ref = {
+        referrer_staff_id: again.referrer_staff_id,
+        referral_code_used: again.referral_code_used || ref.referral_code_used,
+        start_payload: ref.start_payload,
+      };
+    }
+  }
+  return ref;
 }
 
 // ---------- Telegram ----------
@@ -1676,14 +1732,11 @@ async function chargeConnectFeeAndMaybeBonus(
 }
 
 /**
- * Fleet X-Idempotency-Token max 32 chars.
  * IMPORTANT: put the varying part (date / day key) FIRST — a UUID without dashes is
  * already 32 chars, so `${uuid}${date}`.slice(0,32) dropped the date and made every
  * daily shift charge collide with day 1 (Fleet no-op, charge_count still ++).
+ * Сам формат токена — fleetIdempotencyToken: 16–32 буквы и цифры.
  */
-function fleetIdempotencyToken(raw: string): string {
-  return String(raw || "").replace(/[^a-zA-Z0-9]/g, "").slice(0, 32);
-}
 
 /** Idempotency for shift debits: `sYYYYMMDD` + truncated shift id. */
 function shiftChargeIdempotency(shiftId: string, when = new Date()): string {
@@ -2595,7 +2648,13 @@ async function notifyStaffNewApplication(
 }
 
 async function beginExistingDriver(chat: number, tgId: number) {
-  await setDialog(tgId, "exist_yandex_phone", {});
+  const prev = await getDialog(tgId);
+  const keep = referralFromPayload(prev?.payload);
+  await setDialog(tgId, "exist_yandex_phone", {
+    ...(keep.referrer_staff_id ? { referrer_staff_id: keep.referrer_staff_id } : {}),
+    ...(keep.referral_code_used ? { referral_code_used: keep.referral_code_used } : {}),
+    ...(keep.start_payload ? { start_payload: keep.start_payload } : {}),
+  });
   const smsHint = smsAuthDisabled()
     ? "SMS-подтверждение временно отключено — после номера откроется кабинет."
     : "На этот номер придёт SMS с кодом подтверждения.";
@@ -2854,6 +2913,91 @@ async function beginVuAfterCar(chat: number, tgId: number, payload: Record<strin
     { remove_keyboard: true });
 }
 
+const FLEET_ADDRESS_ASK =
+  "Введите <b>адрес регистрации или временного пребывания</b> в России.\n" +
+  "Яндекс не создаёт профиль без адреса. Напишите его полностью, одним сообщением:";
+
+async function submitNewParkApplication(
+  chat: number,
+  tgId: number,
+  payload: Record<string, unknown>,
+) {
+  const address = normalizeFleetAddress(payload.id_doc_address ? String(payload.id_doc_address) : "");
+  if (!address) {
+    await setDialog(tgId, "new_reg_address", payload);
+    return send(chat, FLEET_ADDRESS_ASK);
+  }
+  const emp = String(payload.employment_type || "park_employee") as EmploymentType;
+  const yandexPhone = String(payload.yandex_phone || "");
+  const ref = await referralForSubmit(tgId, payload);
+  if (ref.start_payload && /^ref[_-]/i.test(ref.start_payload) && !ref.referral_code_used) {
+    console.error("referral dropped on submit", tgId);
+    await setDialog(tgId, "new_reg_address", payload);
+    return send(chat, "Не сохранил заявку: ссылка приглашения есть, а код реферала не записался. Нажмите ссылку приглашения ещё раз.");
+  }
+  await sb.from("imperia_park_applications")
+    .update({ status: "rejected", reject_reason: "заменена новой заявкой", reviewed_at: new Date().toISOString() })
+    .eq("telegram_id", tgId).eq("status", "pending");
+  const city = (payload.city === "msk" || payload.city === "other" || payload.city === "spb")
+    ? payload.city
+    : "spb";
+  const parkPercent = Number(payload.park_percent) || NEW_DRIVER_PARK_PERCENT;
+  const carBrand = payload.car_brand ? String(payload.car_brand) : null;
+  const carModel = payload.car_model ? String(payload.car_model) : null;
+  const carClass = payload.car_class && CAR_CLASSES.includes(payload.car_class as CarClass)
+    ? String(payload.car_class)
+    : null;
+  const { data: app, error } = await sb.from("imperia_park_applications").insert({
+    telegram_id: tgId,
+    status: "pending",
+    full_name: String(payload.full_name || ""),
+    yandex_phone: yandexPhone,
+    employment_type: emp,
+    selfemployed_phone: payload.selfemployed_phone ? String(payload.selfemployed_phone) : null,
+    tax_system: payload.tax_system ? String(payload.tax_system) : null,
+    id_doc_address: address,
+    value_added_tax: typeof payload.value_added_tax === "boolean" ? payload.value_added_tax : null,
+    license_number: String(payload.license_number || ""),
+    license_country: String(payload.license_country || "kgz"),
+    license_issue: String(payload.license_issue || ""),
+    license_expiry: String(payload.license_expiry || ""),
+    city,
+    park_percent: parkPercent,
+    car_brand: carBrand,
+    car_model: carModel,
+    car_class: carClass,
+    referrer_staff_id: ref.referrer_staff_id,
+    referral_code_used: ref.referral_code_used,
+    start_payload: ref.start_payload,
+    payload: {
+      ...payload,
+      id_doc_address: address,
+      ...(ref.referrer_staff_id ? { referrer_staff_id: ref.referrer_staff_id } : {}),
+      ...(ref.referral_code_used ? { referral_code_used: ref.referral_code_used } : {}),
+      ...(ref.start_payload ? { start_payload: ref.start_payload } : {}),
+    },
+  }).select("id").single();
+  if (error || !app) {
+    console.error("app insert:", error);
+    await setDialog(tgId, "new_reg_address", payload);
+    return send(chat, "❌ Не удалось сохранить заявку. Пришлите адрес ещё раз или нажмите /start.");
+  }
+  await clearDialog(tgId);
+  await notifyStaffNewApplication(
+    app.id, String(payload.full_name || ""), yandexPhone, emp, city, parkPercent,
+    carBrand, carModel, carClass,
+  );
+  const carLine = carBrand || carModel
+    ? `\nАвто: <b>${esc([carBrand, carModel].filter(Boolean).join(" "))}</b>` +
+      (carClass ? ` · ${esc(formatCatalogClass(carClass as CarClass))}` : "")
+    : "";
+  return send(chat,
+    "✅ <b>Заявка отправлена</b> сотрудникам парка." + carLine + "\n\n" +
+    "Когда админ или сотрудник подтвердит — вас добавят в парк «Империя» и откроется кабинет.\n" +
+    "Пока ждёте, можно написать /start.",
+    { remove_keyboard: true });
+}
+
 async function handleOtpCodeInput(
   chat: number,
   tgId: number,
@@ -2966,10 +3110,12 @@ async function onMessage(msg: any) {
         { remove_keyboard: true });
     }
     if (step === "new_self_phone") {
-      const fleet = toFleetPhone(phone);
-      if (!fleet) return send(chat, "Не понял номер. Введите ещё раз или кнопкой контакта.");
-      await setDialog(tgId, "new_yandex_phone", { ...dialog!.payload, selfemployed_phone: fleet });
-      return askYandexPhone(chat);
+      const fleet = russianMobile(phone);
+      if (!fleet) return send(chat, "Нужен обычный телефон +7 из «Мой налог». ИНН из 12 цифр сюда не записываю.");
+      await setDialog(tgId, "new_self_inn", { ...dialog!.payload, selfemployed_phone: fleet });
+      return send(chat,
+        "ИНН самозанятого: <b>12 цифр</b>.\nТелефон сюда не подходит — в ИНН его не отправлю.",
+        { remove_keyboard: true });
     }
 
     if (staffByPhone) {
@@ -2992,7 +3138,33 @@ async function onMessage(msg: any) {
 
   if (msg.text === "/start" || String(msg.text || "").startsWith("/start ")) {
     const startArg = String(msg.text || "").replace(/^\/start(?:@\w+)?\s*/i, "").trim();
-    const refPayload = startArg ? await referralFromStartArg(startArg) : {};
+    let refPayload = startArg ? await referralFromStartArg(startArg) : {};
+    if (!startArg) {
+      const kept = referralFromPayload(dialog?.payload);
+      if (kept.referral_code_used || kept.referrer_staff_id || kept.start_payload) {
+        refPayload = {
+          ...(kept.start_payload ? { start_payload: kept.start_payload } : {}),
+          ...(kept.referral_code_used ? { referral_code_used: kept.referral_code_used } : {}),
+          ...(kept.referrer_staff_id ? { referrer_staff_id: kept.referrer_staff_id } : {}),
+        };
+      } else {
+        const { data: prevApp } = await sb.from("imperia_park_applications")
+          .select("referrer_staff_id, referral_code_used, start_payload")
+          .eq("telegram_id", tgId)
+          .eq("status", "pending")
+          .not("referral_code_used", "is", null)
+          .order("created_at", { ascending: false })
+          .limit(1)
+          .maybeSingle();
+        if (prevApp?.referral_code_used) {
+          refPayload = {
+            ...(prevApp.start_payload ? { start_payload: String(prevApp.start_payload) } : {}),
+            referral_code_used: String(prevApp.referral_code_used),
+            ...(prevApp.referrer_staff_id ? { referrer_staff_id: String(prevApp.referrer_staff_id) } : {}),
+          };
+        }
+      }
+    }
     await clearDialog(tgId);
     if (Object.keys(refPayload).length) {
       await setDialog(tgId, "path_choice", refPayload);
@@ -3044,15 +3216,33 @@ async function onMessage(msg: any) {
       return askCity(chat);
     }
     if (dialog.step === "new_self_phone") {
-      const fleet = toFleetPhone(String(msg.text));
-      if (!fleet) return send(chat, "Введите телефон для «Мой налог», например <code>+79991234567</code>.");
+      const fleet = russianMobile(String(msg.text));
+      if (!fleet) {
+        return send(chat, "Нужен обычный телефон +7 из «Мой налог», например <code>+79991234567</code>. ИНН из 12 цифр сюда не записываю.");
+      }
       payload.selfemployed_phone = fleet;
+      await setDialog(tgId, "new_self_inn", payload);
+      return send(chat,
+        "ИНН самозанятого: <b>12 цифр</b>.\nТелефон сюда не подходит — в ИНН его не отправлю.");
+    }
+    if (dialog.step === "new_self_inn") {
+      const inn = normalizePersonInn(String(msg.text));
+      if (!inn) {
+        return send(chat, "Нужен ИНН физлица из <b>12 цифр</b>. Номер телефона не записываю.");
+      }
+      payload.inn = inn;
       await setDialog(tgId, "new_yandex_phone", payload);
       return askYandexPhone(chat);
     }
+    if (dialog.step === "new_reg_address") {
+      const address = normalizeFleetAddress(String(msg.text));
+      if (!address) return send(chat, "Адрес слишком короткий. Напишите полностью, как в документах:");
+      payload.id_doc_address = address;
+      return submitNewParkApplication(chat, tgId, payload);
+    }
     if (dialog.step === "new_ie_address") {
-      payload.id_doc_address = String(msg.text).trim();
-      if (payload.id_doc_address.length < 5) return send(chat, "Укажите адрес регистрации ИП полностью:");
+      payload.id_doc_address = normalizeFleetAddress(String(msg.text)) || "";
+      if (!payload.id_doc_address) return send(chat, "Укажите адрес регистрации ИП полностью:");
       const tax = String(payload.tax_system || "");
       if (tax === "USN" || tax === "USNP") {
         await setDialog(tgId, "new_ie_vat", payload);
@@ -3115,65 +3305,7 @@ async function onMessage(msg: any) {
       const iso = parseRuDate(String(msg.text));
       if (!iso) return send(chat, "Срок действия ВУ в формате <b>ДД.ММ.ГГГГ</b>:");
       payload.license_expiry = iso;
-      const emp = String(payload.employment_type || "park_employee") as EmploymentType;
-      const yandexPhone = String(payload.yandex_phone || "");
-      // одна активная заявка на telegram
-      await sb.from("imperia_park_applications")
-        .update({ status: "rejected", reject_reason: "заменена новой заявкой", reviewed_at: new Date().toISOString() })
-        .eq("telegram_id", tgId).eq("status", "pending");
-      const city = (payload.city === "msk" || payload.city === "other" || payload.city === "spb")
-        ? payload.city
-        : "spb";
-      const parkPercent = Number(payload.park_percent) || NEW_DRIVER_PARK_PERCENT;
-      const carBrand = payload.car_brand ? String(payload.car_brand) : null;
-      const carModel = payload.car_model ? String(payload.car_model) : null;
-      const carClass = payload.car_class && CAR_CLASSES.includes(payload.car_class as CarClass)
-        ? String(payload.car_class)
-        : null;
-      const ref = referralFromPayload(payload);
-      const { data: app, error } = await sb.from("imperia_park_applications").insert({
-        telegram_id: tgId,
-        status: "pending",
-        full_name: String(payload.full_name || ""),
-        yandex_phone: yandexPhone,
-        employment_type: emp,
-        selfemployed_phone: payload.selfemployed_phone ? String(payload.selfemployed_phone) : null,
-        tax_system: payload.tax_system ? String(payload.tax_system) : null,
-        id_doc_address: payload.id_doc_address ? String(payload.id_doc_address) : null,
-        value_added_tax: typeof payload.value_added_tax === "boolean" ? payload.value_added_tax : null,
-        license_number: String(payload.license_number || ""),
-        license_country: String(payload.license_country || "kgz"),
-        license_issue: String(payload.license_issue || ""),
-        license_expiry: iso,
-        city,
-        park_percent: parkPercent,
-        car_brand: carBrand,
-        car_model: carModel,
-        car_class: carClass,
-        referrer_staff_id: ref.referrer_staff_id,
-        referral_code_used: ref.referral_code_used,
-        start_payload: ref.start_payload,
-        payload,
-      }).select("id").single();
-      if (error || !app) {
-        console.error("app insert:", error);
-        await setDialog(tgId, "new_vu_expiry", payload);
-        return send(chat, "❌ Не удалось сохранить заявку. Попробуйте ещё раз или /start.");
-      }
-      await clearDialog(tgId);
-      await notifyStaffNewApplication(
-        app.id, String(payload.full_name || ""), yandexPhone, emp, city, parkPercent,
-        carBrand, carModel, carClass,
-      );
-      const carLine = carBrand || carModel
-        ? `\nАвто: <b>${esc([carBrand, carModel].filter(Boolean).join(" "))}</b>` +
-          (carClass ? ` · ${esc(formatCatalogClass(carClass as CarClass))}` : "")
-        : "";
-      return send(chat,
-        "✅ <b>Заявка отправлена</b> сотрудникам парка." + carLine + "\n\n" +
-        "Когда админ или сотрудник подтвердит — вас добавят в парк «Империя» и откроется кабинет.\n" +
-        "Пока ждёте, можно написать /start.",
-        { remove_keyboard: true });
+      return submitNewParkApplication(chat, tgId, payload);
     }
   }
 
@@ -3192,6 +3324,85 @@ async function onMessage(msg: any) {
     return askPhone(chat);
   }
 
+  if (staff && dialog?.step === "staff_app_address" && msg.text && !msg.text.startsWith("/")) {
+    const pOk = await park();
+    if (!pOk) {
+      await clearDialog(tgId);
+      return send(chat, "Парк недоступен.", staffKeyboard(!!linked));
+    }
+    const address = normalizeFleetAddress(String(msg.text));
+    if (!address) {
+      return send(chat, "Адрес слишком короткий. Напишите полностью, как в документах:");
+    }
+    const appId = String(dialog.payload.app_id || "");
+    if (!appId) {
+      await clearDialog(tgId);
+      return send(chat, "Сессия сброшена. Откройте заявку и нажмите «В парк» ещё раз.", staffKeyboard(!!linked));
+    }
+    const { data: saved, error } = await sb.from("imperia_park_applications")
+      .update({ id_doc_address: address })
+      .eq("id", appId)
+      .eq("status", "pending")
+      .select("id")
+      .maybeSingle();
+    if (error || !saved) {
+      await clearDialog(tgId);
+      return send(chat, "Заявка уже обработана или не найдена.", staffKeyboard(!!linked));
+    }
+    await clearDialog(tgId);
+    await send(chat, "Адрес сохранил, добавляю в парк…");
+    return approveParkApplication(chat, 0, tgId, appId, pOk);
+  }
+  if (staff && dialog?.step === "staff_app_inn" && msg.text && !msg.text.startsWith("/")) {
+    const pOk = await park();
+    if (!pOk) {
+      await clearDialog(tgId);
+      return send(chat, "Парк недоступен.", staffKeyboard(!!linked));
+    }
+    const appId = String(dialog.payload.app_id || "");
+    if (!appId) {
+      await clearDialog(tgId);
+      return send(chat, "Сессия сброшена. Откройте заявку и нажмите «В парк» ещё раз.", staffKeyboard(!!linked));
+    }
+    const digits = String(msg.text).replace(/\D/g, "");
+    const inn = normalizePersonInn(String(msg.text));
+    if (digits.length === 12) {
+      if (!inn) {
+        return send(chat, "Контрольные цифры ИНН не сходятся. Телефон в ИНН не записываю. Пришлите ИНН из 12 цифр.");
+      }
+      const { data: row } = await sb.from("imperia_park_applications")
+        .select("payload").eq("id", appId).eq("status", "pending").maybeSingle();
+      if (!row) {
+        await clearDialog(tgId);
+        return send(chat, "Заявка уже обработана или не найдена.", staffKeyboard(!!linked));
+      }
+      const prev = row.payload && typeof row.payload === "object" ? row.payload as Record<string, unknown> : {};
+      const { error } = await sb.from("imperia_park_applications")
+        .update({ payload: { ...prev, inn } })
+        .eq("id", appId)
+        .eq("status", "pending");
+      if (error) {
+        return send(chat, `❌ Не сохранил ИНН: ${esc(error.message.slice(0, 160))}`);
+      }
+      await clearDialog(tgId);
+      await send(chat, "ИНН сохранил. Телефон в ИНН не подставлял, добавляю в парк…");
+      return approveParkApplication(chat, 0, tgId, appId, pOk);
+    }
+    if (digits.length === 10 || digits.length === 11) {
+      const phone = toFleetPhone(String(msg.text));
+      if (!phone) return send(chat, "Не понял номер. Нужен +7… или ИНН из 12 цифр.");
+      const { error } = await sb.from("imperia_park_applications")
+        .update({ selfemployed_phone: phone })
+        .eq("id", appId)
+        .eq("status", "pending");
+      if (error) return send(chat, `❌ Не сохранил телефон: ${esc(error.message.slice(0, 160))}`);
+      return send(chat,
+        `Телефон «Мой налог» заменил на <b>${esc(phone)}</b>.\n` +
+        "Это по-прежнему телефон, не ИНН. В Fleet не отправляю.\n" +
+        "Теперь пришлите <b>ИНН из 12 цифр</b>.");
+    }
+    return send(chat, "Нужен ИНН из 12 цифр или другой телефон «Мой налог» (+7…). Телефон в ИНН не записываю.");
+  }
   if (staff && dialog?.step?.startsWith("staff_add") && msg.text && !msg.text.startsWith("/")) {
     const asOwner = dialog.step === "staff_add_owner";
     const result = await addStaffMember(sb, staff, msg.text, asOwner);
@@ -3466,6 +3677,142 @@ async function onMessage(msg: any) {
   await send(chat, text, { inline_keyboard: kb });
 }
 
+async function approveParkApplication(
+  chat: number,
+  msgId: number,
+  staffTg: number,
+  appId: string,
+  p: Park,
+) {
+  const { data: app } = await sb.from("imperia_park_applications").select("*").eq("id", appId).maybeSingle();
+  if (!app || app.status !== "pending") {
+    return send(chat, "Заявка уже обработана.");
+  }
+  const address = normalizeFleetAddress(app.id_doc_address ? String(app.id_doc_address) : "");
+  if (!address) {
+    await setDialog(staffTg, "staff_app_address", { app_id: appId });
+    return send(chat,
+      "Для Яндекса нужен <b>адрес регистрации или пребывания</b>.\n" +
+      "В анкете его нет, поэтому в Fleet ещё ничего не отправлял.\n" +
+      "Напишите адрес одним сообщением — после этого добавлю заявку в парк.");
+  }
+  const payloadInn = app.payload && typeof app.payload === "object"
+    ? (app.payload as Record<string, unknown>).inn
+    : "";
+  const inn = normalizePersonInn(payloadInn ? String(payloadInn) : "");
+  if (app.employment_type === "selfemployed" && !inn) {
+    await setDialog(staffTg, "staff_app_inn", { app_id: appId });
+    const taxPhone = app.selfemployed_phone ? String(app.selfemployed_phone) : "не указан";
+    const yandex = app.yandex_phone ? String(app.yandex_phone) : "";
+    const different = yandex && yandex !== taxPhone
+      ? `\nТелефон Яндекс Про другой: <b>${esc(yandex)}</b>.`
+      : "";
+    return send(chat,
+      `Самозанятый. В «Мой налог» записан <b>${esc(taxPhone)}</b>.` +
+      different +
+      `\n\nВ Fleet ИНН не отправляю: Яндекс ищет самозанятого по телефону и сам берёт ИНН. ` +
+      `Если прислать ИНН, Яндекс пытается его создать и отвечает <b>cannot_create_inn_for_selfemployed</b>.` +
+      `\n\nВ анкете всё равно нужен <b>ИНН из 12 цифр</b>, но в запрос он не попадает.` +
+      `\nЕсли телефон «Мой налог» не обычный +7 — сначала номер +7…, затем ИНН. Не-телефон в запрос не кладу, тогда беру телефон Яндекс Про.` +
+      `\nЕсли учёта нет — отклоните заявку, пусть водитель подаст её как штатный.`);
+  }
+  try {
+    const city = (app.city === "msk" || app.city === "other" || app.city === "spb")
+      ? app.city
+      : "spb";
+    // Все новые водители — 3% (смена потом поднимает до 6%).
+    const parkPercent = NEW_DRIVER_PARK_PERCENT;
+    const { driverId } = await createDriverInPark(sb, p, {
+      phone: String(app.yandex_phone),
+      fullName: String(app.full_name),
+      licenseNumber: String(app.license_number),
+      licenseCountry: String(app.license_country || "kgz"),
+      licenseIssue: String(app.license_issue).slice(0, 10),
+      licenseExpiry: String(app.license_expiry).slice(0, 10),
+      telegramId: Number(app.telegram_id),
+      employmentType: app.employment_type as EmploymentType,
+      selfemployedPhone: app.selfemployed_phone ? String(app.selfemployed_phone) : undefined,
+      taxSystem: app.tax_system as TaxSystem | undefined,
+      inn: inn || undefined,
+      idDocAddress: address,
+      valueAddedTax: typeof app.value_added_tax === "boolean" ? app.value_added_tax : undefined,
+      city,
+      parkPercent,
+      carBrand: app.car_brand ? String(app.car_brand) : undefined,
+      carModel: app.car_model ? String(app.car_model) : undefined,
+      carClass: app.car_class ? String(app.car_class) : undefined,
+      carClassSource: app.car_class ? "catalog" : undefined,
+    });
+    await sb.from("imperia_park_applications").update({
+      status: "approved",
+      driver_id: driverId,
+      reviewed_by_telegram_id: staffTg,
+      reviewed_at: new Date().toISOString(),
+    }).eq("id", appId);
+    await finishParkAddAndOpenCabinet(
+      Number(app.telegram_id),
+      Number(app.telegram_id),
+      p,
+      driverId,
+      String(app.yandex_phone),
+    );
+
+    // Плата 3000 ₽ только для новых (этот флоу = path=new). Existing сюда не попадает.
+    let referrerStaffId = app.referrer_staff_id ? String(app.referrer_staff_id) : null;
+    let referralCode = app.referral_code_used ? String(app.referral_code_used) : null;
+    const startPayload = app.start_payload ? String(app.start_payload) : "";
+    if (startPayload && (!referrerStaffId || !referralCode)) {
+      const again = referralFromPayload(await referralFromStartArg(startPayload));
+      referrerStaffId = again.referrer_staff_id || referrerStaffId;
+      referralCode = again.referral_code_used || referralCode;
+      if (referrerStaffId || referralCode) {
+        await sb.from("imperia_park_applications").update({
+          referrer_staff_id: referrerStaffId,
+          referral_code_used: referralCode,
+        }).eq("id", appId);
+      }
+    }
+    const { data: dRow } = await sb.from("drivers").select("*").eq("id", driverId).maybeSingle();
+    let feeLine = "";
+    if (dRow) {
+      const fee = await chargeConnectFeeAndMaybeBonus(p, {
+        ...(dRow as Driver),
+        balance: Number(dRow.balance || 0),
+      }, {
+        id: appId,
+        referrer_staff_id: referrerStaffId,
+        referral_code_used: referralCode,
+      });
+      if (fee.charged) {
+        const bonusHint = fee.bonus
+          ? " · реф. бонус зачислен"
+          : (fee.bonusPending ? " · реф. бонус «в ожидании» (пока баланс водителя &lt; 0)" : "");
+        feeLine = `\n💳 Списано <b>${CONNECT_FEE} ₽</b> за подключение` + bonusHint;
+        try {
+          await send(Number(app.telegram_id),
+            `💳 С баланса списано <b>${CONNECT_FEE} ₽</b> — плата за подключение к парку «Империя».`);
+        } catch { /* ignore */ }
+      } else {
+        feeLine = `\n⚠️ Плата ${CONNECT_FEE} ₽ не списалась: ${esc((fee.error || "?").slice(0, 160))}`;
+      }
+    }
+
+    const [text, kb] = await staffAppsPage(sb, 0);
+    const done = `✅ <b>${esc(app.full_name)}</b> добавлен в парк.${feeLine}\n\n` + text;
+    if (msgId > 0) return edit(chat, msgId, done, kb);
+    return send(chat, done, { inline_keyboard: kb });
+  } catch (e) {
+    console.error("approve app:", e);
+    if (/taxpayer_unregistered/i.test(String(e))) {
+      await setDialog(staffTg, "staff_app_inn", { app_id: appId });
+    }
+    return send(chat, `❌ ${esc(explainFleetCreateError(
+      e,
+      app.selfemployed_phone ? String(app.selfemployed_phone) : null,
+    ))}`);
+  }
+}
+
 async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
   const chat = cq.message.chat.id as number;
   const msgId = cq.message.message_id as number;
@@ -3500,85 +3847,14 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
   }
   if (data.startsWith("SAA|")) {
     const appId = data.slice(4);
-    const { data: app } = await sb.from("imperia_park_applications").select("*").eq("id", appId).maybeSingle();
+    const { data: app } = await sb.from("imperia_park_applications")
+      .select("status, id_doc_address").eq("id", appId).maybeSingle();
     if (!app || app.status !== "pending") {
       return answer(cq.id, "Заявка уже обработана", true);
     }
-    await answer(cq.id, "Добавляю в парк…");
-    try {
-      const city = (app.city === "msk" || app.city === "other" || app.city === "spb")
-        ? app.city
-        : "spb";
-      // Все новые водители — 3% (смена потом поднимает до 6%).
-      const parkPercent = NEW_DRIVER_PARK_PERCENT;
-      const { driverId } = await createDriverInPark(sb, p, {
-        phone: String(app.yandex_phone),
-        fullName: String(app.full_name),
-        licenseNumber: String(app.license_number),
-        licenseCountry: String(app.license_country || "kgz"),
-        licenseIssue: String(app.license_issue).slice(0, 10),
-        licenseExpiry: String(app.license_expiry).slice(0, 10),
-        telegramId: Number(app.telegram_id),
-        employmentType: app.employment_type as EmploymentType,
-        selfemployedPhone: app.selfemployed_phone ? String(app.selfemployed_phone) : undefined,
-        taxSystem: app.tax_system as TaxSystem | undefined,
-        idDocAddress: app.id_doc_address ? String(app.id_doc_address) : undefined,
-        valueAddedTax: typeof app.value_added_tax === "boolean" ? app.value_added_tax : undefined,
-        city,
-        parkPercent,
-        carBrand: app.car_brand ? String(app.car_brand) : undefined,
-        carModel: app.car_model ? String(app.car_model) : undefined,
-        carClass: app.car_class ? String(app.car_class) : undefined,
-        carClassSource: app.car_class ? "catalog" : undefined,
-      });
-      await sb.from("imperia_park_applications").update({
-        status: "approved",
-        driver_id: driverId,
-        reviewed_by_telegram_id: cq.from.id,
-        reviewed_at: new Date().toISOString(),
-      }).eq("id", appId);
-      await finishParkAddAndOpenCabinet(
-        Number(app.telegram_id),
-        Number(app.telegram_id),
-        p,
-        driverId,
-        String(app.yandex_phone),
-      );
-
-      // Плата 3000 ₽ только для новых (этот флоу = path=new). Existing сюда не попадает.
-      const { data: dRow } = await sb.from("drivers").select("*").eq("id", driverId).maybeSingle();
-      let feeLine = "";
-      if (dRow) {
-        const fee = await chargeConnectFeeAndMaybeBonus(p, {
-          ...(dRow as Driver),
-          balance: Number(dRow.balance || 0),
-        }, {
-          id: appId,
-          referrer_staff_id: app.referrer_staff_id ? String(app.referrer_staff_id) : null,
-          referral_code_used: app.referral_code_used ? String(app.referral_code_used) : null,
-        });
-        if (fee.charged) {
-          const bonusHint = fee.bonus
-            ? " · реф. бонус зачислен"
-            : (fee.bonusPending ? " · реф. бонус «в ожидании» (пока баланс водителя &lt; 0)" : "");
-          feeLine = `\n💳 Списано <b>${CONNECT_FEE} ₽</b> за подключение` + bonusHint;
-          try {
-            await send(Number(app.telegram_id),
-              `💳 С баланса списано <b>${CONNECT_FEE} ₽</b> — плата за подключение к парку «Империя».`);
-          } catch { /* ignore */ }
-        } else {
-          feeLine = `\n⚠️ Плата ${CONNECT_FEE} ₽ не списалась: ${esc((fee.error || "?").slice(0, 160))}`;
-        }
-      }
-
-      // finishParkAdd sends to driver chat; also confirm to staff
-      const [text, kb] = await staffAppsPage(sb, 0);
-      return edit(chat, msgId,
-        `✅ <b>${esc(app.full_name)}</b> добавлен в парк.${feeLine}\n\n` + text, kb);
-    } catch (e) {
-      console.error("approve app:", e);
-      return send(chat, `❌ Не удалось добавить в Fleet: ${esc(String(e).slice(0, 280))}`);
-    }
+    const hasAddress = !!normalizeFleetAddress(app.id_doc_address ? String(app.id_doc_address) : "");
+    await answer(cq.id, hasAddress ? "Добавляю в парк…" : undefined);
+    return approveParkApplication(chat, msgId, cq.from.id, appId, p);
   }
   if (data.startsWith("SAR|")) {
     const appId = data.slice(4);
@@ -4189,8 +4465,8 @@ async function onCallback(cq: any) {
     if (emp === "selfemployed") {
       await setDialog(cq.from.id, "new_self_phone", payload);
       return send(chat,
-        "🧾 Самозанятый.\nВведите телефон для «Мой налог» (часто тот же, что в Яндекс Про),\n" +
-        "или отправьте контактом:",
+        "🧾 Самозанятый.\nВведите <b>телефон</b> из «Мой налог» (часто тот же, что в Яндекс Про).\n" +
+        "Следующим сообщением бот спросит ИНН из 12 цифр — телефон вместо ИНН не примет.",
         PHONE_KB);
     }
     if (emp === "individual_entrepreneur") {
