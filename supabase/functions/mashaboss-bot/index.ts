@@ -420,7 +420,8 @@ const BTN_SHARE_PHONE = "📱 Отправить номер телефона";
 const PHONE_KB = {
   keyboard: [[{ text: BTN_SHARE_PHONE, request_contact: true }]],
   resize_keyboard: true,
-  one_time_keyboard: true,
+  // keep keyboard until contact shared — one_time hides it after a plain text tap
+  one_time_keyboard: false,
 };
 
 function isSharePhoneLabel(text: string): boolean {
@@ -2894,17 +2895,16 @@ async function onMessage(msg: any) {
     if (Object.keys(refPayload).length) {
       await setDialog(tgId, "path_choice", refPayload);
     }
-    if (staff && !linked) {
-      return openStaffHome(chat, staff, false);
+    // Staff (manager/owner) always goes to staff cabinet — even if also a linked driver.
+    // No TG bind yet → askPhone with request_contact (whitelist phones).
+    if (staff) {
+      return openStaffHome(chat, staff, !!linked);
     }
     if (linked) {
       const p = await park();
-      if (!p) return send(chat, "Парк временно недоступен.", driverKb(!!staff));
+      if (!p) return send(chat, "Парк временно недоступен.", driverKb(false));
       const d = await refresh(p, linked.driver);
-      const greet = staff
-        ? "Главное меню 👇\nДоступны кабинет водителя и кнопка <b>🛠 Админ</b>."
-        : "Главное меню бота «Маша Босс» 👇";
-      await send(chat, greet, driverKb(!!staff));
+      await send(chat, "Главное меню бота «Маша Босс» 👇", driverKb(false));
       const [text, kb] = await cabinet(p, d, linked.link);
       await send(chat, text, { inline_keyboard: kb });
       return;
@@ -5877,6 +5877,67 @@ Deno.serve(async (req) => {
       return new Response(JSON.stringify({
         ok: false,
         error: String(e?.message || e).slice(0, 300),
+      }), {
+        status: 500,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+  }
+
+  // Live probe: webhook + askPhone reply_markup (+ optional send to chat_id).
+  if (task === "staff_login_probe") {
+    try {
+      await ensureBotSettings();
+    } catch {
+      return new Response("not configured", { status: 500 });
+    }
+    const secret = req.headers.get("x-mb-secret") || "";
+    if (!taskSecretOk(secret) && !serviceRoleOk(req) && !(await dbBillingSecretOk(secret))) {
+      return new Response("forbidden", { status: 403 });
+    }
+    try {
+      const me = await tg("getMe", {});
+      const wh = await tg("getWebhookInfo", {});
+      const staffPhones = ["+79627049891", "+79932212131"];
+      const staffRows: unknown[] = [];
+      for (const phone of staffPhones) {
+        staffRows.push({ phone, by_phone: await loadStaff(sb, 0, phone) });
+      }
+      const askPhoneText =
+        "Сотрудникам из whitelist: нажмите <b>«📱 Отправить номер телефона»</b> внизу.\n" +
+        "Telegram передаст номер этого аккаунта (не текст). Кабинет откроется сразу, дальше хватит /start.";
+      const payload: Record<string, unknown> = {
+        ok: true,
+        version_hint: "staff_login_probe",
+        me: me?.result ?? me,
+        webhook: wh?.result ?? wh,
+        phone_kb: PHONE_KB,
+        ask_phone_text: askPhoneText,
+        request_contact: true,
+        staff_rows: staffRows,
+      };
+      const chatId = Number(url.searchParams.get("chat_id") || "");
+      if (Number.isFinite(chatId) && chatId > 0) {
+        const sent1 = await send(
+          chatId,
+          "👋 <b>Бот парка «Маша Босс»</b>\n\n(probe) Нажмите кнопку контакта ниже.",
+          { inline_keyboard: pathChoiceText("Водитель")[1] },
+        );
+        const sent2 = await send(chatId, askPhoneText, PHONE_KB);
+        payload.sent = {
+          chat_id: chatId,
+          first: sent1,
+          second: sent2,
+          second_reply_markup: PHONE_KB,
+        };
+      }
+      return new Response(JSON.stringify(payload), {
+        headers: { "Content-Type": "application/json" },
+      });
+    } catch (e) {
+      return new Response(JSON.stringify({
+        ok: false,
+        error: String(e?.message || e).slice(0, 400),
       }), {
         status: 500,
         headers: { "Content-Type": "application/json" },
