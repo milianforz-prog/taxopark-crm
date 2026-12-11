@@ -4080,8 +4080,16 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
   if (data.startsWith("SAA|")) {
     const appId = data.slice(4);
     const { data: app } = await sb.from("mb_park_applications").select("*").eq("id", appId).maybeSingle();
-    if (!app || app.status !== "pending") {
+    if (!app || (app.status !== "pending" && app.status !== "approved")) {
       return answer(cq.id, "Заявка уже обработана", true);
+    }
+    if (app.status === "approved" && app.driver_id) {
+      await answer(cq.id, "Уже в парке");
+      const [cardText, cardKb] = await staffAppCard(sb, appId);
+      return edit(chat, msgId,
+        `✅ <b>${esc(app.full_name)}</b> уже в парке. Повторно профиль не создаю и 3000 ₽ второй раз не списываю.\n\n` +
+        cardText,
+        cardKb);
     }
     await answer(cq.id, "Добавляю в парк…");
     try {
