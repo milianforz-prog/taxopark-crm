@@ -143,4 +143,18 @@ need park_add.ts \
   "categoriesForTargetClass" \
   "/v2/parks/vehicles/car"
 
-echo "OK intercity2-bot deploy guards: TP-80 parkWide + TP-93 address + TP-94 messaging + TP-102 agent inbox + TP-106 first-ack + TP-107 staff outbound thread + TP-108 staff approvals + TP-109 approval gate + TP-113 staff driver card shift/% + TP-114 staff car class/tariff + TP-120 pricing typo/amount gate present"
+# TP-135: continuous billing + paginated continue (never hard .limit(100/500) only)
+need index.ts \
+  "SHIFT_BILLING_BATCH" \
+  '.eq("source", "bot")' \
+  "пока смена включена" \
+  "result.left > 0" \
+  "shift_billing continue" \
+  "isShiftBillingPaused"
+if grep -n 'async function processShiftBilling' -A30 "$DIR/index.ts" | grep -Eq '\.limit\(100\)|\.limit\(500\)'; then
+  fail "index.ts processShiftBilling must not use .limit(100/500); use SHIFT_BILLING_BATCH + continue"
+fi
+grep -Fq '.lt("charge_count", MIN_DAYS)' "$DIR/index.ts" \
+  && fail "index.ts must not stop midnight billing at charge_count < 6"
+
+echo "OK intercity2-bot deploy guards: TP-80 parkWide + TP-93 address + TP-94 messaging + TP-102 agent inbox + TP-106 first-ack + TP-107 staff outbound thread + TP-108 staff approvals + TP-109 approval gate + TP-113 staff driver card shift/% + TP-114 staff car class/tariff + TP-120 pricing typo/amount gate + TP-135 paginated continuous billing present"
