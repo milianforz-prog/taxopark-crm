@@ -416,11 +416,32 @@ function driverKb(isStaffMember: boolean) {
   return isStaffMember ? MAIN_KB_WITH_ADMIN : MAIN_KB;
 }
 /** Контакт TG — только для whitelist сотрудников / «Мой налог», не для Яндекс Про. */
+const BTN_SHARE_PHONE = "📱 Отправить номер телефона";
 const PHONE_KB = {
-  keyboard: [[{ text: "📱 Отправить номер телефона", request_contact: true }]],
+  keyboard: [[{ text: BTN_SHARE_PHONE, request_contact: true }]],
   resize_keyboard: true,
-  one_time_keyboard: true,
+  // keep keyboard until contact shared — one_time hides it after a plain text tap
+  one_time_keyboard: false,
 };
+
+function isSharePhoneLabel(text: string): boolean {
+  const t = text.replace(/\s+/g, " ").trim();
+  return t === BTN_SHARE_PHONE || t === "Отправить номер телефона";
+}
+
+/** После share contact привязать telegram_id к whitelist-строке (даже если раньше был другой TG). */
+async function bindStaffTelegram(staff: Staff, tgId: number): Promise<Staff> {
+  if (!Number.isFinite(tgId) || tgId <= 0) return staff;
+  if (Number(staff.telegram_id) === tgId) return staff;
+  // unique(telegram_id): освободить этот TG у других строк, затем записать на whitelist.
+  await sb.from("mb_staff").update({ telegram_id: null }).eq("telegram_id", tgId).neq("id", staff.id);
+  const { error } = await sb.from("mb_staff").update({ telegram_id: tgId }).eq("id", staff.id);
+  if (error) {
+    console.error("bindStaffTelegram:", error.message);
+    return staff;
+  }
+  return { ...staff, telegram_id: tgId };
+}
 
 function otpResendKb(purpose: OtpPurpose): { inline_keyboard: Btn[][] } {
   return {
@@ -2327,14 +2348,16 @@ async function acceptStaffComposeText(
 }
 
 async function askPhone(chat: number) {
-  await send(chat,
-    "👋 <b>Бот парка «Маша Босс»</b>\n\n" +
-    "Сотрудникам из whitelist: нажмите «📱 Отправить номер телефона».\n" +
-    "Это должен быть номер этого Telegram, не текст. Кабинет откроется сразу, дальше хватит /start.\n\n" +
-    "Водителям — кнопки в следующем сообщении.",
-    PHONE_KB);
   const [text, kb] = pathChoiceText("Водитель");
-  await send(chat, text, { inline_keyboard: kb });
+  await send(chat,
+    "👋 <b>Бот парка «Маша Босс»</b>\n\n" + text,
+    { inline_keyboard: kb });
+  // request_contact last: a later message makes Telegram show the label
+  // as a plain reply button that does not share the phone number.
+  await send(chat,
+    "Сотрудникам из whitelist: нажмите <b>«📱 Отправить номер телефона»</b> внизу.\n" +
+    "Telegram передаст номер этого аккаунта (не текст). Кабинет откроется сразу, дальше хватит /start.",
+    PHONE_KB);
 }
 
 async function beginNewDriver(chat: number, tgId: number) {
@@ -2796,13 +2819,15 @@ async function onMessage(msg: any) {
   }
 
   if (msg.contact) {
-    if (msg.contact.user_id !== tgId) {
+    // request_contact always sets user_id; missing user_id = treat as own share.
+    // Reject only when Telegram explicitly says this contact belongs to someone else.
+    const contactUserId = Number(msg.contact.user_id);
+    if (Number.isFinite(contactUserId) && contactUserId > 0 && contactUserId !== tgId) {
       await send(chat, "⛔ Отправьте <b>свой</b> номер кнопкой «📱 Отправить номер телефона».", PHONE_KB);
       return;
     }
     const phone = String(msg.contact.phone_number || "");
     const staffByPhone = await loadStaff(sb, tgId, phone);
-    const p = await park();
     const dialog = await getDialog(tgId);
     const step = dialog?.step || "";
 
@@ -2823,15 +2848,29 @@ async function onMessage(msg: any) {
     }
 
     if (staffByPhone) {
+      const staffBound = await bindStaffTelegram(staffByPhone, tgId);
       await clearDialog(tgId);
       await send(chat, "✅ Вход сотрудника по телефону из whitelist.", staffKeyboard(false));
-      return openStaffHome(chat, staffByPhone, false);
+      return openStaffHome(chat, staffBound, false);
     }
+    // Keep PHONE_KB — do NOT remove_keyboard. Mismatch is usually TG account
+    // registered under another number than the park whitelist.
+    const shown = phone ? `<code>${esc(phone)}</code>` : "пусто";
+    console.error("staff contact miss", { tgId, phone });
     await send(chat,
-      "Сначала выберите режим на экране /start:\n«🆕 Новый водитель» или «✅ Уже работаю».",
-      { remove_keyboard: true });
-    const [text, kb] = pathChoiceText("Водитель");
-    await send(chat, text, { inline_keyboard: kb });
+      `Номер ${shown} не в whitelist сотрудников парка «Маша Босс».\n` +
+      `Нужен номер из списка staff (например Маша <code>+79627049891</code> или админ <code>+79932212131</code>), ` +
+      `привязанный к этому Telegram.\n` +
+      `Нажмите «📱 Отправить номер телефона» ещё раз или напишите /start.`,
+      PHONE_KB);
+    return;
+  }
+
+  if (msg.text && isSharePhoneLabel(String(msg.text))) {
+    await send(chat,
+      "Кнопка прислала текст, а не номер.\n" +
+      "Нажмите <b>«📱 Отправить номер телефона»</b> внизу ещё раз — Telegram спросит «Поделиться номером».",
+      PHONE_KB);
     return;
   }
 
@@ -2864,17 +2903,16 @@ async function onMessage(msg: any) {
     if (Object.keys(refPayload).length) {
       await setDialog(tgId, "path_choice", refPayload);
     }
-    if (staff && !linked) {
-      return openStaffHome(chat, staff, false);
+    // Staff (manager/owner) always goes to staff cabinet — even if also a linked driver.
+    // No TG bind yet → askPhone with request_contact (whitelist phones).
+    if (staff) {
+      return openStaffHome(chat, staff, !!linked);
     }
     if (linked) {
       const p = await park();
-      if (!p) return send(chat, "Парк временно недоступен.", driverKb(!!staff));
+      if (!p) return send(chat, "Парк временно недоступен.", driverKb(false));
       const d = await refresh(p, linked.driver);
-      const greet = staff
-        ? "Главное меню 👇\nДоступны кабинет водителя и кнопка <b>🛠 Админ</b>."
-        : "Главное меню бота «Маша Босс» 👇";
-      await send(chat, greet, driverKb(!!staff));
+      await send(chat, "Главное меню бота «Маша Босс» 👇", driverKb(false));
       const [text, kb] = await cabinet(p, d, linked.link);
       await send(chat, text, { inline_keyboard: kb });
       return;
@@ -5847,6 +5885,87 @@ Deno.serve(async (req) => {
       return new Response(JSON.stringify({
         ok: false,
         error: String(e?.message || e).slice(0, 300),
+      }), {
+        status: 500,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+  }
+
+  // Live probe: webhook + askPhone reply_markup (+ optional send to chat_id).
+  if (task === "staff_login_probe") {
+    try {
+      await ensureBotSettings();
+    } catch {
+      return new Response("not configured", { status: 500 });
+    }
+    const secret = req.headers.get("x-mb-secret") || "";
+    if (!taskSecretOk(secret) && !serviceRoleOk(req) && !(await dbBillingSecretOk(secret))) {
+      return new Response("forbidden", { status: 403 });
+    }
+    try {
+      const me = await tg("getMe", {});
+      const wh = await tg("getWebhookInfo", {});
+      const staffPhones = ["+79627049891", "+79932212131"];
+      const staffRows: unknown[] = [];
+      for (const phone of staffPhones) {
+        // Read-only lookup — do NOT call mb_bot_staff(0, phone): TG id 0 would stick on the row.
+        const key = phone.replace(/\D/g, "").slice(-10);
+        const { data: row } = await sb.from("mb_staff").select(
+          "id, role, phone, phone_key, telegram_id, active, note, referral_code",
+        ).eq("phone_key", key).eq("active", true).maybeSingle();
+        staffRows.push({ phone, by_phone: row });
+      }
+      const askPhoneText =
+        "Сотрудникам из whitelist: нажмите <b>«📱 Отправить номер телефона»</b> внизу.\n" +
+        "Telegram передаст номер этого аккаунта (не текст). Кабинет откроется сразу, дальше хватит /start.";
+      const payload: Record<string, unknown> = {
+        ok: true,
+        version_hint: "staff_login_probe",
+        me: me?.result ?? me,
+        webhook: wh?.result ?? wh,
+        phone_kb: PHONE_KB,
+        ask_phone_text: askPhoneText,
+        request_contact: true,
+        staff_rows: staffRows,
+      };
+      const chatId = Number(url.searchParams.get("chat_id") || "");
+      if (Number.isFinite(chatId) && chatId > 0) {
+        const staffForChat = await loadStaff(sb, chatId);
+        if (staffForChat && url.searchParams.get("open_home") === "1") {
+          await openStaffHome(chatId, staffForChat, false);
+          payload.sent = {
+            chat_id: chatId,
+            mode: "open_staff_home",
+            staff: { id: staffForChat.id, role: staffForChat.role, phone: staffForChat.phone },
+          };
+        } else {
+          const sent1 = await send(
+            chatId,
+            "👋 <b>Бот парка «Маша Босс»</b>\n\n(probe) Нажмите кнопку контакта ниже.",
+            { inline_keyboard: pathChoiceText("Водитель")[1] },
+          );
+          const sent2 = await send(chatId, askPhoneText, PHONE_KB);
+          payload.sent = {
+            chat_id: chatId,
+            mode: "ask_phone",
+            staff_by_tg: staffForChat
+              ? { id: staffForChat.id, role: staffForChat.role, phone: staffForChat.phone }
+              : null,
+            first: sent1,
+            second: sent2,
+            // ReplyKeyboardMarkup is not echoed in Telegram Message.reply_markup
+            second_reply_markup_sent: PHONE_KB,
+          };
+        }
+      }
+      return new Response(JSON.stringify(payload), {
+        headers: { "Content-Type": "application/json" },
+      });
+    } catch (e) {
+      return new Response(JSON.stringify({
+        ok: false,
+        error: String(e?.message || e).slice(0, 400),
       }), {
         status: 500,
         headers: { "Content-Type": "application/json" },
