@@ -82,6 +82,7 @@ import {
   SHIFT_BALANCE_FLOOR,
   SHIFT_OFF_PARK_PERCENT,
   SHIFT_ON_PARK_PERCENT,
+  russianMobile,
   toFleetPhone,
   type EmploymentType,
   type TaxSystem,
@@ -3109,8 +3110,8 @@ async function onMessage(msg: any) {
         { remove_keyboard: true });
     }
     if (step === "new_self_phone") {
-      const fleet = toFleetPhone(phone);
-      if (!fleet) return send(chat, "Не понял номер. Введите ещё раз или кнопкой контакта.");
+      const fleet = russianMobile(phone);
+      if (!fleet) return send(chat, "Нужен обычный телефон +7 из «Мой налог». ИНН из 12 цифр сюда не записываю.");
       await setDialog(tgId, "new_self_inn", { ...dialog!.payload, selfemployed_phone: fleet });
       return send(chat,
         "ИНН самозанятого: <b>12 цифр</b>.\nТелефон сюда не подходит — в ИНН его не отправлю.",
@@ -3215,8 +3216,10 @@ async function onMessage(msg: any) {
       return askCity(chat);
     }
     if (dialog.step === "new_self_phone") {
-      const fleet = toFleetPhone(String(msg.text));
-      if (!fleet) return send(chat, "Введите телефон для «Мой налог», например <code>+79991234567</code>.");
+      const fleet = russianMobile(String(msg.text));
+      if (!fleet) {
+        return send(chat, "Нужен обычный телефон +7 из «Мой налог», например <code>+79991234567</code>. ИНН из 12 цифр сюда не записываю.");
+      }
       payload.selfemployed_phone = fleet;
       await setDialog(tgId, "new_self_inn", payload);
       return send(chat,
@@ -3705,12 +3708,13 @@ async function approveParkApplication(
       ? `\nТелефон Яндекс Про другой: <b>${esc(yandex)}</b>.`
       : "";
     return send(chat,
-      `Самозанятый. В «Мой налог» записан <b>телефон</b> <b>${esc(taxPhone)}</b> — это не ИНН, в ИНН его не отправляю.` +
+      `Самозанятый. В «Мой налог» записан <b>${esc(taxPhone)}</b>.` +
       different +
-      `\n\nЯндекс проверяет этот телефон в «Мой налог». Если самозанятый на нём не стоит на учёте, ответ <b>taxpayer_unregistered</b>.` +
-      `\n\nВ Fleet ничего не отправляю, пока нет <b>ИНН из 12 цифр</b>.` +
-      `\nПришлите ИНН. Если телефон «Мой налог» неверный — сначала номер +7…, затем ИНН.` +
-      `\nЕсли самозанятости нет — отклоните заявку, пусть водитель подаст её как штатный.`);
+      `\n\nВ Fleet ИНН не отправляю: Яндекс ищет самозанятого по телефону и сам берёт ИНН. ` +
+      `Если прислать ИНН, Яндекс пытается его создать и отвечает <b>cannot_create_inn_for_selfemployed</b>.` +
+      `\n\nВ анкете всё равно нужен <b>ИНН из 12 цифр</b>, но в запрос он не попадает.` +
+      `\nЕсли телефон «Мой налог» не обычный +7 — сначала номер +7…, затем ИНН. Не-телефон в запрос не кладу, тогда беру телефон Яндекс Про.` +
+      `\nЕсли учёта нет — отклоните заявку, пусть водитель подаст её как штатный.`);
   }
   try {
     const city = (app.city === "msk" || app.city === "other" || app.city === "spb")
