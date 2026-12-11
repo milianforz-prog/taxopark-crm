@@ -25,7 +25,8 @@ need "$ROOT/index.ts" "SDE|" "SDEX|" "SDON|" "SDC|" "SDOX|" "SDW|" "SDWX|" "SDT|
   "SE→park_employee" "duplicate_driver_license" "findInFleetByLicense" "upsertCrmDriverFromFleet" \
   "FNS_UNAVAILABLE" \
   "request_contact: true" "request_contact last" "bindStaffTelegram" "isSharePhoneLabel" \
-  "staff_login_probe" "one_time_keyboard: false"
+  "staff_login_probe" "one_time_keyboard: false" \
+  "staff contact miss" "не в whitelist сотрудников"
 # Keep owner park-wide referrals if present in tip
 if rg -F "parkWide" "$ROOT/staff.ts" >/dev/null; then
   need "$ROOT/staff.ts" "parkWide"
