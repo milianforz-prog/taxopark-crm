@@ -431,6 +431,7 @@ function isSharePhoneLabel(text: string): boolean {
 
 /** После share contact привязать telegram_id к whitelist-строке (даже если раньше был другой TG). */
 async function bindStaffTelegram(staff: Staff, tgId: number): Promise<Staff> {
+  if (!Number.isFinite(tgId) || tgId <= 0) return staff;
   if (Number(staff.telegram_id) === tgId) return staff;
   // unique(telegram_id): освободить этот TG у других строк, затем записать на whitelist.
   await sb.from("mb_staff").update({ telegram_id: null }).eq("telegram_id", tgId).neq("id", staff.id);
@@ -5901,7 +5902,12 @@ Deno.serve(async (req) => {
       const staffPhones = ["+79627049891", "+79932212131"];
       const staffRows: unknown[] = [];
       for (const phone of staffPhones) {
-        staffRows.push({ phone, by_phone: await loadStaff(sb, 0, phone) });
+        // Read-only lookup — do NOT call mb_bot_staff(0, phone): TG id 0 would stick on the row.
+        const key = phone.replace(/\D/g, "").slice(-10);
+        const { data: row } = await sb.from("mb_staff").select(
+          "id, role, phone, phone_key, telegram_id, active, note, referral_code",
+        ).eq("phone_key", key).eq("active", true).maybeSingle();
+        staffRows.push({ phone, by_phone: row });
       }
       const askPhoneText =
         "Сотрудникам из whitelist: нажмите <b>«📱 Отправить номер телефона»</b> внизу.\n" +
