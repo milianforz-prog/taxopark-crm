@@ -80,6 +80,7 @@ import {
   getApproval,
   getApprovalByMessageId,
   insertApproval,
+  isCashPaymentRequest,
   notifyApprovalConfirmedWebhook,
   shouldDeferAgentWake,
   shouldWakeAgentAfterConfirm,
@@ -120,17 +121,30 @@ import {
   updateMessageDriverTgId,
   updateMessageNotifyId,
 } from "./messages.ts";
-import { createVpnIssuer } from "./vpn/index.ts";
+import { createVpnIssuer, withVpnProfileFragment } from "./vpn/index.ts";
+import {
+  buildGuardedSubUrl,
+  clientIp,
+  extractPanelIps,
+  functionPublicBase,
+  hmacToken,
+  loadIpGuardConfig,
+  verifySubToken,
+  windowStartIso,
+} from "./vpn/ip-guard.ts";
 import {
   canAffordShiftCharge,
   createDriverInPark,
+  ensureCashlessBalanceLimit,
   ensureShiftBalanceLimit,
   findInFleetByLicense,
   findInParkByPhone,
   isBelowShiftBalanceFloor,
   listWorkRules,
+  markCashlessDriver,
   NEW_DRIVER_PARK_PERCENT,
   parkPercentForCity,
+  restoreCashlessBalanceLimitIfNeeded,
   setDriverCarClass,
   setDriverWorkPercent,
   SHIFT_BALANCE_FLOOR,
@@ -183,6 +197,11 @@ import {
 const FLEET = "https://fleet-api.taxi.yandex.net";
 const MIN_DAYS = 6;
 const VPN_PRICE = 249;
+
+function vpnProfileTitle(): string {
+  const t = (Deno.env.get("VPN_PROFILE_TITLE") || "").trim();
+  return t || "Интерсити VPN";
+}
 /** Плата за подключение нового водителя (path=new) при approve заявки. */
 const CONNECT_FEE = 3000;
 const TZ = "Europe/Moscow";
@@ -250,8 +269,13 @@ type Contract = {
 };
 type VpnRow = {
   id: string; driver_id: string; status: string; access_uri: string | null;
+  panel_access_uri?: string | null;
   provider_user_id: string | null; provider: string; price: number;
   next_charge_at: string | null; disabled_reason: string | null;
+  telegram_id?: number | null;
+  ip_ban_at?: string | null;
+  last_charged_at?: string | null;
+  started_at?: string | null;
 };
 type Btn = { text: string; callback_data: string };
 
@@ -365,6 +389,14 @@ const BTN_CONTRACT = "📄 Трудовой договор";
 const BTN_VPN = "🔐 Получить VPN";
 const BTN_DISPATCH = "💬 Связаться с диспетчером";
 const BTN_LOGOUT = "🚪 Выйти";
+
+/** Reply-кнопки кабинета: при открытом чате диспетчера выполнять действие, не слать текст. */
+function isDriverMenuButton(text: string): boolean {
+  const t = text.trim();
+  return t === BTN_CABINET || t === BTN_CONTRACT || t === BTN_VPN || t === BTN_DISPATCH ||
+    t === BTN_LOGOUT || t === BTN_ADMIN || t === BTN_DRIVER || t === BTN_STAFF_HOME ||
+    t === BTN_STAFF_TEAM || t === "🔐 Показать ключ VPN";
+}
 const MAIN_KB = {
   keyboard: [
     [{ text: BTN_CABINET }, { text: BTN_CONTRACT }],
@@ -1969,6 +2001,167 @@ async function askVpnPaymentConfirm(chat: number, p: Park, d: Driver, link: Link
     });
 }
 
+/** Прямой URL панели → gateway URL для водителя (если IP-guard включён). */
+async function toDriverAccessUri(
+  panelUri: string,
+  providerUserId: string,
+  reqUrl?: string,
+): Promise<{ accessUri: string; panelAccessUri: string }> {
+  const guard = loadIpGuardConfig();
+  const panelAccessUri = panelUri;
+  if (!guard.enabled || !guard.secret || !providerUserId) {
+    return { accessUri: panelUri, panelAccessUri };
+  }
+  const base = functionPublicBase(reqUrl);
+  if (!base) return { accessUri: panelUri, panelAccessUri };
+  const token = await hmacToken(guard.secret, providerUserId);
+  const accessUri = buildGuardedSubUrl(base, providerUserId, token, vpnProfileTitle());
+  return { accessUri, panelAccessUri };
+}
+
+async function notifyStaffVpnBan(driverId: string, reason: string, ips: string[]) {
+  try {
+    await ensureBotSettings();
+  } catch {
+    return;
+  }
+  const ids = await listStaffTelegramIds(sb);
+  const { data: d } = await sb.from("drivers")
+    .select("last_name, first_name, phone")
+    .eq("id", driverId)
+    .maybeSingle();
+  const name = d
+    ? [d.last_name, d.first_name].filter(Boolean).join(" ") || d.phone || driverId.slice(0, 8)
+    : driverId.slice(0, 8);
+  const text =
+    `⛔️ <b>VPN · бан 2-го устройства</b>\n` +
+    `${esc(name)}\n` +
+    `${esc(reason)}\n` +
+    `IP: <code>${esc(ips.join(", ") || "—")}</code>`;
+  for (const id of ids) {
+    try { await send(Number(id), text); } catch (e) { console.error("vpn ban staff:", id, e); }
+  }
+}
+
+/**
+ * Hard ban: disable (+ optional UUID rotate), mark i2_vpn, notify driver/staff.
+ * Idempotent if already disabled for IP ban.
+ */
+async function enforceVpnIpBan(
+  vpn: VpnRow,
+  ips: string[],
+  source: string,
+): Promise<{ banned: boolean; reason: string }> {
+  const reason = `ключ на ${ips.length || 2}+ устройствах (IP), источник: ${source}`;
+  if (vpn.status === "disabled" && vpn.disabled_reason?.includes("устройствах")) {
+    return { banned: false, reason: vpn.disabled_reason };
+  }
+
+  const guard = loadIpGuardConfig();
+  let newProviderId = vpn.provider_user_id;
+  let newPanelUri = vpn.panel_access_uri || vpn.access_uri;
+
+  if (vpn.provider_user_id) {
+    try {
+      if (guard.rotateOnBan && vpnIssuer.rotateUserUuid) {
+        const rotated = await vpnIssuer.rotateUserUuid(vpn.provider_user_id);
+        newProviderId = rotated.providerUserId;
+        newPanelUri = rotated.accessUri;
+      } else {
+        await vpnIssuer.disableUser(vpn.provider_user_id);
+      }
+    } catch (e) {
+      console.error("vpn ip ban panel:", e);
+      try {
+        await vpnIssuer.disableUser(vpn.provider_user_id);
+      } catch (e2) {
+        console.error("vpn ip ban disable fallback:", e2);
+      }
+    }
+  }
+
+  const now = new Date().toISOString();
+  let accessUri = vpn.access_uri;
+  if (newProviderId && newPanelUri) {
+    const wrapped = await toDriverAccessUri(newPanelUri, newProviderId);
+    accessUri = wrapped.accessUri;
+    newPanelUri = wrapped.panelAccessUri;
+  }
+
+  await sb.from("i2_vpn").update({
+    status: "disabled",
+    disabled_reason: reason,
+    ip_ban_at: now,
+    ip_ban_ips: ips.slice(0, 8).join(", "),
+    provider_user_id: newProviderId,
+    panel_access_uri: newPanelUri,
+    access_uri: accessUri,
+  }).eq("id", vpn.id);
+
+  try {
+    await ensureBotSettings();
+    if (vpn.telegram_id) {
+      await send(
+        Number(vpn.telegram_id),
+        "⛔️ <b>VPN отключён</b>: ключ использовали на <b>втором устройстве</b> (другой IP).\n\n" +
+          "Ключ больше не действует. Напишите диспетчеру, если это ошибка, " +
+          "или нажмите «Получить VPN» после разрешения — будет новый ключ.",
+      );
+    }
+  } catch (e) {
+    console.error("vpn ip ban notify driver:", e);
+  }
+  await notifyStaffVpnBan(vpn.driver_id, reason, ips);
+  return { banned: true, reason };
+}
+
+/** Upsert sighting + return distinct IPs in window (including this one). */
+async function recordVpnIp(vpnId: string, ip: string, windowMinutes: number): Promise<string[]> {
+  const now = new Date().toISOString();
+  const { data: existing } = await sb.from("i2_vpn_ip_sightings")
+    .select("id, hit_count")
+    .eq("vpn_id", vpnId)
+    .eq("ip", ip)
+    .maybeSingle();
+  if (existing?.id) {
+    await sb.from("i2_vpn_ip_sightings").update({
+      last_seen_at: now,
+      hit_count: Number(existing.hit_count || 0) + 1,
+    }).eq("id", existing.id);
+  } else {
+    await sb.from("i2_vpn_ip_sightings").insert({
+      vpn_id: vpnId,
+      ip,
+      first_seen_at: now,
+      last_seen_at: now,
+      hit_count: 1,
+    });
+  }
+  const since = windowStartIso(windowMinutes);
+  const { data: rows } = await sb.from("i2_vpn_ip_sightings")
+    .select("ip")
+    .eq("vpn_id", vpnId)
+    .gte("last_seen_at", since);
+  return [...new Set((rows || []).map((r) => String(r.ip)))];
+}
+
+async function wrapStoredVpnUri(vpn: VpnRow): Promise<VpnRow> {
+  if (!vpn.provider_user_id) return vpn;
+  const panelUri = vpn.panel_access_uri || vpn.access_uri;
+  if (!panelUri) return vpn;
+  // Already a gateway link: keep HMAC as stored.
+  if (String(vpn.access_uri || "").includes("task=vpn_sub") && vpn.panel_access_uri) return vpn;
+  const wrapped = await toDriverAccessUri(panelUri, vpn.provider_user_id);
+  if (wrapped.accessUri !== vpn.access_uri || !vpn.panel_access_uri) {
+    await sb.from("i2_vpn").update({
+      access_uri: wrapped.accessUri,
+      panel_access_uri: wrapped.panelAccessUri,
+    }).eq("id", vpn.id);
+    return { ...vpn, access_uri: wrapped.accessUri, panel_access_uri: wrapped.panelAccessUri };
+  }
+  return vpn;
+}
+
 /** После подтверждения: создать ключ, списать, отправить чек и ключ. */
 async function issueVpn(chat: number, tgId: number, p: Park, d: Driver, link: Link) {
   const contract = await getContract(d.id);
@@ -1977,17 +2170,30 @@ async function issueVpn(chat: number, tgId: number, p: Park, d: Driver, link: Li
   }
   let vpn = await getVpn(d.id);
   if (vpn?.status === "active" && vpn.access_uri) {
-    return sendVpnKey(chat, vpn.access_uri);
+    if (vpn.provider_user_id) {
+      try {
+        await vpnIssuer.syncPresentation?.(vpn.provider_user_id);
+      } catch (e) {
+        console.error("vpn syncPresentation:", e);
+      }
+      vpn = await wrapStoredVpnUri(vpn);
+    }
+    return sendVpnKey(chat, vpn.access_uri!, { repaired: true });
   }
 
+  // Уже оплаченный месяц: не списывать повторно, только довыдать ключ.
+  const alreadyPaid = Boolean(vpn?.last_charged_at) && vpn?.status !== "disabled";
+
   d = await refresh(p, d);
-  if (d.balance < VPN_PRICE) {
+  if (!alreadyPaid && d.balance < VPN_PRICE) {
     return send(chat,
       `❌ Недостаточно средств для VPN: нужно ${money(VPN_PRICE)}, на балансе ${money(d.balance)}.`,
       driverKb(false));
   }
 
-  await send(chat, "⏳ Выдаю VPN-ключ и списываю первый месяц…");
+  await send(chat, alreadyPaid
+    ? "⏳ Выдаю VPN-ключ (месяц уже оплачен)…"
+    : "⏳ Выдаю VPN-ключ и списываю первый месяц…");
   let creds;
   try {
     creds = await vpnIssuer.createUser({
@@ -2000,70 +2206,373 @@ async function issueVpn(chat: number, tgId: number, p: Park, d: Driver, link: Li
     return send(chat, "❌ Не удалось создать VPN-ключ. Попробуйте позже или обратитесь к диспетчеру.", driverKb(false));
   }
 
+  const wrapped = await toDriverAccessUri(creds.accessUri, creds.providerUserId);
   const { data: row, error } = await sb.from("i2_vpn").upsert({
     driver_id: d.id,
     telegram_id: tgId,
     status: "pending",
     provider: creds.provider,
     provider_user_id: creds.providerUserId,
-    access_uri: creds.accessUri,
+    access_uri: wrapped.accessUri,
+    panel_access_uri: wrapped.panelAccessUri,
     price: VPN_PRICE,
     disabled_reason: null,
+    ip_ban_at: null,
+    ip_ban_ips: null,
   }, { onConflict: "driver_id" }).select().single();
   if (error || !row) {
     return send(chat, "❌ Ошибка записи VPN. Попробуйте позже.", driverKb(false));
   }
+  await sb.from("i2_vpn_ip_sightings").delete().eq("vpn_id", row.id);
 
   const now = new Date();
-  try {
-    await chargeDriver(
-      p, d, VPN_PRICE,
-      `VPN Интерсити 2 (бот), ${fmt(now.toISOString())}`,
-      row.id,
-    );
-  } catch (e) {
-    console.error("vpn charge:", e);
-    try { await vpnIssuer.disableUser(creds.providerUserId); } catch { /* ignore */ }
-    await sb.from("i2_vpn").update({
-      status: "disabled", disabled_reason: "списание не прошло",
-    }).eq("id", row.id);
-    return send(chat, "❌ Не удалось списать оплату VPN. Ключ не активирован.", driverKb(false));
+  if (!alreadyPaid) {
+    try {
+      await chargeDriver(
+        p, d, VPN_PRICE,
+        `VPN Интерсити 2 (бот), ${fmt(now.toISOString())}`,
+        row.id,
+      );
+    } catch (e) {
+      console.error("vpn charge:", e);
+      try { await vpnIssuer.disableUser(creds.providerUserId); } catch { /* ignore */ }
+      await sb.from("i2_vpn").update({
+        status: "disabled", disabled_reason: "списание не прошло",
+      }).eq("id", row.id);
+      return send(chat, "❌ Не удалось списать оплату VPN. Ключ не активирован.", driverKb(false));
+    }
   }
 
   const next = new Date(now.getTime() + 30 * 86400_000);
-  const balAfter = d.balance - VPN_PRICE;
+  const balAfter = alreadyPaid ? d.balance : d.balance - VPN_PRICE;
   await sb.from("i2_vpn").update({
     status: "active",
     started_at: now.toISOString(),
-    last_charged_at: now.toISOString(),
+    last_charged_at: alreadyPaid ? (vpn?.last_charged_at || now.toISOString()) : now.toISOString(),
     next_charge_at: next.toISOString(),
     disabled_reason: null,
+    telegram_id: tgId,
   }).eq("id", row.id);
-  await sb.from("drivers").update({ balance: balAfter }).eq("id", d.id);
+  if (!alreadyPaid) {
+    await sb.from("drivers").update({ balance: balAfter }).eq("id", d.id);
+  }
 
   const stubNote = creds.provider === "stub"
     ? "\n\n⚠️ Сейчас включена заглушка VPN (нет панели в env). Ключ тестовый, в клиент не подключайте."
     : "";
 
-  await send(chat,
-    `💳 <b>Платёж подтверждён</b>\n\n` +
-    `Услуга: VPN Интерсити 2 (1 месяц)\n` +
-    `Списано: <b>${money(VPN_PRICE)}</b>\n` +
-    `Баланс после оплаты: <b>${money(balAfter)}</b>\n` +
-    `Следующее списание: ${fmt(next.toISOString())}`,
-    driverKb(false));
+  if (!alreadyPaid) {
+    await send(chat,
+      `💳 <b>Платёж подтверждён</b>\n\n` +
+      `Услуга: VPN Интерсити 2 (1 месяц)\n` +
+      `Списано: <b>${money(VPN_PRICE)}</b>\n` +
+      `Баланс после оплаты: <b>${money(balAfter)}</b>\n` +
+      `Следующее списание: ${fmt(next.toISOString())}`,
+      driverKb(false));
+  }
 
   await send(chat,
     `✅ VPN подключён.` +
     stubNote);
-  await sendVpnKey(chat, creds.accessUri);
+  await sendVpnKey(chat, wrapped.accessUri);
 }
 
-async function sendVpnKey(chat: number, uri: string) {
+async function sendVpnKey(
+  chat: number,
+  uri: string,
+  opts: { repaired?: boolean } = {},
+) {
+  const brand = vpnProfileTitle();
+  const link = withVpnProfileFragment(uri, brand);
+  const refreshHint = opts.repaired
+    ? "\n\nВ INCY нажмите <b>обновить подписку</b> (или удалите профиль и импортируйте ссылку заново)."
+    : "\n\nПосле импорта в INCY нажмите <b>обновить подписку</b>.";
   await send(chat,
-    "🔐 <b>Ваш ключ (Hiddify / VLESS)</b>\n\n" +
-    "Импортируйте в Happ, v2rayNG, Hiddify или похожий клиент:\n\n" +
-    `<code>${esc(uri)}</code>`);
+    `🔐 <b>${esc(brand)}</b>\n\n` +
+    "Как подключить в <b>INCY</b>:\n" +
+    "1. Откройте INCY → добавить подписку / по ссылке\n" +
+    "2. Вставьте ссылку ниже (нажмите, чтобы скопировать)\n" +
+    "3. Обновите подписку в INCY — появятся серверы\n\n" +
+    `<code>${esc(link)}</code>\n\n` +
+    "В списке серверов выберите <b>🇷🇺 Whitelist · Россия</b>, если нужен домашний IP.\n" +
+    "⚠️ Ключ <b>только на одно устройство</b> — не передавайте второму телефону.\n" +
+    "При обновлении подписки со 2-го IP ключ <b>отключится автоматически</b>.\n" +
+    "Подойдут также Happ, Hiddify, v2rayNG." +
+    refreshHint);
+}
+
+/**
+ * Subscription gateway: клиент INCY/Hiddify бьёт сюда вместо прямой ссылки панели.
+ * Считаем IP; при >max в окне — disable/rotate + 403.
+ */
+async function handleVpnSub(req: Request, url: URL): Promise<Response> {
+  const guard = loadIpGuardConfig();
+  if (!guard.enabled || !guard.secret) {
+    return new Response("ip guard off", { status: 503 });
+  }
+  const uid = (url.searchParams.get("u") || "").trim();
+  const token = (url.searchParams.get("t") || "").trim();
+  if (!uid || !(await verifySubToken(guard.secret, uid, token))) {
+    return new Response("forbidden", { status: 403 });
+  }
+
+  const { data: vpn0 } = await sb.from("i2_vpn")
+    .select("*")
+    .eq("provider_user_id", uid)
+    .maybeSingle();
+  if (!vpn0) return new Response("not found", { status: 404 });
+  const vpn = vpn0 as VpnRow;
+
+  if (vpn.status !== "active") {
+    return new Response("disabled", { status: 403 });
+  }
+
+  const ip = clientIp(req);
+  const ips = await recordVpnIp(vpn.id, ip, guard.windowMinutes);
+  if (ips.length > guard.maxIps) {
+    await enforceVpnIpBan(vpn, ips, "vpn_sub");
+    return new Response("device limit", { status: 403 });
+  }
+
+  const panelUri = (vpn.panel_access_uri || "").trim();
+  if (!panelUri) return new Response("no panel uri", { status: 500 });
+
+  if (!vpnIssuer.fetchSubscription) {
+    return new Response("proxy unsupported", { status: 500 });
+  }
+  try {
+    const upstream = await vpnIssuer.fetchSubscription(
+      panelUri,
+      req.headers.get("user-agent") || undefined,
+    );
+    const body = await upstream.arrayBuffer();
+    const headers = new Headers();
+    const ct = upstream.headers.get("content-type");
+    if (ct) headers.set("Content-Type", ct);
+    for (const h of [
+      "subscription-userinfo",
+      "profile-title",
+      "profile-update-interval",
+      "profile-web-page-url",
+      "content-disposition",
+    ]) {
+      const v = upstream.headers.get(h);
+      if (v) headers.set(h, v);
+    }
+    headers.set("cache-control", "no-store");
+    return new Response(body, { status: upstream.status, headers });
+  } catch (e) {
+    console.error("vpn_sub proxy:", e);
+    return new Response("upstream error", { status: 502 });
+  }
+}
+
+/** Cron / ручной: сверить sightings + best-effort panel devices, забанить нарушителей. */
+async function processVpnIpGuard(): Promise<Record<string, unknown>> {
+  const guard = loadIpGuardConfig();
+  if (!guard.enabled) return { ok: true, skipped: "disabled" };
+
+  try {
+    await ensureBotSettings();
+  } catch { /* notify optional */ }
+
+  const since = windowStartIso(guard.windowMinutes);
+  const { data: active } = await sb.from("i2_vpn")
+    .select("*")
+    .eq("status", "active")
+    .not("provider_user_id", "is", null)
+    .limit(100);
+
+  const results: Array<Record<string, unknown>> = [];
+  for (const row of active || []) {
+    const vpn = row as VpnRow;
+    const ips = new Set<string>();
+
+    const { data: sight } = await sb.from("i2_vpn_ip_sightings")
+      .select("ip")
+      .eq("vpn_id", vpn.id)
+      .gte("last_seen_at", since);
+    for (const s of sight || []) ips.add(String(s.ip));
+
+    if (vpn.provider_user_id && vpnIssuer.getUserPresentation) {
+      try {
+        const panel = await vpnIssuer.getUserPresentation(vpn.provider_user_id);
+        for (const ip of extractPanelIps(panel)) {
+          ips.add(ip);
+          await recordVpnIp(vpn.id, ip, guard.windowMinutes);
+        }
+      } catch (e) {
+        console.error("vpn_ip_guard panel:", e);
+      }
+    }
+
+    const list = [...ips];
+    if (list.length > guard.maxIps) {
+      const ban = await enforceVpnIpBan(vpn, list, "vpn_ip_guard");
+      results.push({
+        vpn_id: vpn.id,
+        provider_user_id: vpn.provider_user_id,
+        ips: list,
+        banned: ban.banned,
+      });
+    } else {
+      results.push({
+        vpn_id: vpn.id,
+        provider_user_id: vpn.provider_user_id,
+        ips: list,
+        banned: false,
+      });
+    }
+  }
+  return {
+    ok: true,
+    window_minutes: guard.windowMinutes,
+    max_ips: guard.maxIps,
+    checked: results.length,
+    banned: results.filter((r) => r.banned).length,
+    results,
+  };
+}
+
+/**
+ * Выдать/починить VPN и отправить ключ водителю в его Telegram.
+ * Повторно не списывает, если месяц уже оплачен (last_charged_at).
+ */
+async function issueVpnToDriver(driverId: string): Promise<Record<string, unknown>> {
+  const p = await park();
+  if (!p) throw new Error("park unavailable");
+  const { data: d0 } = await sb.from("drivers").select("*").eq("id", driverId).maybeSingle();
+  if (!d0) throw new Error("driver not found");
+  if (String(d0.park_id) !== String(p.id)) throw new Error("driver not in MAIN park");
+  const { data: linkRow } = await sb.from("i2_telegram")
+    .select("telegram_id, driver_id, phone, path, is_existing")
+    .eq("driver_id", driverId)
+    .maybeSingle();
+  if (!linkRow?.telegram_id) throw new Error("telegram_id not linked");
+  const tgId = Number(linkRow.telegram_id);
+  const chat = tgId;
+  let d = { ...d0, balance: Number(d0.balance) } as Driver;
+  const link = linkRow as Link;
+
+  let vpn = await getVpn(d.id);
+  if (vpn?.status === "active" && vpn.access_uri) {
+    if (vpn.provider_user_id) {
+      try { await vpnIssuer.syncPresentation?.(vpn.provider_user_id); } catch (e) {
+        console.error("vpn syncPresentation:", e);
+      }
+      vpn = await wrapStoredVpnUri(vpn);
+    }
+    await send(chat, "🔐 Ключ VPN отправлен повторно. Повторного списания нет.");
+    await sendVpnKey(chat, vpn.access_uri!, { repaired: true });
+    return {
+      ok: true,
+      action: "resent",
+      charged: false,
+      telegram_id: tgId,
+      status: "active",
+      provider: vpn.provider,
+      gateway: String(vpn.access_uri || "").includes("task=vpn_sub"),
+    };
+  }
+
+  const alreadyPaid = Boolean(vpn?.last_charged_at);
+  d = await refresh(p, d);
+  if (!alreadyPaid && d.balance < VPN_PRICE) {
+    await send(chat,
+      `❌ Недостаточно средств для VPN: нужно ${money(VPN_PRICE)}, на балансе ${money(d.balance)}.`,
+      driverKb(false));
+    return { ok: false, error: "insufficient_balance", balance: d.balance, telegram_id: tgId };
+  }
+
+  const creds = await vpnIssuer.createUser({
+    driverId: d.id,
+    telegramId: tgId,
+    displayName: fullName(d),
+  });
+  if (creds.provider === "stub") {
+    throw new Error("VPN provider is stub — key not issued");
+  }
+  const wrapped = await toDriverAccessUri(creds.accessUri, creds.providerUserId);
+  const { data: row, error } = await sb.from("i2_vpn").upsert({
+    driver_id: d.id,
+    telegram_id: tgId,
+    status: "pending",
+    provider: creds.provider,
+    provider_user_id: creds.providerUserId,
+    access_uri: wrapped.accessUri,
+    panel_access_uri: wrapped.panelAccessUri,
+    price: VPN_PRICE,
+    disabled_reason: null,
+    ip_ban_at: null,
+    ip_ban_ips: null,
+  }, { onConflict: "driver_id" }).select().single();
+  if (error || !row) throw new Error(error?.message || "vpn upsert failed");
+  await sb.from("i2_vpn_ip_sightings").delete().eq("vpn_id", row.id);
+
+  const now = new Date();
+  let charged = false;
+  if (!alreadyPaid) {
+    try {
+      await chargeDriver(
+        p, d, VPN_PRICE,
+        `VPN Интерсити 2 (бот), ${fmt(now.toISOString())}`,
+        row.id,
+      );
+      charged = true;
+    } catch (e) {
+      try { await vpnIssuer.disableUser(creds.providerUserId); } catch { /* ignore */ }
+      await sb.from("i2_vpn").update({
+        status: "disabled", disabled_reason: "списание не прошло",
+      }).eq("id", row.id);
+      throw new Error(`vpn charge failed: ${String(e).slice(0, 180)}`);
+    }
+  }
+
+  const next = new Date(now.getTime() + 30 * 86400_000);
+  const balAfter = charged ? d.balance - VPN_PRICE : d.balance;
+  await sb.from("i2_vpn").update({
+    status: "active",
+    started_at: now.toISOString(),
+    last_charged_at: alreadyPaid ? vpn?.last_charged_at : now.toISOString(),
+    next_charge_at: next.toISOString(),
+    disabled_reason: null,
+    telegram_id: tgId,
+  }).eq("id", row.id);
+  if (charged) {
+    await sb.from("drivers").update({ balance: balAfter }).eq("id", d.id);
+  }
+
+  await send(chat,
+    charged
+      ? `✅ VPN подключён. Списано <b>${money(VPN_PRICE)}</b> за месяц.\n` +
+        `Баланс после оплаты: <b>${money(balAfter)}</b>.\n` +
+        `Следующее списание: ${fmt(next.toISOString())}.`
+      : "✅ VPN подключён. Месяц уже был оплачен, повторного списания нет.",
+    driverKb(false));
+  await sendVpnKey(chat, wrapped.accessUri);
+
+  let panel: Record<string, unknown> | null = null;
+  try {
+    panel = vpnIssuer.getUserPresentation
+      ? await vpnIssuer.getUserPresentation(creds.providerUserId)
+      : null;
+  } catch (e) {
+    panel = { verify_error: String(e).slice(0, 160) };
+  }
+
+  return {
+    ok: true,
+    action: "issued",
+    charged,
+    price: VPN_PRICE,
+    balance_after: balAfter,
+    telegram_id: tgId,
+    status: "active",
+    provider: creds.provider,
+    gateway: wrapped.accessUri.includes("task=vpn_sub"),
+    next_charge_at: next.toISOString(),
+    panel,
+  };
 }
 
 async function processVpnBilling(p: Park) {
@@ -2110,6 +2619,11 @@ async function processVpnBilling(p: Park) {
       continue;
     }
     const next = new Date(Date.now() + 30 * 86400_000).toISOString();
+    if (row.provider_user_id) {
+      try { await vpnIssuer.extendPackage?.(row.provider_user_id); } catch (e) {
+        console.error("vpn extendPackage:", e);
+      }
+    }
     await sb.from("i2_vpn").update({
       last_charged_at: now, next_charge_at: next,
     }).eq("id", row.id);
@@ -2345,6 +2859,23 @@ async function executeApprovedShiftOff(
     return { shiftEnded: true, shiftAlreadyOff: false, shiftError: null };
   } catch (e) {
     return { shiftEnded: false, shiftAlreadyOff: false, shiftError: String(e).slice(0, 160) };
+  }
+}
+
+/** TP-136: staff ✅ on cash/payment-method → Fleet card-only + durable flag. */
+async function executeApprovedCashless(
+  p: Park,
+  driverId: string | null | undefined,
+): Promise<{ cashlessSet: boolean; cashlessError: string | null }> {
+  if (!driverId) {
+    return { cashlessSet: false, cashlessError: "нет driver_id" };
+  }
+  try {
+    await ensureCashlessBalanceLimit(p, driverId);
+    await markCashlessDriver(sb, driverId);
+    return { cashlessSet: true, cashlessError: null };
+  } catch (e) {
+    return { cashlessSet: false, cashlessError: String(e).slice(0, 160) };
   }
 }
 
@@ -3057,7 +3588,12 @@ async function onMessage(msg: any) {
     return send(chat, "Ок, отменил.", linked ? driverKb(!!staff) : (staff ? staffKeyboard(false) : undefined));
   }
   if (dialog?.step === "dispatch_compose" && msg.text && !msg.text.startsWith("/")) {
-    return acceptDriverDispatchText(chat, tgId, String(msg.text), linked?.driver.id || null);
+    // Кнопки меню не должны уходить диспетчеру, пока открыт чат.
+    if (isDriverMenuButton(String(msg.text))) {
+      await clearDialog(tgId);
+    } else {
+      return acceptDriverDispatchText(chat, tgId, String(msg.text), linked?.driver.id || null);
+    }
   }
   if (staff && dialog?.step === "staff_msg_compose" && msg.text && !msg.text.startsWith("/")) {
     return acceptStaffComposeText(chat, tgId, staff, dialog.payload || {}, String(msg.text));
@@ -3638,13 +4174,24 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
     await answer(cq.id, "Подтверждаю…");
     const msgRow = await getMessage(sb, pending.message_id);
     const kinds = pending.kinds as ApprovalKind[];
+    const bodyForKind = msgRow?.body || pending.body_preview || "";
+    const cashRequest = isCashPaymentRequest(bodyForKind);
     let shiftExec = {
       shiftEnded: false,
       shiftAlreadyOff: false,
       shiftError: null as string | null,
     };
+    let cashExec = {
+      cashlessSet: false,
+      cashlessError: null as string | null,
+      cashRequest,
+    };
     if (kinds.includes("shift_off")) {
       shiftExec = await executeApprovedShiftOff(p, pending.driver_id);
+    }
+    // TP-136: cash/payment-method → Edge sets Fleet card-only on ✅ (no silent pre-Confirm ops).
+    if (kinds.includes("pricing") && cashRequest) {
+      cashExec = { ...cashExec, ...(await executeApprovedCashless(p, pending.driver_id)) };
     }
     const decided = await decideApproval(sb, approvalId, {
       status: "confirmed",
@@ -3654,13 +4201,14 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
       executionResult: {
         kinds,
         shift: shiftExec,
+        cashless: cashExec,
         decided_at: new Date().toISOString(),
       },
     });
     if (!decided) {
       return answer(cq.id, "Уже обработан другим", true);
     }
-    const driverText = driverConfirmText(kinds, shiftExec);
+    const driverText = driverConfirmText(kinds, { ...shiftExec, ...cashExec });
     try {
       await sendStaffDecisionToDriver({
         messageId: pending.message_id,
@@ -3678,8 +4226,8 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
       console.error("approval confirm driver reply:", e);
     }
     // TP-109: wake Automation after ✅ only when pricing/class/money still needs agent.
-    // shift_off / contact Edge уже закрыл текстом (+ смена на Confirm).
-    if (shouldWakeAgentAfterConfirm(kinds)) {
+    // shift_off / contact / cash-only Edge уже закрыл текстом (+ ops на Confirm).
+    if (shouldWakeAgentAfterConfirm(kinds, bodyForKind)) {
       try {
         const who = await messagePartyLabel({
           driver_telegram_id: pending.driver_telegram_id,
@@ -4239,6 +4787,11 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
         `Смена Интерсити 2 (${label}), день 1, staff, ${fmt(now.toISOString())}`,
         shiftChargeIdempotency(shift.id, now),
       );
+      try {
+        await restoreCashlessBalanceLimitIfNeeded(sb, p, driverId);
+      } catch (e) {
+        console.error("restore cashless after staff enable charge:", driverId, e);
+      }
     } catch (e) {
       console.error("staff enable charge:", e);
       await sb.from("shifts").update({
@@ -4268,6 +4821,11 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
     let workPctNote = `${shiftPct}%`;
     try {
       await setDriverWorkPercent(sb, p, driverId, shiftPct, { preferShift: true });
+      try {
+        await restoreCashlessBalanceLimitIfNeeded(sb, p, driverId);
+      } catch (e) {
+        console.error("restore cashless after staff enable work rule:", driverId, e);
+      }
     } catch (e) {
       console.error("staff enable work rule:", driverId, e);
       workPctNote = `${shiftPct}% (Fleet ошибка — проверьте вручную)`;
@@ -4916,9 +5474,19 @@ async function onCallback(cq: any) {
 
   if (data === "V" || data === "VSHOW" || data === "VOK") {
     await answer(cq.id);
+    const vpnDialog = await getDialog(cq.from.id);
+    if (vpnDialog?.step === "dispatch_compose") await clearDialog(cq.from.id);
     if (data === "VSHOW") {
-      const vpn = await getVpn(d.id);
-      if (vpn?.access_uri) return sendVpnKey(chat, vpn.access_uri);
+      let vpn = await getVpn(d.id);
+      if (vpn?.access_uri) {
+        if (vpn.provider_user_id) {
+          try { await vpnIssuer.syncPresentation?.(vpn.provider_user_id); } catch (e) {
+            console.error("vpn syncPresentation:", e);
+          }
+          vpn = await wrapStoredVpnUri(vpn);
+        }
+        return sendVpnKey(chat, vpn.access_uri!);
+      }
       return send(chat, "Ключ не найден. Нажмите «Получить VPN».", driverKb(!!staff));
     }
     if (data === "V") {
@@ -5523,6 +6091,11 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
       `Смена Интерсити 2 (${label}), день 1/${MIN_DAYS}, ${fmt(now.toISOString())}`,
       shiftChargeIdempotency(shift.id, now),
     );
+    try {
+      await restoreCashlessBalanceLimitIfNeeded(sb, p, d.id);
+    } catch (e) {
+      console.error("restore cashless after shift buy charge:", d.id, e);
+    }
   } catch (e) {
     console.error("списание смены:", e);
     await sb.from("shifts").update({ status: "failed", error: String(e).slice(0, 500) }).eq("id", shift.id);
@@ -5568,6 +6141,11 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
   let workPctNote = `${shiftPct}%`;
   try {
     await setDriverWorkPercent(sb, p, d.id, shiftPct, { preferShift: true });
+    try {
+      await restoreCashlessBalanceLimitIfNeeded(sb, p, d.id);
+    } catch (e) {
+      console.error("restore cashless after shift buy work rule:", d.id, e);
+    }
   } catch (e) {
     console.error("shift on work rule:", d.id, e);
     workPctNote = `${shiftPct}% (не удалось сменить в Fleet — диспетчер)`;
@@ -5647,34 +6225,89 @@ async function processImportActiveShifts(p: Park, dryRun: boolean): Promise<Impo
   });
 }
 
-/** Ежедневные списания смен (cron 00:00 МСК): до 6 списаний с started_at. */
-async function processShiftBilling(p: Park): Promise<{ charged: number; ended: number; skipped: number }> {
+/** Keep next_charge_at visible while paused (schedule listed, no charge). */
+async function isShiftBillingPaused(): Promise<boolean> {
+  const { data, error } = await sb.rpc("i2_shift_billing_paused");
+  if (error) {
+    console.error("i2_shift_billing_paused:", error.message);
+    return false;
+  }
+  return data === true;
+}
+
+/**
+ * Ежедневные списания смен (cron 00:00 МСК): только source=bot, пока status=active.
+ * Лимита 6 дней нет — после 6 водитель может выключить; ended не биллим.
+ * source=import никогда не биллим. Пауза: intercity2_shift_billing_paused=1.
+ * Пачка SHIFT_BILLING_BATCH + self-continue: большой .limit(100/500) либо
+ * режет хвост, либо валит isolate (WORKER_RESOURCE_LIMIT).
+ */
+const SHIFT_BILLING_BATCH = 20;
+
+async function processShiftBilling(
+  p: Park,
+  limit = SHIFT_BILLING_BATCH,
+): Promise<{ charged: number; ended: number; skipped: number; left: number }> {
+  if (await isShiftBillingPaused()) {
+    return { charged: 0, ended: 0, skipped: 0, left: 0 };
+  }
   const now = new Date();
   const nowIso = now.toISOString();
+  const batch = Math.max(1, Math.min(40, limit));
   const { data: due } = await sb.from("shifts")
     .select("*")
     .eq("status", "active")
     .eq("park_id", p.id)
+    .eq("source", "bot")
     .lte("next_charge_at", nowIso)
-    .lt("charge_count", MIN_DAYS)
-    .limit(100);
+    .order("next_charge_at", { ascending: true })
+    .limit(batch);
+
+  // Claim each due row before charging so a parallel cron/continue cannot take it.
+  // Lease expires if this isolate dies; the next run retries with the day idempotency key.
+  const leaseUntil = new Date(now.getTime() + 6 * 60_000).toISOString();
+  const claimed: NonNullable<typeof due> = [];
+  for (const row of due || []) {
+    const { data: got } = await sb.from("shifts")
+      .update({ next_charge_at: leaseUntil })
+      .eq("id", row.id)
+      .eq("status", "active")
+      .eq("park_id", p.id)
+      .lte("next_charge_at", nowIso)
+      .select("*")
+      .maybeSingle();
+    if (got) claimed.push({ ...got, next_charge_at: row.next_charge_at });
+  }
 
   let charged = 0;
   let ended = 0;
   let skipped = 0;
 
-  for (const row of due || []) {
+  // Safety net: снять next_charge_at у импортированных (диспетчер), если ещё не очищено.
+  const { data: importedDue } = await sb.from("shifts")
+    .select("id")
+    .eq("status", "active")
+    .eq("park_id", p.id)
+    .eq("source", "import")
+    .not("next_charge_at", "is", null)
+    .limit(1000);
+  for (const row of importedDue || []) {
+    await sb.from("shifts").update({ next_charge_at: null }).eq("id", row.id);
+    skipped++;
+  }
+
+  for (const row of claimed) {
+    if (String(row.source || "") !== "bot") {
+      await sb.from("shifts").update({ next_charge_at: null }).eq("id", row.id);
+      skipped++;
+      continue;
+    }
     const price = Number(row.price);
     if (!(price > 0)) {
       skipped++;
       continue;
     }
     const count = Number(row.charge_count || 0);
-    if (count >= MIN_DAYS) {
-      await sb.from("shifts").update({ next_charge_at: null }).eq("id", row.id);
-      skipped++;
-      continue;
-    }
 
     const { data: d0 } = await sb.from("drivers").select("*").eq("id", row.driver_id).maybeSingle();
     if (!d0) {
@@ -5727,14 +6360,19 @@ async function processShiftBilling(p: Park): Promise<{ charged: number; ended: n
       }
       await chargeDriver(
         p, d, price,
-        `Смена Интерсити 2 (ежедневно), день ${dayNum}/${MIN_DAYS}, ${fmt(nowIso)}`,
+        `Смена Интерсити 2 (ежедневно), день ${dayNum}, ${fmt(nowIso)}`,
         idem,
       );
+      try {
+        await restoreCashlessBalanceLimitIfNeeded(sb, p, d.id);
+      } catch (e) {
+        console.error("restore cashless after shift billing:", d.id, e);
+      }
     } catch (e) {
       console.error("shift billing charge:", row.id, e);
       await endShift(
         "ошибка списания",
-        `🕐 Смена отключена: не удалось списать ${money(price)} (день ${dayNum}/${MIN_DAYS}). ` +
+        `🕐 Смена отключена: не удалось списать ${money(price)} (день ${dayNum}). ` +
           `Условия: <b>${SHIFT_OFF_PARK_PERCENT}%</b>. Обратитесь к диспетчеру.`,
       );
       try {
@@ -5746,7 +6384,7 @@ async function processShiftBilling(p: Park): Promise<{ charged: number; ended: n
     }
 
     const newCount = count + 1;
-    const next = newCount < MIN_DAYS ? nextMoscowMidnight(now).toISOString() : null;
+    const next = nextMoscowMidnight(now).toISOString();
     await sb.from("shifts").update({
       charge_count: newCount,
       last_charged_at: nowIso,
@@ -5758,10 +6396,14 @@ async function processShiftBilling(p: Park): Promise<{ charged: number; ended: n
     const tgId = row.telegram_id ? Number(row.telegram_id) : null;
     if (tgId) {
       try {
+        const canEnd = newCount >= MIN_DAYS
+          ? "\n✅ Смену можно отключить в кабинете."
+          : "";
         await send(
           tgId,
-          `💳 Списание смены: <b>${money(price)}</b> (день ${newCount}/${MIN_DAYS}).` +
-            (next ? `\nСледующее: ${fmt(next)} (00:00 МСК).` : "\nЕжедневные списания за 6 дней завершены."),
+          `💳 Списание смены: <b>${money(price)}</b> (день ${newCount}).` +
+            `\nСледующее: ${fmt(next)} (00:00 МСК).` +
+            canEnd,
         );
       } catch (e) {
         console.error("shift billing receipt:", row.id, e);
@@ -5769,8 +6411,46 @@ async function processShiftBilling(p: Park): Promise<{ charged: number; ended: n
     }
   }
 
-  return { charged, ended, skipped };
+  const { count: left } = await sb.from("shifts")
+    .select("id", { count: "exact", head: true })
+    .eq("status", "active")
+    .eq("park_id", p.id)
+    .eq("source", "bot")
+    .lte("next_charge_at", new Date().toISOString());
+  return { charged, ended, skipped, left: left ?? 0 };
 }
+
+async function processShiftBillingRun(
+  p: Park,
+): Promise<{ charged: number; ended: number; skipped: number; left: number }> {
+  const started = Date.now();
+  let charged = 0;
+  let ended = 0;
+  let skipped = 0;
+  let left = 0;
+  let prevLeft = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < 12; i++) {
+    const one = await processShiftBilling(p, SHIFT_BILLING_BATCH);
+    charged += one.charged;
+    ended += one.ended;
+    skipped += one.skipped;
+    left = one.left;
+    if (left <= 0) break;
+    if (left >= prevLeft && one.charged + one.ended === 0) break;
+    prevLeft = left;
+    if (Date.now() - started > 70_000) break;
+  }
+  return { charged, ended, skipped, left };
+}
+
+async function continueShiftBillingIfLeft(left: number) {
+  if (!(left > 0)) return;
+  // enqueue_shift_billing uses the same pg_net path as cron. Self-fetch from the
+  // isolate did not arrive, so the tail stayed unpaid after the first batch.
+  const { error } = await sb.rpc("enqueue_shift_billing", { p_bot: "i2" });
+  if (error) console.error("enqueue_shift_billing:", error.message);
+}
+
 
 // ---------- TP-102 agent dispatch inbox / reply (MAIN only) ----------
 
@@ -5977,9 +6657,15 @@ Deno.serve(async (req) => {
   const url = new URL(req.url);
   const task = url.searchParams.get("task");
 
+  // Gateway подписки для INCY (без Telegram secret — авторизация HMAC ?t=).
+  if (task === "vpn_sub") {
+    return handleVpnSub(req, url);
+  }
+
   // Внутренние задачи (cron / ручной вызов / agent inbox TP-102).
   if (
-    task === "vpn_billing" || task === "shift_report" || task === "shift_billing" ||
+    task === "vpn_billing" || task === "vpn_ip_guard" || task === "vpn_repair" ||
+    task === "vpn_issue" || task === "shift_report" || task === "shift_billing" ||
     task === "import_active_shifts" || task === "referral_settle" ||
     task === "dispatch_inbox" || task === "dispatch_thread" ||
     task === "dispatch_reply" || task === "dispatch_mark" ||
@@ -5999,10 +6685,73 @@ Deno.serve(async (req) => {
         await processVpnBilling(p);
         return new Response("ok");
       }
+      if (task === "vpn_ip_guard") {
+        const out = await processVpnIpGuard();
+        return new Response(JSON.stringify(out), {
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (task === "vpn_repair") {
+        const only = (url.searchParams.get("provider_user_id") || "").trim();
+        let q = sb.from("i2_vpn").select("id, driver_id, provider, provider_user_id, status, access_uri, panel_access_uri")
+          .eq("status", "active")
+          .eq("provider", "hiddify")
+          .not("provider_user_id", "is", null);
+        if (only) q = q.eq("provider_user_id", only);
+        const { data: rows, error } = await q.limit(50);
+        if (error) return new Response(JSON.stringify({ error: error.message }), { status: 500 });
+        const results: Array<Record<string, unknown>> = [];
+        for (const row of rows || []) {
+          const pid = String(row.provider_user_id || "");
+          if (!pid) continue;
+          try {
+            await vpnIssuer.syncPresentation?.(pid);
+            const panelUri = String(row.panel_access_uri || row.access_uri || "");
+            if (panelUri && !panelUri.includes("task=vpn_sub")) {
+              const wrapped = await toDriverAccessUri(panelUri, pid);
+              await sb.from("i2_vpn").update({
+                access_uri: wrapped.accessUri,
+                panel_access_uri: wrapped.panelAccessUri,
+              }).eq("id", row.id);
+            }
+            let panel: Record<string, unknown> | null = null;
+            try {
+              panel = vpnIssuer.getUserPresentation
+                ? await vpnIssuer.getUserPresentation(pid)
+                : null;
+            } catch (e) {
+              panel = { verify_error: String(e).slice(0, 160) };
+            }
+            results.push({ provider_user_id: pid, status: "ok", panel, gateway: true });
+          } catch (e) {
+            console.error("vpn_repair:", e);
+            results.push({ provider_user_id: pid, status: "error", error: String(e).slice(0, 200) });
+          }
+        }
+        return new Response(JSON.stringify({ repaired: results.length, results }), {
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (task === "vpn_issue") {
+        const body = req.method === "POST" ? await req.json().catch(() => ({})) : {};
+        const driverId = String(body.driver_id || url.searchParams.get("driver_id") || "").trim();
+        if (!driverId) {
+          return new Response(JSON.stringify({ ok: false, error: "driver_id required" }), {
+            status: 400,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        const result = await issueVpnToDriver(driverId);
+        return new Response(JSON.stringify(result), {
+          headers: { "Content-Type": "application/json" },
+        });
+      }
       if (task === "shift_billing") {
         const p = await park();
         if (!p) return new Response("no park", { status: 500 });
-        const result = await processShiftBilling(p);
+        const result = await processShiftBillingRun(p);
+        // Continue through pg_net (same path as cron). Isolate self-fetch did not run.
+        if (result.left > 0) await continueShiftBillingIfLeft(result.left);
         return new Response(JSON.stringify({ ok: true, ...result }), {
           headers: { "Content-Type": "application/json" },
         });
