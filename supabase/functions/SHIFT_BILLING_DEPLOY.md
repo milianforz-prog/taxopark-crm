@@ -26,5 +26,7 @@ npx supabase functions deploy <function-name> --project-ref <20-char-ref> --use-
 ## What the live billing must keep
 
 - Continuous charges while the bot shift stays active. Do not stop at `charge_count < 6`.
+- Night charges start at 23:30 MSK. Rows due at the upcoming midnight are charged from 23:30.
 - Batches (`SHIFT_BILLING_BATCH`), row lease, and continuation through `enqueue_shift_billing`.
-- Cron every 5 minutes from 00:00 to 02:55 MSK, plus the 00:25 and 00:50 retries.
+- Cron every 5 minutes from 23:30 to 02:55 MSK, plus the 00:25 and 00:50 retries.
+- After midnight, follow `supabase/functions/intercity2-bot/SHIFT_BILLING_OPS.md` for Intercity 2.

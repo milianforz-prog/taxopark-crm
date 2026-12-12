@@ -176,6 +176,8 @@ echo "OK intercity2-bot deploy guards: TP-80 parkWide + TP-93 address + TP-94 me
 # Night billing must stay continuous and batched (TP-135 / TP-142).
 need index.ts \
   "SHIFT_BILLING_BATCH" \
+  "shiftBillingDueBefore" \
+  "nextShiftChargeAt" \
   "processShiftBillingRun" \
   "enqueue_shift_billing" \
   "continueShiftBillingIfLeft" \

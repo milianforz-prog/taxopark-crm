@@ -19,6 +19,8 @@ need index.ts 'shift_billing continue'
 need index.ts 'processShiftBillingRun'
 need index.ts 'enqueue_shift_billing'
 need index.ts 'SHIFT_BILLING_BATCH'
+need index.ts 'shiftBillingDueBefore'
+need index.ts 'nextShiftChargeAt'
 need index.ts 'chain=0'
 need index.ts 'leaseUntil'
 # A later deploy must not put the settings secret behind percent3 only.

@@ -253,6 +253,8 @@ mustNotMatch(
 
 mustInclude("index.ts", index, [
   "SHIFT_BILLING_BATCH",
+  "shiftBillingDueBefore",
+  "nextShiftChargeAt",
   "processShiftBillingRun",
   "enqueue_shift_billing",
   "continueShiftBillingIfLeft",
