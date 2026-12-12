@@ -9,6 +9,6 @@ where jobname = 'mb-shift-billing';
 
 select cron.schedule(
   'mb-shift-billing',
-  '0,25,50 21 * * *',
+  '*/5 21-23 * * *',
   'select private.run_mb_shift_billing()'
 );

@@ -676,5 +676,5 @@ where jobname in (
 
 select cron.schedule('mb-shift-report-morning', '0 6 * * *', 'select private.run_mb_shift_report()');
 select cron.schedule('mb-shift-report-evening', '0 18 * * *', 'select private.run_mb_shift_report()');
-select cron.schedule('mb-shift-billing', '0 21 * * *', 'select private.run_mb_shift_billing()');
+select cron.schedule('mb-shift-billing', '*/5 21-23 * * *', 'select private.run_mb_shift_billing()');
 select cron.schedule('mb-referral-settle', '*/15 * * * *', 'select private.run_mb_referral_settle()');
