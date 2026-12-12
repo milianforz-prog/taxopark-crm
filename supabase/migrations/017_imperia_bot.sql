@@ -501,7 +501,7 @@ begin
 end;
 $$;
 
--- 00:00 Europe/Moscow = 21:00 UTC (МСК без перехода на летнее время).
+-- Исторически 00:00 МСК (21:00 UTC). С 027 задание стоит на 23:30 МСК.
 select cron.unschedule(jobid)
 from cron.job
 where jobname = 'imperia-shift-billing';

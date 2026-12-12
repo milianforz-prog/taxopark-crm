@@ -5346,7 +5346,7 @@ async function processImportActiveShifts(p: Park, dryRun: boolean): Promise<Impo
   });
 }
 
-/** Ежедневные списания смен (cron 00:00 МСК): до 6 списаний с started_at. */
+/** Ежедневные списания смен (cron 23:30 МСК): до 6 списаний с started_at. */
 async function processShiftBilling(p: Park): Promise<{ charged: number; ended: number; skipped: number }> {
   const now = new Date();
   const nowIso = now.toISOString();
