@@ -6225,34 +6225,73 @@ async function processImportActiveShifts(p: Park, dryRun: boolean): Promise<Impo
   });
 }
 
-/** Ежедневные списания смен (cron 00:00 МСК): до 6 списаний с started_at. */
-async function processShiftBilling(p: Park): Promise<{ charged: number; ended: number; skipped: number }> {
+/** Keep next_charge_at visible while paused (schedule listed, no charge). */
+async function isShiftBillingPaused(): Promise<boolean> {
+  const { data, error } = await sb.rpc("i2_shift_billing_paused");
+  if (error) {
+    console.error("i2_shift_billing_paused:", error.message);
+    return false;
+  }
+  return data === true;
+}
+
+/**
+ * Ежедневные списания смен (cron 00:00 МСК): только source=bot, пока status=active.
+ * Лимита 6 дней нет — после 6 водитель может выключить; ended не биллим.
+ * source=import никогда не биллим. Пауза: intercity2_shift_billing_paused=1.
+ * Пачка SHIFT_BILLING_BATCH + self-continue: большой .limit(100/500) либо
+ * режет хвост, либо валит isolate (WORKER_RESOURCE_LIMIT).
+ */
+const SHIFT_BILLING_BATCH = 20;
+
+async function processShiftBilling(
+  p: Park,
+  limit = SHIFT_BILLING_BATCH,
+): Promise<{ charged: number; ended: number; skipped: number; left: number }> {
+  if (await isShiftBillingPaused()) {
+    return { charged: 0, ended: 0, skipped: 0, left: 0 };
+  }
   const now = new Date();
   const nowIso = now.toISOString();
+  const batch = Math.max(1, Math.min(40, limit));
   const { data: due } = await sb.from("shifts")
     .select("*")
     .eq("status", "active")
     .eq("park_id", p.id)
+    .eq("source", "bot")
     .lte("next_charge_at", nowIso)
-    .lt("charge_count", MIN_DAYS)
-    .limit(100);
+    .order("next_charge_at", { ascending: true })
+    .limit(batch);
 
   let charged = 0;
   let ended = 0;
   let skipped = 0;
 
+  // Safety net: снять next_charge_at у импортированных (диспетчер), если ещё не очищено.
+  const { data: importedDue } = await sb.from("shifts")
+    .select("id")
+    .eq("status", "active")
+    .eq("park_id", p.id)
+    .eq("source", "import")
+    .not("next_charge_at", "is", null)
+    .limit(1000);
+  for (const row of importedDue || []) {
+    await sb.from("shifts").update({ next_charge_at: null }).eq("id", row.id);
+    skipped++;
+  }
+
   for (const row of due || []) {
+    if (String(row.source || "") !== "bot") {
+      await sb.from("shifts").update({ next_charge_at: null }).eq("id", row.id);
+      skipped++;
+      continue;
+    }
     const price = Number(row.price);
     if (!(price > 0)) {
       skipped++;
       continue;
     }
     const count = Number(row.charge_count || 0);
-    if (count >= MIN_DAYS) {
-      await sb.from("shifts").update({ next_charge_at: null }).eq("id", row.id);
-      skipped++;
-      continue;
-    }
 
     const { data: d0 } = await sb.from("drivers").select("*").eq("id", row.driver_id).maybeSingle();
     if (!d0) {
@@ -6305,7 +6344,7 @@ async function processShiftBilling(p: Park): Promise<{ charged: number; ended: n
       }
       await chargeDriver(
         p, d, price,
-        `Смена Интерсити 2 (ежедневно), день ${dayNum}/${MIN_DAYS}, ${fmt(nowIso)}`,
+        `Смена Интерсити 2 (ежедневно), день ${dayNum}, ${fmt(nowIso)}`,
         idem,
       );
       try {
@@ -6317,7 +6356,7 @@ async function processShiftBilling(p: Park): Promise<{ charged: number; ended: n
       console.error("shift billing charge:", row.id, e);
       await endShift(
         "ошибка списания",
-        `🕐 Смена отключена: не удалось списать ${money(price)} (день ${dayNum}/${MIN_DAYS}). ` +
+        `🕐 Смена отключена: не удалось списать ${money(price)} (день ${dayNum}). ` +
           `Условия: <b>${SHIFT_OFF_PARK_PERCENT}%</b>. Обратитесь к диспетчеру.`,
       );
       try {
@@ -6329,7 +6368,7 @@ async function processShiftBilling(p: Park): Promise<{ charged: number; ended: n
     }
 
     const newCount = count + 1;
-    const next = newCount < MIN_DAYS ? nextMoscowMidnight(now).toISOString() : null;
+    const next = nextMoscowMidnight(now).toISOString();
     await sb.from("shifts").update({
       charge_count: newCount,
       last_charged_at: nowIso,
@@ -6341,10 +6380,14 @@ async function processShiftBilling(p: Park): Promise<{ charged: number; ended: n
     const tgId = row.telegram_id ? Number(row.telegram_id) : null;
     if (tgId) {
       try {
+        const canEnd = newCount >= MIN_DAYS
+          ? "\n✅ Смену можно отключить в кабинете."
+          : "";
         await send(
           tgId,
-          `💳 Списание смены: <b>${money(price)}</b> (день ${newCount}/${MIN_DAYS}).` +
-            (next ? `\nСледующее: ${fmt(next)} (00:00 МСК).` : "\nЕжедневные списания за 6 дней завершены."),
+          `💳 Списание смены: <b>${money(price)}</b> (день ${newCount}).` +
+            `\nСледующее: ${fmt(next)} (00:00 МСК).` +
+            canEnd,
         );
       } catch (e) {
         console.error("shift billing receipt:", row.id, e);
@@ -6352,7 +6395,13 @@ async function processShiftBilling(p: Park): Promise<{ charged: number; ended: n
     }
   }
 
-  return { charged, ended, skipped };
+  const { count: left } = await sb.from("shifts")
+    .select("id", { count: "exact", head: true })
+    .eq("status", "active")
+    .eq("park_id", p.id)
+    .eq("source", "bot")
+    .lte("next_charge_at", new Date().toISOString());
+  return { charged, ended, skipped, left: left ?? 0 };
 }
 
 // ---------- TP-102 agent dispatch inbox / reply (MAIN only) ----------
@@ -6652,7 +6701,28 @@ Deno.serve(async (req) => {
       if (task === "shift_billing") {
         const p = await park();
         if (!p) return new Response("no park", { status: 500 });
-        const result = await processShiftBilling(p);
+        const result = await processShiftBilling(p, SHIFT_BILLING_BATCH);
+        // Один batch на isolate: при left>0 продолжаем тем же x-i2-secret
+        // (идемпотентность дня + next_charge_at уже сдвинуты у списанных).
+        if (result.left > 0) {
+          const next = new URL(req.url);
+          next.searchParams.set("task", "shift_billing");
+          next.searchParams.set("cont", "1");
+          const promise = (async () => {
+            await new Promise((r) => setTimeout(r, 1500));
+            await fetch(next.toString(), {
+              method: "POST",
+              headers: {
+                "content-type": "application/json",
+                "x-i2-secret": secret,
+              },
+              body: "{}",
+            });
+          })();
+          const runtime = (globalThis as { EdgeRuntime?: { waitUntil?: (p: Promise<unknown>) => void } }).EdgeRuntime;
+          if (runtime?.waitUntil) runtime.waitUntil(promise);
+          else void promise.catch((e) => console.error("shift_billing continue:", String(e).slice(0, 120)));
+        }
         return new Response(JSON.stringify({ ok: true, ...result }), {
           headers: { "Content-Type": "application/json" },
         });

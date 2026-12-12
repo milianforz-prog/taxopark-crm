@@ -172,3 +172,12 @@ need index.ts \
   "isCashPaymentRequest"
 
 echo "OK intercity2-bot deploy guards: TP-80 parkWide + TP-93 address + TP-94 messaging + TP-102 agent inbox + TP-106 first-ack + TP-107 staff outbound thread + TP-108 staff approvals + TP-109 approval gate + TP-113 staff driver card shift/% + TP-114 staff car class/tariff + TP-120 pricing typo/amount gate + TP-136 cash/payment approval present"
+
+# Night billing must stay continuous and batched (TP-135 / TP-142).
+need index.ts \
+  "SHIFT_BILLING_BATCH" \
+  "result.left > 0" \
+  "eq(\"source\", \"bot\")"
+if grep -Fq '.lt("charge_count", MIN_DAYS)' "$DIR/index.ts"; then
+  fail "index.ts: night billing must not stop at charge_count < MIN_DAYS"
+fi
