@@ -179,6 +179,8 @@ type Shift = {
   id: string; price: number; status: string; started_at: string; min_end_at: string;
   last_charged_at: string | null; next_charge_at: string | null; charge_count: number;
   telegram_id: number | null;
+  /** bot = включена через бота (cron); import = диспетчер/Fleet (без автосписаний бота). */
+  source: "bot" | "import";
 };
 type Link = {
   telegram_id: number; driver_id: string; phone: string;
@@ -353,6 +355,35 @@ function nextMoscowMidnight(from = new Date()): Date {
     0, 0, 0, 0,
   ) - mskMin * 60_000);
 }
+
+/** Minutes since Moscow midnight. */
+function moscowMinutes(d = new Date()): number {
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: TZ, hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+  }).formatToParts(d);
+  const hour = Number(parts.find((p) => p.type === "hour")?.value || 0);
+  const minute = Number(parts.find((p) => p.type === "minute")?.value || 0);
+  return hour * 60 + minute;
+}
+/** Night charge that starts at 23:30 belongs to the upcoming Moscow date. */
+function shiftBillingDateKey(when = new Date()): string {
+  if (moscowMinutes(when) >= 23 * 60 + 30) {
+    return moscowDateKey(new Date(when.getTime() + 24 * 3600_000));
+  }
+  return moscowDateKey(when);
+}
+/** From 23:30 MSK, shifts scheduled for the upcoming midnight are already due. */
+function shiftBillingDueBefore(now = new Date()): string {
+  if (moscowMinutes(now) >= 23 * 60 + 30) return nextMoscowMidnight(now).toISOString();
+  return now.toISOString();
+}
+/** Next nightly charge starts at 23:30 MSK. Stored as the following midnight. */
+function nextShiftChargeAt(from = new Date()): Date {
+  const midnight = nextMoscowMidnight(from);
+  if (moscowMinutes(from) >= 23 * 60 + 30) return new Date(midnight.getTime() + 24 * 3600_000);
+  return midnight;
+}
+
 const fullName = (d: Driver) => [d.last_name, d.first_name, d.middle_name].filter(Boolean).join(" ") || "Водитель";
 const STATUS: Record<string, string> = { free: "🟢 свободен", busy: "🟡 занят", in_order: "🚖 на заказе", offline: "⚫ офлайн" };
 const CONTRACT_STATUS: Record<string, string> = {
@@ -732,6 +763,7 @@ async function getVpn(driverId: string): Promise<VpnRow | null> {
 async function activeShift(driverId: string): Promise<Shift | null> {
   const { data } = await sb.from("shifts").select("*").eq("driver_id", driverId).eq("status", "active").maybeSingle();
   if (!data) return null;
+  const source = data.source === "import" ? "import" : "bot";
   return {
     ...data,
     price: Number(data.price),
@@ -739,6 +771,7 @@ async function activeShift(driverId: string): Promise<Shift | null> {
     last_charged_at: data.last_charged_at ?? null,
     next_charge_at: data.next_charge_at ?? null,
     telegram_id: data.telegram_id ?? null,
+    source,
   } as Shift;
 }
 
@@ -967,7 +1000,6 @@ async function shiftConfirmScreen(
   const city = parseCityCode(d.city);
   const shiftPct = parkPercentForCity(city);
   const cityLabel = CITY_LABEL[city];
-  const until = new Date(Date.now() + MIN_DAYS * 86400_000).toISOString();
   const after = d.balance - offer.price;
   const floorHint = after < 0
     ? `\n📉 Допустимый минус на смене: до <b>${money(SHIFT_BALANCE_FLOOR)}</b>`
@@ -977,12 +1009,12 @@ async function shiftConfirmScreen(
     `🚗 ${esc(carLabel(car))}\n` +
     `🏷 Класс: <b>${esc(offer.label)}</b>\n` +
     `🏙 Город: <b>${esc(cityLabel)}</b>\n` +
-    `💳 Сегодня к оплате: <b>${money(offer.price)}</b> (1 из ${MIN_DAYS})\n` +
-    `📅 Далее: каждый день в <b>00:00 МСК</b> ещё ${MIN_DAYS - 1} дней — цена смены\n` +
+    `💳 Сегодня к оплате: <b>${money(offer.price)}</b> (день 1)\n` +
+    `📅 Далее: каждый день с <b>23:30 МСК</b>, пока смена включена\n` +
     `💰 Баланс: ${money(d.balance)} → ${money(after)}\n` +
     `📊 Условия: <b>${shiftPct}%</b> на время смены` +
     floorHint + `\n` +
-    `🔒 Отключить не раньше чем через <b>${MIN_DAYS} дней</b> — с ${fmt(until)}.`;
+    `🔒 Отключить нельзя раньше <b>${MIN_DAYS} оплаченных дней</b>.`;
   return [text, [
     [btn("✅ Оплатить и включить", "Y"), btn("❌ Отмена", "R")],
     [btn("🏙 Сменить город", "B")],
@@ -1081,21 +1113,29 @@ async function cabinet(p: Park, d: Driver, link: Link): Promise<[string, Btn[][]
   void ok;
 
   if (shift) {
-    // День смены = число списаний (1 при включении, далее cron 00:00 МСК), не «полные сутки».
-    const charged = Math.min(MIN_DAYS, Math.max(0, shift.charge_count || 0));
-    lines.push(`🕐 <b>Смена активна</b> · ${money(shift.price)}/день`);
+    // День смены = число списаний (1 при включении, далее cron с 23:30 МСК), не «полные сутки».
+    // source=import: диспетчерская смена — бот не биллит (даже после привязки TG).
+    const charged = Math.max(0, shift.charge_count || 0);
+    const fromDispatcher = shift.source === "import";
     lines.push(
-      `📅 С ${fmt(shift.started_at)} · оплачено <b>${charged}/${MIN_DAYS}</b>` +
-        (charged > 0 ? ` (день ${charged})` : ""),
+      fromDispatcher
+        ? `🕐 <b>Смена активна</b> (диспетчер / Fleet) · ${money(shift.price)}/день`
+        : `🕐 <b>Смена активна</b> · ${money(shift.price)}/день`,
     );
-    if (shift.next_charge_at && charged < MIN_DAYS) {
-      lines.push(`💳 Следующее списание: <b>${fmt(shift.next_charge_at)}</b> (00:00 МСК)`);
-    } else if (charged >= MIN_DAYS) {
-      lines.push("✅ Ежедневные списания за 6 дней завершены");
+    lines.push(
+      `📅 С ${fmt(shift.started_at)} · оплачено <b>${charged}</b>` +
+        (charged > 0 ? ` (день ${charged})` : "") +
+        (charged < MIN_DAYS ? ` · мин. ${MIN_DAYS} дн.` : ""),
+    );
+    if (fromDispatcher) {
+      lines.push("💳 Списания — как в диспетчерской Yandex Fleet (бот не списывает автоматически)");
+    } else if (shift.next_charge_at) {
+      lines.push(`💳 Следующее списание: <b>${fmt(shift.next_charge_at)}</b> (с 23:30 МСК)`);
     }
-    lines.push(Date.now() >= Date.parse(shift.min_end_at)
+    // Рано выключить нельзя: только после 6 оплаченных дней (charge_count), не раньше.
+    lines.push(charged >= MIN_DAYS
       ? "✅ Смену можно отключить"
-      : `🔒 Отключить можно с <b>${fmt(shift.min_end_at)}</b>`);
+      : `🔒 Отключить нельзя раньше <b>${MIN_DAYS} оплаченных дней</b> (сейчас ${charged})`);
     kb.push([btn("⛔ Отключить смену", "X")]);
   } else {
     lines.push("🕐 Смена не подключена");
@@ -1567,7 +1607,7 @@ function fleetIdempotencyToken(raw: string): string {
 
 /** Idempotency for shift debits: `sYYYYMMDD` + truncated shift id. */
 function shiftChargeIdempotency(shiftId: string, when = new Date()): string {
-  return fleetIdempotencyToken(`s${moscowDateKey(when)}${shiftId}`);
+  return fleetIdempotencyToken(`s${shiftBillingDateKey(when)}${shiftId}`);
 }
 
 /**
@@ -4086,8 +4126,12 @@ async function onCallback(cq: any) {
     const shift = await activeShift(d.id);
     if (!shift) {
       await answer(cq.id, "Смена не подключена");
-    } else if (Date.now() < Date.parse(shift.min_end_at)) {
-      return answer(cq.id, `🔒 Отключить можно с ${fmt(shift.min_end_at)}`, true);
+    } else if ((shift.charge_count || 0) < MIN_DAYS) {
+      return answer(
+        cq.id,
+        `🔒 Отключить нельзя раньше ${MIN_DAYS} оплаченных дней (сейчас ${shift.charge_count || 0})`,
+        true,
+      );
     } else {
       await answer(cq.id);
       return edit(chat, msgId, "⛔ <b>Отключить смену?</b>\n\nДеньги за смену не возвращаются.",
@@ -4099,8 +4143,12 @@ async function onCallback(cq: any) {
 
   if (data === "XY") {
     const shift = await activeShift(d.id);
-    if (shift && Date.now() < Date.parse(shift.min_end_at)) {
-      return answer(cq.id, `🔒 Отключить можно с ${fmt(shift.min_end_at)}`, true);
+    if (shift && (shift.charge_count || 0) < MIN_DAYS) {
+      return answer(
+        cq.id,
+        `🔒 Отключить нельзя раньше ${MIN_DAYS} оплаченных дней (сейчас ${shift.charge_count || 0})`,
+        true,
+      );
     }
     if (shift) {
       await sb.from("shifts").update({
@@ -4435,7 +4483,7 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
   }
 
   const now = new Date();
-  const nextCharge = nextMoscowMidnight(now);
+  const nextCharge = nextShiftChargeAt(now);
   // Снять зависшие pending (падение Edge / таймаут до failed), иначе unique shifts_one_open.
   await sb.from("shifts").update({
     status: "failed",
@@ -4445,6 +4493,8 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
     next_charge_at: null,
   }).eq("driver_id", d.id).eq("status", "pending");
 
+  // Единственная точка включения bot-биллинга: «Включить смену» в боте.
+  // charge_count / next_charge_at всегда с нуля при повторном включении.
   const { data: shift, error } = await sb.from("shifts").insert({
     driver_id: d.id, park_id: p.id, price, status: "pending", telegram_id: cq.from.id,
     started_at: now.toISOString(),
@@ -4452,6 +4502,7 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
     charge_count: 0,
     last_charged_at: null,
     next_charge_at: nextCharge.toISOString(),
+    source: "bot",
   }).select().single();
   if (error || !shift) {
     console.error("shift insert:", error);
@@ -4498,7 +4549,7 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
     }
     await chargeDriver(
       p, d, price,
-      `Смена Халва (${label}), день 1/${MIN_DAYS}, ${fmt(now.toISOString())}`,
+      `Смена Халва (${label}), день 1, ${fmt(now.toISOString())}`,
       shiftChargeIdempotency(shift.id, now),
     );
   } catch (e) {
@@ -4555,7 +4606,8 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
   const carName = carMeta ? carLabel(carMeta) : String(dialog.payload.car_label || "");
   return edit(chat, msgId,
     `✅ <b>Смена включена</b> (${esc(label)}${carName ? ` · ${esc(carName)}` : ""}).\n` +
-    `Списано сегодня ${money(price)}; дальше — ежедневно в 00:00 МСК до ${MIN_DAYS} дней.\n` +
+    `Списано сегодня ${money(price)}; дальше — ежедневно с 23:30 МСК, пока смена включена.\n` +
+    `Отключить можно после ${MIN_DAYS} оплаченных дней.\n` +
     `Условия работы: <b>${esc(workPctNote)}</b>.\n\n` + text,
     kb);
 }
@@ -4625,34 +4677,75 @@ async function processImportActiveShifts(p: Park, dryRun: boolean): Promise<Impo
   });
 }
 
-/** Ежедневные списания смен (cron 00:00 МСК): до 6 списаний с started_at. */
-async function processShiftBilling(p: Park): Promise<{ charged: number; ended: number; skipped: number }> {
+/**
+ * Ежедневные списания смен (cron с 23:30 МСК): только source=bot, пока status=active.
+ * Лимита 6 дней нет — после 6 водитель может выключить; ended не биллим.
+ * source=import никогда не биллим.
+ * Пачка SHIFT_BILLING_BATCH + self-continue (не .limit(100/500) одной пачкой).
+ */
+const SHIFT_BILLING_BATCH = 20;
+
+async function processShiftBilling(
+  p: Park,
+  limit = SHIFT_BILLING_BATCH,
+): Promise<{ charged: number; ended: number; skipped: number; left: number }> {
   const now = new Date();
   const nowIso = now.toISOString();
+  const batch = Math.max(1, Math.min(40, limit));
   const { data: due } = await sb.from("shifts")
     .select("*")
     .eq("status", "active")
     .eq("park_id", p.id)
-    .lte("next_charge_at", nowIso)
-    .lt("charge_count", MIN_DAYS)
-    .limit(100);
+    .eq("source", "bot")
+    .lte("next_charge_at", shiftBillingDueBefore(now))
+    .order("next_charge_at", { ascending: true })
+    .limit(batch);
+
+  // Claim each due row before charging so a parallel cron/continue cannot take it.
+  // Lease expires if this isolate dies; the next run retries with the day idempotency key.
+  const leaseUntil = new Date(now.getTime() + 6 * 60_000).toISOString();
+  const claimed: NonNullable<typeof due> = [];
+  for (const row of due || []) {
+    const { data: got } = await sb.from("shifts")
+      .update({ next_charge_at: leaseUntil })
+      .eq("id", row.id)
+      .eq("status", "active")
+      .eq("park_id", p.id)
+      .eq("next_charge_at", row.next_charge_at)
+      .select("*")
+      .maybeSingle();
+    if (got) claimed.push({ ...got, next_charge_at: row.next_charge_at });
+  }
 
   let charged = 0;
   let ended = 0;
   let skipped = 0;
 
-  for (const row of due || []) {
+  // Safety net: снять next_charge_at у импортированных (диспетчер), если ещё не очищено.
+  const { data: importedDue } = await sb.from("shifts")
+    .select("id")
+    .eq("status", "active")
+    .eq("park_id", p.id)
+    .eq("source", "import")
+    .not("next_charge_at", "is", null)
+    .limit(1000);
+  for (const row of importedDue || []) {
+    await sb.from("shifts").update({ next_charge_at: null }).eq("id", row.id);
+    skipped++;
+  }
+
+  for (const row of claimed) {
+    if (String(row.source || "") !== "bot") {
+      await sb.from("shifts").update({ next_charge_at: null }).eq("id", row.id);
+      skipped++;
+      continue;
+    }
     const price = Number(row.price);
     if (!(price > 0)) {
       skipped++;
       continue;
     }
     const count = Number(row.charge_count || 0);
-    if (count >= MIN_DAYS) {
-      await sb.from("shifts").update({ next_charge_at: null }).eq("id", row.id);
-      skipped++;
-      continue;
-    }
 
     const { data: d0 } = await sb.from("drivers").select("*").eq("id", row.driver_id).maybeSingle();
     if (!d0) {
@@ -4705,14 +4798,14 @@ async function processShiftBilling(p: Park): Promise<{ charged: number; ended: n
       }
       await chargeDriver(
         p, d, price,
-        `Смена Халва (ежедневно), день ${dayNum}/${MIN_DAYS}, ${fmt(nowIso)}`,
+        `Смена Халва (ежедневно), день ${dayNum}, ${fmt(nowIso)}`,
         idem,
       );
     } catch (e) {
       console.error("shift billing charge:", row.id, e);
       await endShift(
         "ошибка списания",
-        `🕐 Смена отключена: не удалось списать ${money(price)} (день ${dayNum}/${MIN_DAYS}). ` +
+        `🕐 Смена отключена: не удалось списать ${money(price)} (день ${dayNum}). ` +
           `Условия: <b>${SHIFT_OFF_PARK_PERCENT}%</b>. Обратитесь к диспетчеру.`,
       );
       try {
@@ -4724,7 +4817,7 @@ async function processShiftBilling(p: Park): Promise<{ charged: number; ended: n
     }
 
     const newCount = count + 1;
-    const next = newCount < MIN_DAYS ? nextMoscowMidnight(now).toISOString() : null;
+    const next = nextShiftChargeAt(now).toISOString();
     await sb.from("shifts").update({
       charge_count: newCount,
       last_charged_at: nowIso,
@@ -4736,10 +4829,14 @@ async function processShiftBilling(p: Park): Promise<{ charged: number; ended: n
     const tgId = row.telegram_id ? Number(row.telegram_id) : null;
     if (tgId) {
       try {
+        const canEnd = newCount >= MIN_DAYS
+          ? "\n✅ Смену можно отключить в кабинете."
+          : "";
         await send(
           tgId,
-          `💳 Списание смены: <b>${money(price)}</b> (день ${newCount}/${MIN_DAYS}).` +
-            (next ? `\nСледующее: ${fmt(next)} (00:00 МСК).` : "\nЕжедневные списания за 6 дней завершены."),
+          `💳 Списание смены: <b>${money(price)}</b> (день ${newCount}).` +
+            `\nСледующее: ${fmt(next)} (с 23:30 МСК).` +
+            canEnd,
         );
       } catch (e) {
         console.error("shift billing receipt:", row.id, e);
@@ -4747,8 +4844,46 @@ async function processShiftBilling(p: Park): Promise<{ charged: number; ended: n
     }
   }
 
-  return { charged, ended, skipped };
+  const { count: left } = await sb.from("shifts")
+    .select("id", { count: "exact", head: true })
+    .eq("status", "active")
+    .eq("park_id", p.id)
+    .eq("source", "bot")
+    .lte("next_charge_at", shiftBillingDueBefore());
+  return { charged, ended, skipped, left: left ?? 0 };
 }
+
+async function processShiftBillingRun(
+  p: Park,
+): Promise<{ charged: number; ended: number; skipped: number; left: number }> {
+  const started = Date.now();
+  let charged = 0;
+  let ended = 0;
+  let skipped = 0;
+  let left = 0;
+  let prevLeft = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < 12; i++) {
+    const one = await processShiftBilling(p, SHIFT_BILLING_BATCH);
+    charged += one.charged;
+    ended += one.ended;
+    skipped += one.skipped;
+    left = one.left;
+    if (left <= 0) break;
+    if (left >= prevLeft && one.charged + one.ended === 0) break;
+    prevLeft = left;
+    if (Date.now() - started > 70_000) break;
+  }
+  return { charged, ended, skipped, left };
+}
+
+async function continueShiftBillingIfLeft(left: number) {
+  if (!(left > 0)) return;
+  // enqueue_shift_billing uses the same pg_net path as cron. Self-fetch from the
+  // isolate did not arrive, so the tail stayed unpaid after the first batch.
+  const { error } = await sb.rpc("enqueue_shift_billing", { p_bot: "hv" });
+  if (error) console.error("enqueue_shift_billing:", error.message);
+}
+
 
 // ---------- HTTP ----------
 
@@ -4778,7 +4913,9 @@ Deno.serve(async (req) => {
       if (task === "shift_billing") {
         const p = await park();
         if (!p) return new Response("no park", { status: 500 });
-        const result = await processShiftBilling(p);
+        const result = await processShiftBillingRun(p);
+        // Continue through pg_net (same path as cron). Isolate self-fetch did not run.
+        if (result.left > 0) await continueShiftBillingIfLeft(result.left);
         return new Response(JSON.stringify({ ok: true, ...result }), {
           headers: { "Content-Type": "application/json" },
         });

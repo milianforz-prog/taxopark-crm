@@ -143,4 +143,52 @@ need park_add.ts \
   "categoriesForTargetClass" \
   "/v2/parks/vehicles/car"
 
-echo "OK intercity2-bot deploy guards: TP-80 parkWide + TP-93 address + TP-94 messaging + TP-102 agent inbox + TP-106 first-ack + TP-107 staff outbound thread + TP-108 staff approvals + TP-109 approval gate + TP-113 staff driver card shift/% + TP-114 staff car class/tariff + TP-120 pricing typo/amount gate present"
+need index.ts \
+  "isDriverMenuButton" \
+  "handleVpnSub" \
+  "task=vpn_sub" \
+  "issueVpnToDriver" \
+  "только на одно устройство"
+
+need vpn/hiddify.ts \
+  "usage_limit_GB" \
+  "VPN_PANEL_ADMIN_PATH"
+
+need approvals.ts \
+  "isCashPaymentRequest" \
+  "cashLike" \
+  "наличн" \
+  "APPROVAL_CONFIRM_CASHLESS_TEXT"
+
+need park_add.ts \
+  "CASHLESS_BALANCE_LIMIT" \
+  "ensureCashlessBalanceLimit" \
+  "restoreCashlessBalanceLimitIfNeeded" \
+  "markCashlessDriver"
+
+need index.ts \
+  "executeApprovedCashless" \
+  "restoreCashlessBalanceLimitIfNeeded" \
+  "isCashPaymentRequest"
+
+echo "OK intercity2-bot deploy guards: TP-80 parkWide + TP-93 address + TP-94 messaging + TP-102 agent inbox + TP-106 first-ack + TP-107 staff outbound thread + TP-108 staff approvals + TP-109 approval gate + TP-113 staff driver card shift/% + TP-114 staff car class/tariff + TP-120 pricing typo/amount gate + TP-136 cash/payment approval present"
+
+# Night billing must stay continuous and batched (TP-135 / TP-142).
+need index.ts \
+  "SHIFT_BILLING_BATCH" \
+  "shiftBillingDueBefore" \
+  "nextShiftChargeAt" \
+  "processShiftBillingRun" \
+  "enqueue_shift_billing" \
+  "continueShiftBillingIfLeft" \
+  "leaseUntil" \
+  "eq(\"source\", \"bot\")"
+if grep -Fq '.lt("charge_count", MIN_DAYS)' "$DIR/index.ts"; then
+  fail "index.ts: night billing must not stop at charge_count < MIN_DAYS"
+fi
+if grep -Fq '.limit(100)' "$DIR/index.ts" && grep -Fq 'async function processShiftBilling' "$DIR/index.ts"; then
+  # .limit(100) may exist outside billing; fail only if billing itself selects 100.
+  if awk '/async function processShiftBilling/,/async function processShiftBillingRun/' "$DIR/index.ts" | grep -Fq '.limit(100)'; then
+    fail "index.ts: night billing must not use .limit(100)"
+  fi
+fi
