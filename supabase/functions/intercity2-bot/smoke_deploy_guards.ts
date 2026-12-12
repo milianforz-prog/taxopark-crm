@@ -233,6 +233,13 @@ mustInclude("park_add.ts", parkAdd, [
   "/v2/parks/vehicles/car",
 ]);
 
+mustInclude("index.ts", index, [
+  "isDriverMenuButton",
+  "handleVpnSub",
+  "issueVpnToDriver",
+  "только на одно устройство",
+]);
+
 // Soft check: do not reintroduce old personal-only empty copy as the owner path.
 mustNotMatch(
   "staff.ts",

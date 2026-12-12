@@ -143,6 +143,17 @@ need park_add.ts \
   "categoriesForTargetClass" \
   "/v2/parks/vehicles/car"
 
+need index.ts \
+  "isDriverMenuButton" \
+  "handleVpnSub" \
+  "task=vpn_sub" \
+  "issueVpnToDriver" \
+  "только на одно устройство"
+
+need vpn/hiddify.ts \
+  "usage_limit_GB" \
+  "VPN_PANEL_ADMIN_PATH"
+
 need approvals.ts \
   "isCashPaymentRequest" \
   "cashLike" \
