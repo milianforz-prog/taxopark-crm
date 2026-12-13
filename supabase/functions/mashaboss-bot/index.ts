@@ -6217,9 +6217,9 @@ async function processShiftBilling(
     .lte("next_charge_at", nowIso)
     .order("next_charge_at", { ascending: true })
     .limit(batch);
-  // Claim the batch so a parallel cron/continue does not pick the same rows.
-  // If this isolate dies, the lease expires and the next run retries (idempotent day key).
-  const lease = new Date(now.getTime() + 20 * 60_000).toISOString();
+  // shift_billing lease 4m: короче cron */5. В конце пачки непройденные
+  // строки возвращаются в due, аренда не остаётся до следующего запуска.
+  const lease = new Date(now.getTime() + 4 * 60_000).toISOString();
   const claimIds = (due || []).map((row) => String(row.id)).filter(Boolean);
   if (claimIds.length) {
     await sb.from("shifts").update({ next_charge_at: lease })
@@ -6245,6 +6245,7 @@ async function processShiftBilling(
     skipped++;
   }
 
+  try {
   for (const row of due || []) {
     if (String(row.source || "") !== "bot") {
       await sb.from("shifts").update({ next_charge_at: null }).eq("id", row.id);
@@ -6253,6 +6254,7 @@ async function processShiftBilling(
     }
     const price = Number(row.price);
     if (!(price > 0)) {
+      await sb.from("shifts").update({ next_charge_at: null }).eq("id", row.id);
       skipped++;
       continue;
     }
@@ -6260,6 +6262,7 @@ async function processShiftBilling(
 
     const { data: d0 } = await sb.from("drivers").select("*").eq("id", row.driver_id).maybeSingle();
     if (!d0) {
+      await sb.from("shifts").update({ next_charge_at: null }).eq("id", row.id);
       skipped++;
       continue;
     }
@@ -6353,6 +6356,18 @@ async function processShiftBilling(
         console.error("shift billing receipt:", row.id, e);
       }
     }
+  }
+
+  } finally {
+  // Снять аренду с строк, которые пачка взяла и не дописала.
+  // Следующий cron */5 видит их как due сразу, а не через 20 минут.
+  if (claimIds.length) {
+    await sb.from("shifts").update({ next_charge_at: nowIso })
+      .in("id", claimIds)
+      .eq("status", "active")
+      .eq("park_id", p.id)
+      .eq("next_charge_at", lease);
+  }
   }
 
   const { count: left } = await sb.from("shifts")
@@ -6805,16 +6820,23 @@ Deno.serve(async (req) => {
           next.searchParams.set("cont", "1");
           next.searchParams.delete("chain");
           const promise = (async () => {
-            await new Promise((r) => setTimeout(r, 800));
-            await fetch(next.toString(), {
-              method: "POST",
-              headers: { "content-type": "application/json", "x-mb-secret": secret },
-              body: "{}",
-            });
+            try {
+              await new Promise((r) => setTimeout(r, 800));
+              const res = await fetch(next.toString(), {
+                method: "POST",
+                headers: { "content-type": "application/json", "x-mb-secret": secret },
+                body: "{}",
+              });
+              if (!res.ok) {
+                console.error("shift_billing continue error:", res.status);
+              }
+            } catch (e) {
+              console.error("shift_billing continue error:", String(e).slice(0, 200));
+            }
           })();
           const runtime = (globalThis as { EdgeRuntime?: { waitUntil: (p: Promise<unknown>) => void } }).EdgeRuntime;
           if (runtime?.waitUntil) runtime.waitUntil(promise);
-          else void promise.catch((e) => console.error("shift_billing continue:", String(e).slice(0, 120)));
+          else void promise;
         }
         const minute = new Date().getUTCMinutes();
         if (url.searchParams.get("cont") !== "1" && result.left > 0 && minute === 0) {
