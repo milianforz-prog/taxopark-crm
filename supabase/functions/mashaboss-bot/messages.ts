@@ -680,7 +680,8 @@ export function buildAgentNotifyPayload(
       `Согласование Маша Босс: approval_required=true execute_allowed=false — ` +
       `можно «передали на согласование», но НИКОГДА не пиши «отключаю/вернул/поставил класс», ` +
       `НЕ заканчивай смену, НЕ возврат/списание, НЕ меняй класс/тариф/Fleet до staff ✅ ` +
-      `(event=staff_approval_confirmed / status=confirmed). `;
+      `(event=staff_approval_confirmed / status=confirmed). ` +
+      `Не закрывай вопрос фразой «вернуть не могу»: деньги ждут ✅ сотрудника. `;
   } else {
     context +=
       `Деньги, класс, тариф и смена без staff ✅ не выполняй. ` +
