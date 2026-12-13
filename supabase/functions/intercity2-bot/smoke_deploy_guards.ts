@@ -69,6 +69,10 @@ mustInclude("index.ts", index, [
   "staff_msg_compose",
   "dispatch_compose",
   "beginDriverDispatchCompose",
+  "acceptDriverDispatchPhoto",
+  "acceptStaffComposePhoto",
+  "sendDispatchMediaToChat",
+  "SMP|",
   "dispatch_inbox",
   "dispatch_reply",
   "processDispatchReply",
@@ -92,6 +96,8 @@ mustInclude("index.ts", index, [
 ]);
 
 mustInclude("messages.ts", messages, [
+  "telegram_file_id",
+  "dispatchPhotoBody",
   "i2_messages",
   "staffMessagesPage",
   "staffDriverThreadCard",

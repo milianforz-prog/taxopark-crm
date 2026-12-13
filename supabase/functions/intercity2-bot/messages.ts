@@ -23,6 +23,9 @@ export type MessageRow = {
   answered_by: string | null;
   agent_notified_at: string | null;
   created_at: string;
+  media_type?: string | null;
+  telegram_file_id?: string | null;
+  telegram_file_unique_id?: string | null;
 };
 
 export type MessageInsert = {
@@ -37,6 +40,9 @@ export type MessageInsert = {
   reply_to_id?: string | null;
   driver_tg_message_id?: number | null;
   staff_notify_tg_message_id?: number | null;
+  media_type?: string | null;
+  telegram_file_id?: string | null;
+  telegram_file_unique_id?: string | null;
 };
 
 const esc = (s: unknown) =>
@@ -66,11 +72,18 @@ export function clipBody(text: string, max = 4000): string {
   return t.slice(0, max - 1) + "…";
 }
 
+export const DISPATCH_PHOTO_BODY = "📷 Фото";
+
+export function dispatchPhotoBody(caption: string | null | undefined): string {
+  const text = clipBody(String(caption || ""));
+  return text || DISPATCH_PHOTO_BODY;
+}
+
 export async function insertMessage(
   sb: SupabaseClient,
   row: MessageInsert,
 ): Promise<MessageRow> {
-  const { data, error } = await sb.from(TABLE).insert({
+  const payload: Record<string, unknown> = {
     thread_key: row.thread_key,
     direction: row.direction,
     body: clipBody(row.body),
@@ -82,7 +95,15 @@ export async function insertMessage(
     reply_to_id: row.reply_to_id ?? null,
     driver_tg_message_id: row.driver_tg_message_id ?? null,
     staff_notify_tg_message_id: row.staff_notify_tg_message_id ?? null,
-  }).select("*").single();
+  };
+  // Media columns exist only after 027. Text inserts omit them so chat keeps working
+  // if a deploy ever races the migration; photo inserts include them.
+  if (row.telegram_file_id) {
+    payload.media_type = row.media_type || "photo";
+    payload.telegram_file_id = row.telegram_file_id;
+    payload.telegram_file_unique_id = row.telegram_file_unique_id ?? null;
+  }
+  const { data, error } = await sb.from(TABLE).insert(payload).select("*").single();
   if (error || !data) throw new Error(error?.message || "i2_messages insert failed");
   return data as MessageRow;
 }
@@ -144,6 +165,7 @@ function appendThreadBubbles(lines: string[], thread: MessageRow[]): void {
   for (const m of thread) {
     lines.push(`${threadBubbleHeader(m.direction)} · ${fmt(m.created_at)}`);
     if (m.direction === "in" && !m.answered_at) lines.push("⏳ без ответа");
+    if (m.telegram_file_id) lines.push("📷 фото");
     lines.push(esc(m.body));
     lines.push("");
   }
@@ -402,7 +424,7 @@ export function composePromptStaff(targetLabel: string): string {
   return (
     `✍️ <b>Сообщение водителю</b>\n` +
     `${esc(targetLabel)}\n\n` +
-    `Напишите текст одним сообщением.\n` +
+    `Напишите текст или пришлите фото (можно с подписью).\n` +
     `Отмена: /cancel`
   );
 }
@@ -411,6 +433,7 @@ export function composePromptDriver(): string {
   return (
     "💬 <b>Связаться с диспетчером</b>\n\n" +
     "Напишите вопрос или комментарий одним сообщением.\n" +
+    "Можно прислать фото, с подписью или без.\n" +
     "Ответ придёт в этот же чат.\n" +
     "Отмена: /cancel"
   );
@@ -733,6 +756,8 @@ export type InboxApiItem = {
   who: string;
   created_at: string;
   agent_notified_at: string | null;
+  media_type?: string | null;
+  has_photo?: boolean;
 };
 
 export async function inboxItemWithWho(
@@ -750,6 +775,8 @@ export async function inboxItemWithWho(
     who,
     created_at: row.created_at,
     agent_notified_at: row.agent_notified_at,
+    media_type: row.media_type ?? null,
+    has_photo: !!row.telegram_file_id,
   };
 }
 

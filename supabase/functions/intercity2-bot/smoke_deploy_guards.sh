@@ -42,9 +42,15 @@ need index.ts \
   "BTN_DISPATCH" \
   "staff_msg_compose" \
   "dispatch_compose" \
-  "beginDriverDispatchCompose"
+  "beginDriverDispatchCompose" \
+  "acceptDriverDispatchPhoto" \
+  "acceptStaffComposePhoto" \
+  "sendDispatchMediaToChat" \
+  "SMP|"
 
 need messages.ts \
+  "telegram_file_id" \
+  "dispatchPhotoBody" \
   "i2_messages" \
   "staffMessagesPage" \
   "staffDriverThreadCard" \
