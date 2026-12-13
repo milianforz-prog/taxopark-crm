@@ -164,7 +164,9 @@ need park_add.ts \
   "CASHLESS_BALANCE_LIMIT" \
   "ensureCashlessBalanceLimit" \
   "restoreCashlessBalanceLimitIfNeeded" \
-  "markCashlessDriver"
+  "markCashlessDriver" \
+  "i2_cashless_driver_ids" \
+  "i2_set_cashless_driver_ids"
 
 need index.ts \
   "executeApprovedCashless" \

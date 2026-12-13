@@ -104,14 +104,9 @@ export function isBelowShiftBalanceFloor(balance: number): boolean {
   return Number(balance) < SHIFT_BALANCE_FLOOR;
 }
 
-async function readCashlessDriverIds(sb: SupabaseClient): Promise<string[]> {
+function parseCashlessDriverIds(raw: unknown): string[] {
+  if (!raw) return [];
   try {
-    const { data } = await sb.schema("private").from("settings")
-      .select("value")
-      .eq("key", CASHLESS_DRIVERS_SETTING_KEY)
-      .maybeSingle();
-    const raw = data?.value;
-    if (!raw) return [];
     const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
     if (!Array.isArray(parsed)) return [];
     return [...new Set(parsed.map((x) => String(x || "").trim()).filter(Boolean))];
@@ -120,13 +115,38 @@ async function readCashlessDriverIds(sb: SupabaseClient): Promise<string[]> {
   }
 }
 
+async function readCashlessDriverIds(sb: SupabaseClient): Promise<string[]> {
+  // private schema is not exposed to the service role ("Invalid schema: private").
+  // SECURITY DEFINER RPCs read the list so night billing can restore card-only.
+  try {
+    const { data, error } = await sb.rpc("i2_cashless_driver_ids");
+    if (!error) return parseCashlessDriverIds(data);
+  } catch {
+    // Fall through to the direct read if the RPC is not installed yet.
+  }
+  try {
+    const { data } = await sb.schema("private").from("settings")
+      .select("value")
+      .eq("key", CASHLESS_DRIVERS_SETTING_KEY)
+      .maybeSingle();
+    return parseCashlessDriverIds(data?.value);
+  } catch {
+    return [];
+  }
+}
+
 async function writeCashlessDriverIds(sb: SupabaseClient, ids: string[]): Promise<void> {
   const uniq = [...new Set(ids.map((x) => String(x || "").trim()).filter(Boolean))];
+  const payload = JSON.stringify(uniq);
+  const { error: rpcError } = await sb.rpc("i2_set_cashless_driver_ids", { p_value: payload });
+  if (!rpcError) return;
   const { error } = await sb.schema("private").from("settings").upsert({
     key: CASHLESS_DRIVERS_SETTING_KEY,
-    value: JSON.stringify(uniq),
+    value: payload,
   });
-  if (error) throw new Error(error.message || "cashless settings upsert failed");
+  if (error) {
+    throw new Error(rpcError.message || error.message || "cashless settings upsert failed");
+  }
 }
 
 export async function isCashlessDriver(
