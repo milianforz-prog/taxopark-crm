@@ -105,6 +105,7 @@ import {
   listStaleUnansweredNeedingAck,
   listThreadMessages,
   listUnansweredInbox,
+  recentPhotoFileIds,
   loadDispatchAutoAckConfig,
   markThreadAnswered,
   notifyAgentWebhook,
@@ -394,6 +395,17 @@ async function applyBotProfile() {
     photo_error: err(photoResp),
   };
 }
+
+const sendPhoto = (chat: number, fileId: string, caption: string, markup?: unknown) => {
+  const params: Record<string, unknown> = {
+    chat_id: chat,
+    photo: fileId,
+    caption: caption.slice(0, 1000),
+    parse_mode: "HTML",
+  };
+  if (markup != null) params.reply_markup = markup;
+  return tg("sendPhoto", params);
+};
 
 const send = (chat: number, text: string, markup?: unknown, replyToMessageId?: number) => {
   const params: Record<string, unknown> = {
@@ -2324,6 +2336,7 @@ async function notifyStaffDriverMessage(row: {
   reply_to_id?: string | null;
   driver_tg_message_id?: number | null;
   staff_notify_tg_message_id?: number | null;
+  photo_file_id?: string | null;
   direction?: "in" | "out";
 }) {
   const who = await messagePartyLabel(row);
@@ -2359,11 +2372,17 @@ async function notifyStaffDriverMessage(row: {
     });
   const ids = await listStaffTelegramIds(sb);
   let firstNotifyId: number | null = null;
+  const photoId = row.photo_file_id ? String(row.photo_file_id) : "";
   for (const id of ids) {
     try {
-      const res = await send(id, text, { inline_keyboard: kb });
+      const res = photoId
+        ? await sendPhoto(id, photoId, text, { inline_keyboard: kb })
+        : await send(id, text, { inline_keyboard: kb });
       const mid = Number(res?.result?.message_id);
       if (!firstNotifyId && Number.isFinite(mid)) firstNotifyId = mid;
+      if (photoId && !res?.ok) {
+        await send(id, text, { inline_keyboard: kb });
+      }
     } catch (e) {
       console.error("notify staff message:", id, e);
     }
@@ -2680,6 +2699,56 @@ async function acceptDriverDispatchText(chat: number, tgId: number, raw: string,
   await send(chat,
     "✅ Сообщение отправлено диспетчеру. Ответ придёт в этот чат.",
     driverKb(!!(await loadStaff(sb, tgId))));
+}
+
+async function acceptDriverDispatchPhoto(
+  chat: number,
+  tgId: number,
+  fileId: string,
+  caption: string,
+  linkedDriverId: string | null,
+  driverTgMessageId: number | null,
+) {
+  const note = caption.trim();
+  const body = clipBody(note ? `📷 ${note}` : "📷 Фото");
+  let applicationId: string | null = null;
+  const { data: app } = await sb.from("mb_park_applications")
+    .select("id")
+    .eq("telegram_id", tgId)
+    .eq("status", "pending")
+    .order("created_at", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  if (app?.id) applicationId = String(app.id);
+  const thread_key = applicationId
+    ? threadKeyForApplication(applicationId)
+    : threadKeyForDriverTg(tgId);
+  const row = await insertMessage(sb, {
+    thread_key,
+    direction: "in",
+    body,
+    driver_telegram_id: tgId,
+    driver_id: linkedDriverId,
+    application_id: applicationId,
+    driver_tg_message_id: driverTgMessageId ?? undefined,
+    photo_file_id: fileId,
+  });
+  await clearDialog(tgId);
+  await notifyStaffDriverMessage(row);
+  await send(chat,
+    "✅ Фото отправлено диспетчеру. Ответ придёт в этот чат.",
+    driverKb(!!(await loadStaff(sb, tgId))));
+}
+
+async function showThreadPhotos(chat: number, threadKey: string) {
+  const thread = await listThreadMessages(sb, threadKey, 40);
+  for (const fileId of recentPhotoFileIds(thread)) {
+    try {
+      await sendPhoto(chat, fileId, "📷 Фото из переписки");
+    } catch (e) {
+      console.error("thread photo:", e);
+    }
+  }
 }
 
 async function acceptStaffComposeText(
@@ -3444,6 +3513,29 @@ async function onMessage(msg: any) {
     await clearDialog(tgId);
     return send(chat, "Ок, отменил.", linked ? driverKb(!!staff) : (staff ? staffKeyboard(false) : undefined));
   }
+  if (Array.isArray(msg.photo) && msg.photo.length) {
+    const fileId = String(msg.photo[msg.photo.length - 1]?.file_id || "");
+    const caption = String(msg.caption || "").trim();
+    if (dialog?.step === "staff_contract_upload") {
+      return send(chat, "Для договора пришлите файл документом, не сжатое фото.");
+    }
+    const formStep = !!dialog?.step && dialog.step !== "dispatch_compose" && (
+      dialog.step.startsWith("new_") || dialog.step.startsWith("exist_") ||
+      dialog.step.startsWith("staff_") || dialog.step.startsWith("f") ||
+      dialog.step === "staff_msg_compose"
+    );
+    if (formStep) {
+      return send(chat, "Сейчас нужен текст этого шага. Фото диспетчеру — кнопкой «Связаться с диспетчером».");
+    }
+    if (fileId && (dialog?.step === "dispatch_compose" || linked)) {
+      const mid = Number(msg.message_id);
+      return acceptDriverDispatchPhoto(
+        chat, tgId, fileId, caption, linked?.driver.id || null,
+        Number.isFinite(mid) ? mid : null,
+      );
+    }
+    return send(chat, "Фото диспетчеру отправляет водитель парка. Откройте /start и привяжите профиль.");
+  }
   if (dialog?.step === "dispatch_compose" && msg.text && !msg.text.startsWith("/")) {
     return acceptDriverDispatchText(chat, tgId, String(msg.text), linked?.driver.id || null);
   }
@@ -3968,13 +4060,28 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
   }
   if (data.startsWith("SMI|")) {
     await answer(cq.id);
-    const [text, kb] = await staffMessageCard(sb, data.slice(4));
-    return edit(chat, msgId, text, kb);
+    const messageId = data.slice(4);
+    const [text, kb] = await staffMessageCard(sb, messageId);
+    await edit(chat, msgId, text, kb);
+    const opened = await getMessage(sb, messageId);
+    if (opened) await showThreadPhotos(chat, opened.thread_key);
+    return;
   }
   if (data.startsWith("SMT|")) {
     await answer(cq.id);
-    const [text, kb] = await staffDriverThreadCard(sb, data.slice(4));
-    return edit(chat, msgId, text, kb);
+    const driverId = data.slice(4);
+    const [text, kb] = await staffDriverThreadCard(sb, driverId);
+    await edit(chat, msgId, text, kb);
+    const { data: shots } = await sb.from("mb_messages")
+      .select("photo_file_id, created_at")
+      .eq("driver_id", driverId)
+      .not("photo_file_id", "is", null)
+      .order("created_at", { ascending: false })
+      .limit(4);
+    for (const fileId of recentPhotoFileIds([...(shots || [])].reverse())) {
+      try { await sendPhoto(chat, fileId, "📷 Фото из переписки"); } catch { /* ignore */ }
+    }
+    return;
   }
   if (data.startsWith("MSR|")) {
     const msgRow = await getMessage(sb, data.slice(4));
