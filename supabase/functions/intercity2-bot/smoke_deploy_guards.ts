@@ -134,6 +134,9 @@ mustInclude("approvals.ts", approvals, [
   "cashLike",
   "наличн",
   "APPROVAL_CONFIRM_CASHLESS_TEXT",
+  "isChargeDifferenceRequest",
+  "chargeDiffLike",
+  "абират",
 ]);
 
 // TP-120: typo / «снимает 2500» must classify as pricing (else Automation wakes, no ⏳).
@@ -142,11 +145,19 @@ mustInclude("approvals.ts", approvals, [
     approvals.indexOf("export function classifyDriverRequest"),
     approvals.indexOf("export function shouldDeferAgentWake"),
   );
-  for (const needle of ["кафрот", "снима(ет", "2500", "amountWithCharge", "comfortLike", "cashLike", "isCashPaymentRequest"] as const) {
+  for (const needle of ["кафрот", "снима(ет", "2500", "amountWithCharge", "comfortLike", "cashLike", "isCashPaymentRequest", "chargeDiffLike", "isChargeDifferenceRequest"] as const) {
     if (!classifySrc.includes(needle)) {
       throw new Error(`approvals.ts classifyDriverRequest missing ${needle} (TP-120/TP-136 gate)`);
     }
   }
+}
+
+// Charge-difference asks such as «Можна абират 500» must stay inside the pricing gate.
+if (!/export function isChargeDifferenceRequest\(/.test(approvals)) {
+  throw new Error("approvals.ts missing isChargeDifferenceRequest");
+}
+if (!approvals.includes("абират")) {
+  throw new Error("approvals.ts missing typo gate абират for charge-difference requests");
 }
 
 // TP-136: cash/payment-method must gate + durable restore after shift −8000.

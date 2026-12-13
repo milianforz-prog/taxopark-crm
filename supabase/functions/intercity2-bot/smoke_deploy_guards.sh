@@ -164,7 +164,10 @@ need approvals.ts \
   "isCashPaymentRequest" \
   "cashLike" \
   "наличн" \
-  "APPROVAL_CONFIRM_CASHLESS_TEXT"
+  "APPROVAL_CONFIRM_CASHLESS_TEXT" \
+  "isChargeDifferenceRequest" \
+  "chargeDiffLike" \
+  "абират"
 
 need park_add.ts \
   "CASHLESS_BALANCE_LIMIT" \
