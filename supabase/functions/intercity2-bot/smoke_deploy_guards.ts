@@ -151,6 +151,8 @@ mustInclude("park_add.ts", await read("park_add.ts"), [
   "restoreCashlessBalanceLimitIfNeeded",
   "markCashlessDriver",
   "isCashlessDriver",
+  "i2_cashless_driver_ids",
+  "i2_set_cashless_driver_ids",
 ]);
 if (!/restoreCashlessBalanceLimitIfNeeded/.test(index)) {
   throw new Error("index.ts missing restoreCashlessBalanceLimitIfNeeded after shift ops (TP-136)");
