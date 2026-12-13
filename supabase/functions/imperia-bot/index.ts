@@ -480,6 +480,19 @@ function nextMoscowMidnight(from = new Date()): Date {
     0, 0, 0, 0,
   ) - mskMin * 60_000);
 }
+/** Следующее списание смены: ближайшие 23:30 Europe/Moscow строго после from. */
+function nextShiftChargeAt(from = new Date()): Date {
+  const mskMin = 3 * 60;
+  const shifted = new Date(from.getTime() + mskMin * 60_000);
+  const y = shifted.getUTCFullYear();
+  const m = shifted.getUTCMonth();
+  const d = shifted.getUTCDate();
+  let at = new Date(Date.UTC(y, m, d, 23, 30, 0, 0) - mskMin * 60_000);
+  if (at.getTime() <= from.getTime()) {
+    at = new Date(Date.UTC(y, m, d + 1, 23, 30, 0, 0) - mskMin * 60_000);
+  }
+  return at;
+}
 const fullName = (d: Driver) => [d.last_name, d.first_name, d.middle_name].filter(Boolean).join(" ") || "Водитель";
 const STATUS: Record<string, string> = { free: "🟢 свободен", busy: "🟡 занят", in_order: "🚖 на заказе", offline: "⚫ офлайн" };
 
@@ -1158,7 +1171,7 @@ async function shiftConfirmScreen(
     `🏷 Класс: <b>${esc(offer.label)}</b>\n` +
     `🏙 Город: <b>${esc(cityLabel)}</b>\n` +
     `💳 Сегодня к оплате: <b>${money(offer.price)}</b> (1 из ${MIN_DAYS})\n` +
-    `📅 Далее: каждый день в <b>00:00 МСК</b> ещё ${MIN_DAYS - 1} дней — цена смены\n` +
+    `📅 Далее: каждый день в <b>23:30 МСК</b> ещё ${MIN_DAYS - 1} дней — цена смены\n` +
     `💰 Баланс: ${money(d.balance)} → ${money(after)}\n` +
     `📊 Условия: <b>${shiftPct}%</b> на время смены` +
     floorHint + `\n` +
@@ -1256,7 +1269,7 @@ async function cabinet(p: Park, d: Driver, _link: Link): Promise<[string, Btn[][
   const kb: Btn[][] = [];
 
   if (shift) {
-    // День смены = число списаний (1 при включении, далее cron 00:00 МСК), не «полные сутки».
+    // День смены = число списаний (1 при включении, далее cron 23:30 МСК), не «полные сутки».
     const charged = Math.min(MIN_DAYS, Math.max(0, shift.charge_count || 0));
     lines.push(`🕐 <b>Смена активна</b> · ${money(shift.price)}/день`);
     lines.push(
@@ -1264,7 +1277,7 @@ async function cabinet(p: Park, d: Driver, _link: Link): Promise<[string, Btn[][
         (charged > 0 ? ` (день ${charged})` : ""),
     );
     if (shift.next_charge_at && charged < MIN_DAYS) {
-      lines.push(`💳 Следующее списание: <b>${fmt(shift.next_charge_at)}</b> (00:00 МСК)`);
+      lines.push(`💳 Следующее списание: <b>${fmt(shift.next_charge_at)}</b> (23:30 МСК)`);
     } else if (charged >= MIN_DAYS) {
       lines.push("✅ Ежедневные списания за 6 дней завершены");
     }
@@ -5119,7 +5132,7 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
   }
 
   const now = new Date();
-  const nextCharge = nextMoscowMidnight(now);
+  const nextCharge = nextShiftChargeAt(now);
   // Снять зависшие pending (падение Edge / таймаут до failed), иначе unique shifts_one_open.
   await sb.from("shifts").update({
     status: "failed",
@@ -5239,7 +5252,7 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
   const carName = carMeta ? carLabel(carMeta) : String(dialog.payload.car_label || "");
   return edit(chat, msgId,
     `✅ <b>Смена включена</b> (${esc(label)}${carName ? ` · ${esc(carName)}` : ""}).\n` +
-    `Списано сегодня ${money(price)}; дальше — ежедневно в 00:00 МСК до ${MIN_DAYS} дней.\n` +
+    `Списано сегодня ${money(price)}; дальше — ежедневно в 23:30 МСК до ${MIN_DAYS} дней.\n` +
     `Условия работы: <b>${esc(workPctNote)}</b>.\n\n` + text,
     kb);
 }
@@ -5445,7 +5458,7 @@ async function processShiftBilling(p: Park): Promise<{ charged: number; ended: n
     }
 
     const newCount = count + 1;
-    const next = newCount < MIN_DAYS ? nextMoscowMidnight(now).toISOString() : null;
+    const next = newCount < MIN_DAYS ? nextShiftChargeAt(now).toISOString() : null;
     await sb.from("shifts").update({
       charge_count: newCount,
       last_charged_at: nowIso,
@@ -5460,7 +5473,7 @@ async function processShiftBilling(p: Park): Promise<{ charged: number; ended: n
         await send(
           tgId,
           `💳 Списание смены: <b>${money(price)}</b> (день ${newCount}/${MIN_DAYS}).` +
-            (next ? `\nСледующее: ${fmt(next)} (00:00 МСК).` : "\nЕжедневные списания за 6 дней завершены."),
+            (next ? `\nСледующее: ${fmt(next)} (23:30 МСК).` : "\nЕжедневные списания за 6 дней завершены."),
         );
       } catch (e) {
         console.error("shift billing receipt:", row.id, e);
