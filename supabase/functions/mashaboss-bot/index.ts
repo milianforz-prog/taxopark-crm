@@ -85,6 +85,7 @@ import {
   staffApprovalNotifyText,
   staffApprovalsPage,
   textClaimsPrematureOps,
+  textRefusesMoneyRefund,
   type ApprovalKind,
   type ApprovalRow,
 } from "./approvals.ts";
@@ -2908,16 +2909,50 @@ async function processDispatchReply(url: URL, body: Record<string, unknown>) {
     const approval = await getApprovalByMessageId(sb, replyAnchorMessageId(prev));
     if (approval) {
       approvalGate = { approval_id: approval.id, status: approval.status, kinds: approval.kinds };
-      if (approval.status !== "confirmed" && textClaimsPrematureOps(text)) {
+      if (
+        approval.status !== "confirmed" &&
+        (textClaimsPrematureOps(text) || textRefusesMoneyRefund(text))
+      ) {
         text = APPROVAL_PENDING_SAFE_REPLY;
         rewrittenForApprovalGate = true;
       }
     } else {
       const kinds = classifyDriverRequest(prev.body || "");
-      if (shouldDeferAgentWake(kinds) && textClaimsPrematureOps(text)) {
+      const moneyRefusal = textRefusesMoneyRefund(text);
+      const holdKinds: ApprovalKind[] = kinds.length
+        ? kinds
+        : (moneyRefusal ? ["pricing"] : []);
+      if (moneyRefusal || (shouldDeferAgentWake(kinds) && textClaimsPrematureOps(text))) {
         text = APPROVAL_PENDING_SAFE_REPLY;
         rewrittenForApprovalGate = true;
-        approvalGate = { approval_id: "", status: "pending", kinds };
+        approvalGate = { approval_id: "", status: "pending", kinds: holdKinds };
+        if (holdKinds.length) {
+          try {
+            const created = await insertApproval(sb, {
+              message_id: replyAnchorMessageId(prev),
+              thread_key: prev.thread_key,
+              driver_telegram_id: targetTg,
+              driver_id: prev.driver_id,
+              application_id: prev.application_id,
+              kinds: holdKinds,
+              body: prev.body || text,
+            });
+            approvalGate.approval_id = created.id;
+            const who = await messagePartyLabel(prev);
+            const note = staffApprovalNotifyText(who, prev.body || "", created.kinds, {
+              applicationId: prev.application_id,
+            });
+            const kb = staffApprovalNotifyKb(created.id, prev.id, {
+              driverId: prev.driver_id,
+              applicationId: prev.application_id,
+            });
+            for (const id of await listStaffTelegramIds(sb)) {
+              try { await send(id, note, { inline_keyboard: kb }); } catch { /* ignore */ }
+            }
+          } catch (e) {
+            console.error("dispatch_reply money approval:", e);
+          }
+        }
       }
     }
   } catch (e) {

@@ -167,6 +167,16 @@ export function textClaimsPrematureOps(text: string): boolean {
   return false;
 }
 
+/**
+ * Вопрос про деньги нельзя закрыть отказом до ✅ сотрудника.
+ * «вернуть не могу» / «не могу вернуть» — не выполнение и не ответ по существу.
+ */
+export function textRefusesMoneyRefund(text: string): boolean {
+  const t = text.toLowerCase().replace(/ё/g, "е");
+  return /вернуть не могу|не могу вернуть|не смогу вернуть|вернуть не получится|возврат невозможен|деньги не верну/i
+    .test(t);
+}
+
 export function kindsLabel(kinds: ApprovalKind[]): string {
   return kinds.map((k) => APPROVAL_KIND_LABEL[k] || k).join(" · ");
 }
