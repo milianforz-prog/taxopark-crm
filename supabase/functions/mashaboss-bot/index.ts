@@ -518,7 +518,7 @@ function moscowWall(from: Date): Date {
   return new Date(from.getTime() + 3 * 3600_000);
 }
 
-/** 23:30–23:59 МСК — уже следующие сутки (полночь через ≤30 мин). Иначе — текущая московская дата. */
+/** С 23:30 МСК ключ — уже дата полуночи, чтобы 23:58 не списал сутки второй раз. */
 function shiftBillingDayKey(when = new Date()): string {
   const wall = moscowWall(when);
   const early = wall.getUTCHours() === 23 && wall.getUTCMinutes() >= 30;
@@ -533,26 +533,24 @@ function shiftBillingDayKey(when = new Date()): string {
   return `${y}-${m}-${d}`;
 }
 
-/** Следующее открытие окна после списания этих суток: 23:30 МСК той же даты суток. */
+/** Следующее окно после списания этих суток: 23:58 МСК даты полуночи. */
 function nextShiftBillingAt(when = new Date()): Date {
   const [y, m, d] = shiftBillingDayKey(when).split("-").map(Number);
-  return new Date(Date.UTC(y, m - 1, d, 20, 30, 0, 0));
+  return new Date(Date.UTC(y, m - 1, d, 20, 58, 0, 0));
 }
 
-/** Первое следующее списание после включения: сегодня в 23:30 МСК, если оно ещё впереди, иначе ближайшая полночь. */
+/** Первое списание после включения: сегодня в 23:58 МСК, если оно ещё впереди, иначе завтра в 23:58. */
 function nextShiftDueAfterEnable(from = new Date()): Date {
   const wall = moscowWall(from);
   const h = wall.getUTCHours();
   const min = wall.getUTCMinutes();
-  if (h < 23 || (h === 23 && min < 30)) {
-    return new Date(Date.UTC(
-      wall.getUTCFullYear(),
-      wall.getUTCMonth(),
-      wall.getUTCDate(),
-      20, 30, 0, 0,
-    ));
+  const y = wall.getUTCFullYear();
+  const m = wall.getUTCMonth();
+  const d = wall.getUTCDate();
+  if (h < 23 || (h === 23 && min < 58)) {
+    return new Date(Date.UTC(y, m, d, 20, 58, 0, 0));
   }
-  return nextMoscowMidnight(from);
+  return new Date(Date.UTC(y, m, d + 1, 20, 58, 0, 0));
 }
 const fullName = (d: Driver) => [d.last_name, d.first_name, d.middle_name].filter(Boolean).join(" ") || "Водитель";
 const STATUS: Record<string, string> = {
@@ -1199,7 +1197,7 @@ async function shiftConfirmScreen(
     `🏷 Класс: <b>${esc(offer.label)}</b>\n` +
     `🏙 Город: <b>${esc(cityLabel)}</b>\n` +
     `💳 Сегодня к оплате: <b>${money(offer.price)}</b> (день 1)\n` +
-    `📅 Далее: каждый день с <b>23:30 МСК</b>, пока смена включена\n` +
+    `📅 Далее: каждый день с <b>23:58 МСК</b>, пока смена включена\n` +
     `💰 Баланс: ${money(d.balance)} → ${money(after)}\n` +
     `📊 Условия: <b>${shiftPct}%</b> на время смены` +
     floorHint + `\n` +
@@ -1801,7 +1799,7 @@ function shiftChargeIdempotency(shiftId: string, when = new Date()): string {
   return fleetIdempotencyToken(`s${moscowDateKey(when)}${shiftId}`);
 }
 
-/** Ночной cron: ключ суток — дата полуночи, даже если списание началось в 23:30 МСК. */
+/** Ночной cron: ключ суток — дата полуночи, даже если списание началось в 23:58 МСК. */
 function shiftBillingIdempotency(shiftId: string, when = new Date()): string {
   return fleetIdempotencyToken(`s${shiftBillingDayKey(when)}${shiftId}`);
 }
@@ -6160,7 +6158,7 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
   const carName = carMeta ? carLabel(carMeta) : String(dialog.payload.car_label || "");
   return edit(chat, msgId,
     `✅ <b>Смена включена</b> (${esc(label)}${carName ? ` · ${esc(carName)}` : ""}).\n` +
-    `Списано сегодня ${money(price)}; дальше — каждый день с 23:30 МСК, пока смена включена.\n` +
+    `Списано сегодня ${money(price)}; дальше — каждый день с 23:58 МСК, пока смена включена.\n` +
     `Отключить можно после ${MIN_DAYS} оплаченных дней.\n` +
     `Условия работы: <b>${esc(workPctNote)}</b>.\n\n` + text,
     kb);
@@ -6259,8 +6257,8 @@ async function processImportActiveShifts(p: Park, dryRun: boolean): Promise<Impo
 }
 
 /**
- * Ежедневные списания смен (старт 23:30 МСК): только source=bot, пока status=active.
- * Сутки по-прежнему полуночь МСК: в 23:30 ключ — уже завтрашняя дата.
+ * Ежедневные списания смен (старт 23:58 МСК): только source=bot, пока status=active.
+ * Сутки по-прежнему полуночь МСК: в 23:58 ключ — уже завтрашняя дата.
  * Лимита 6 дней нет — после 6 водитель может выключить; ended не биллим.
  * source=import никогда не биллим.
  */
@@ -6270,7 +6268,7 @@ async function processShiftBilling(
 ): Promise<{ charged: number; ended: number; skipped: number; left: number }> {
   const now = new Date();
   const nowIso = now.toISOString();
-  const batch = Math.max(1, Math.min(12, limit));
+  const batch = Math.max(1, Math.min(48, limit));
   const { data: due } = await sb.from("shifts")
     .select("*")
     .eq("status", "active")
@@ -6279,9 +6277,9 @@ async function processShiftBilling(
     .lte("next_charge_at", nowIso)
     .order("next_charge_at", { ascending: true })
     .limit(batch);
-  // shift_billing lease 4m: короче cron */5. В конце пачки непройденные
-  // строки возвращаются в due, аренда не остаётся до следующего запуска.
-  const lease = new Date(now.getTime() + 4 * 60_000).toISOString();
+  // shift_billing lease 45s: короче минуты между 23:58 и 23:59.
+  // В конце пачки непройденные строки снова due.
+  const lease = new Date(now.getTime() + 45_000).toISOString();
   const claimIds = (due || []).map((row) => String(row.id)).filter(Boolean);
   if (claimIds.length) {
     await sb.from("shifts").update({ next_charge_at: lease })
@@ -6308,17 +6306,20 @@ async function processShiftBilling(
   }
 
   try {
-  for (const row of due || []) {
+  const rows = due || [];
+  const width = 12;
+  for (let i = 0; i < rows.length; i += width) {
+  await Promise.all(rows.slice(i, i + width).map(async (row) => {
     if (String(row.source || "") !== "bot") {
       await sb.from("shifts").update({ next_charge_at: null }).eq("id", row.id);
       skipped++;
-      continue;
+      return;
     }
     const price = Number(row.price);
     if (!(price > 0)) {
       await sb.from("shifts").update({ next_charge_at: null }).eq("id", row.id);
       skipped++;
-      continue;
+      return;
     }
     const count = Number(row.charge_count || 0);
 
@@ -6326,7 +6327,7 @@ async function processShiftBilling(
     if (!d0) {
       await sb.from("shifts").update({ next_charge_at: null }).eq("id", row.id);
       skipped++;
-      continue;
+      return;
     }
     let d = { ...d0, balance: Number(d0.balance) } as Driver;
     d = await refresh(p, d);
@@ -6362,7 +6363,7 @@ async function processShiftBilling(
       } catch (e) {
         console.error("shift billing floor work rule:", d.id, e);
       }
-      continue;
+      return;
     }
 
     const idem = shiftBillingIdempotency(String(row.id), now);
@@ -6389,7 +6390,7 @@ async function processShiftBilling(
       } catch (e2) {
         console.error("shift billing charge-fail work rule:", d.id, e2);
       }
-      continue;
+      return;
     }
 
     const newCount = count + 1;
@@ -6418,6 +6419,7 @@ async function processShiftBilling(
         console.error("shift billing receipt:", row.id, e);
       }
     }
+  }));
   }
 
   } finally {
@@ -6873,7 +6875,7 @@ Deno.serve(async (req) => {
         // MASHABOSS_BILLING_SECRET (taskSecretOk). Do not narrow this to env only.
         const p = await park();
         if (!p) return new Response("no park", { status: 500 });
-        const result = await processShiftBilling(p, 8);
+        const result = await processShiftBilling(p, 48);
         // shift_billing continue: small batch, then a fresh request.
         // chain=0 lets a manual catch-up drive the loop without a second chain.
         const chain = url.searchParams.get("chain") !== "0";
@@ -6883,7 +6885,7 @@ Deno.serve(async (req) => {
           next.searchParams.delete("chain");
           const promise = (async () => {
             try {
-              await new Promise((r) => setTimeout(r, 800));
+              await new Promise((r) => setTimeout(r, 200));
               const res = await fetch(next.toString(), {
                 method: "POST",
                 headers: { "content-type": "application/json", "x-mb-secret": secret },
@@ -6906,7 +6908,7 @@ Deno.serve(async (req) => {
             const ids = await listStaffTelegramIds(sb);
             const text =
               `⚠️ <b>Списание смен</b>: пачка прошла, в очереди ещё <b>${result.left}</b>. ` +
-              `Продолжаю само и cron каждые 5 минут с 23:30 до 02:55 МСК.`;
+              `Продолжаю само. Хвост после 00:00 — только если очередь ещё не пуста, до 00:10 МСК.`;
             for (const id of ids) {
               try { await send(id, text); } catch { /* ignore */ }
             }
