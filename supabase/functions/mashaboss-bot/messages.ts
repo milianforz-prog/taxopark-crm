@@ -22,6 +22,8 @@ export type MessageRow = {
   answered_at: string | null;
   answered_by: string | null;
   agent_notified_at: string | null;
+  /** Telegram file_id самого крупного кадра. Пусто у текстовых сообщений. */
+  photo_file_id?: string | null;
   created_at: string;
 };
 
@@ -37,6 +39,7 @@ export type MessageInsert = {
   reply_to_id?: string | null;
   driver_tg_message_id?: number | null;
   staff_notify_tg_message_id?: number | null;
+  photo_file_id?: string | null;
 };
 
 const esc = (s: unknown) =>
@@ -82,6 +85,7 @@ export async function insertMessage(
     reply_to_id: row.reply_to_id ?? null,
     driver_tg_message_id: row.driver_tg_message_id ?? null,
     staff_notify_tg_message_id: row.staff_notify_tg_message_id ?? null,
+    photo_file_id: row.photo_file_id ?? null,
   }).select("*").single();
   if (error || !data) throw new Error(error?.message || "mb_messages insert failed");
   return data as MessageRow;
@@ -410,7 +414,7 @@ export function composePromptStaff(targetLabel: string): string {
 export function composePromptDriver(): string {
   return (
     "💬 <b>Связаться с диспетчером</b>\n\n" +
-    "Напишите вопрос или комментарий одним сообщением.\n" +
+    "Напишите вопрос или пришлите фото (можно с подписью).\n" +
     "Ответ придёт в этот же чат.\n" +
     "Отмена: /cancel"
   );
@@ -441,6 +445,19 @@ export async function listUnansweredInbox(
   const { data, count, error } = await q;
   if (error) throw new Error(error.message || "dispatch inbox query failed");
   return { items: (data || []) as MessageRow[], total: count ?? 0 };
+}
+
+/** Последние фото треда, от старых к новым, для показа в «Переписке». */
+export function recentPhotoFileIds(
+  rows: { photo_file_id?: string | null }[],
+  limit = 4,
+): string[] {
+  const out: string[] = [];
+  for (let i = rows.length - 1; i >= 0 && out.length < limit; i--) {
+    const id = rows[i].photo_file_id;
+    if (id && !out.includes(id)) out.push(id);
+  }
+  return out.reverse();
 }
 
 export async function listThreadMessages(
