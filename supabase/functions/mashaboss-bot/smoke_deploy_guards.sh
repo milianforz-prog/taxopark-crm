@@ -12,7 +12,16 @@ need() {
 }
 
 need index.ts 'dbBillingSecretOk'
+need index.ts 'mb_bot_billing_secret'
 need index.ts 'taskSecretOk(secret) || await dbBillingSecretOk(secret)'
+need index.ts 'shift_billing accepts x-mb-secret: dbBillingSecretOk'
+need index.ts 'shift_billing continue'
+# A later deploy must not put the settings secret behind percent3 only.
+if grep -aF -q 'percent3_charge1500" && await dbBillingSecretOk(secret)' "$ROOT/index.ts"; then
+  if ! grep -aF -q 'taskSecretOk(secret) || await dbBillingSecretOk(secret)' "$ROOT/index.ts"; then
+    fail "shift_billing lost dbBillingSecretOk; settings secret would 403"
+  fi
+fi
 need index.ts 'const MIN_DAYS = 6'
 need index.ts 'SDEX|'
 need index.ts 'SDWX|'

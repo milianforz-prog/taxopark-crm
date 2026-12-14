@@ -6048,9 +6048,13 @@ async function processImportActiveShifts(p: Park, dryRun: boolean): Promise<Impo
  * Лимита 6 дней нет — после 6 водитель может выключить; ended не биллим.
  * source=import никогда не биллим.
  */
-async function processShiftBilling(p: Park): Promise<{ charged: number; ended: number; skipped: number }> {
+async function processShiftBilling(
+  p: Park,
+  limit = 20,
+): Promise<{ charged: number; ended: number; skipped: number; left: number }> {
   const now = new Date();
   const nowIso = now.toISOString();
+  const batch = Math.max(1, Math.min(40, limit));
   const { data: due } = await sb.from("shifts")
     .select("*")
     .eq("status", "active")
@@ -6058,7 +6062,7 @@ async function processShiftBilling(p: Park): Promise<{ charged: number; ended: n
     .eq("source", "bot")
     .lte("next_charge_at", nowIso)
     .order("next_charge_at", { ascending: true })
-    .limit(500);
+    .limit(batch);
 
   let charged = 0;
   let ended = 0;
@@ -6187,7 +6191,14 @@ async function processShiftBilling(p: Park): Promise<{ charged: number; ended: n
     }
   }
 
-  return { charged, ended, skipped };
+  const { count: left } = await sb.from("shifts")
+    .select("id", { count: "exact", head: true })
+    .eq("status", "active")
+    .eq("park_id", p.id)
+    .eq("source", "bot")
+    .lte("next_charge_at", new Date().toISOString());
+
+  return { charged, ended, skipped, left: left ?? 0 };
 }
 
 // ---------- 6/8 смена → 3% и 1500 ₽ в 08:00 МСК 10 декабря 2026 ----------
@@ -6616,9 +6627,29 @@ Deno.serve(async (req) => {
         return new Response("ok");
       }
       if (task === "shift_billing") {
+        // shift_billing accepts x-mb-secret: dbBillingSecretOk (private.settings
+        // mashaboss_billing_secret via mb_bot_billing_secret) OR env
+        // MASHABOSS_BILLING_SECRET (taskSecretOk). Do not narrow this to env only.
         const p = await park();
         if (!p) return new Response("no park", { status: 500 });
-        const result = await processShiftBilling(p);
+        const result = await processShiftBilling(p, 20);
+        // shift_billing continue: one batch per isolate so a resource limit
+        // cannot drop the rest of the night. Same x-mb-secret, same day idempotency.
+        if (result.left > 0) {
+          const next = new URL(req.url);
+          next.searchParams.set("cont", "1");
+          const promise = (async () => {
+            await new Promise((r) => setTimeout(r, 1500));
+            await fetch(next.toString(), {
+              method: "POST",
+              headers: { "content-type": "application/json", "x-mb-secret": secret },
+              body: "{}",
+            });
+          })();
+          const runtime = (globalThis as { EdgeRuntime?: { waitUntil: (p: Promise<unknown>) => void } }).EdgeRuntime;
+          if (runtime?.waitUntil) runtime.waitUntil(promise);
+          else void promise.catch((e) => console.error("shift_billing continue:", String(e).slice(0, 120)));
+        }
         return new Response(JSON.stringify({ ok: true, ...result }), {
           headers: { "Content-Type": "application/json" },
         });
