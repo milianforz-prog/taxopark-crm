@@ -5,7 +5,13 @@
 
 select cron.unschedule(jobid)
 from cron.job
-where jobname in ('mb-shift-billing', 'mb-shift-billing-tail');
+where jobname in (
+  'mb-shift-billing',
+  'mb-shift-billing-tail',
+  'mb-shift-billing-early',
+  'mb-shift-billing-retry-25',
+  'mb-shift-billing-retry-50'
+);
 
 select cron.schedule(
   'mb-shift-billing',
