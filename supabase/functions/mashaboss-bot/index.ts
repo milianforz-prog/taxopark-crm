@@ -2365,6 +2365,74 @@ async function notifyStaffDriverMessage(row: {
   }
 }
 
+/**
+ * Вопросы pricing/shift_off/contact, которые живой бот записал в переписку,
+ * но не положил в mb_staff_approvals (деплой без модуля согласования).
+ * Не шлёт повторный first-ack водителю и не будит Automation.
+ */
+async function backfillStaffApprovals(sinceIso: string): Promise<{
+  scanned: number;
+  created: number;
+  pushed: number;
+  kinds: string[];
+}> {
+  const since = new Date(sinceIso);
+  const from = Number.isFinite(since.getTime())
+    ? since.toISOString()
+    : new Date(Date.now() - 6 * 3600_000).toISOString();
+  const { data, error } = await sb.from("mb_messages")
+    .select("id, thread_key, body, driver_telegram_id, driver_id, application_id, created_at")
+    .eq("direction", "in")
+    .is("answered_at", null)
+    .gte("created_at", from)
+    .order("created_at", { ascending: true })
+    .limit(30);
+  if (error) throw new Error(error.message);
+  const rows = data || [];
+  let created = 0;
+  let pushed = 0;
+  const kindsSeen: string[] = [];
+  for (const row of rows) {
+    const existing = await getApprovalByMessageId(sb, String(row.id));
+    if (existing) continue;
+    const kinds = classifyDriverRequest(String(row.body || ""));
+    if (!kinds.length) continue;
+    const approval = await insertApproval(sb, {
+      message_id: String(row.id),
+      thread_key: String(row.thread_key),
+      driver_telegram_id: Number(row.driver_telegram_id),
+      driver_id: row.driver_id ? String(row.driver_id) : null,
+      application_id: row.application_id ? String(row.application_id) : null,
+      kinds,
+      body: String(row.body || ""),
+    });
+    created += 1;
+    kindsSeen.push(kinds.join("+"));
+    const who = await messagePartyLabel({
+      driver_telegram_id: Number(row.driver_telegram_id),
+      driver_id: row.driver_id ? String(row.driver_id) : null,
+      application_id: row.application_id ? String(row.application_id) : null,
+    });
+    const text = staffApprovalNotifyText(who, String(row.body || ""), approval.kinds, {
+      applicationId: row.application_id ? String(row.application_id) : null,
+    });
+    const kb = staffApprovalNotifyKb(approval.id, String(row.id), {
+      driverId: row.driver_id ? String(row.driver_id) : null,
+      applicationId: row.application_id ? String(row.application_id) : null,
+    });
+    const ids = await listStaffTelegramIds(sb);
+    for (const id of ids) {
+      try {
+        await send(id, text, { inline_keyboard: kb });
+        pushed += 1;
+      } catch (e) {
+        console.error("backfill approval notify:", id, e);
+      }
+    }
+  }
+  return { scanned: rows.length, created, pushed, kinds: kindsSeen };
+}
+
 async function executeApprovedShiftOff(
   p: Park,
   driverId: string | null | undefined,
@@ -6513,7 +6581,7 @@ Deno.serve(async (req) => {
     task === "percent3_charge1500" ||
     task === "dispatch_inbox" || task === "dispatch_thread" ||
     task === "dispatch_reply" || task === "dispatch_mark" ||
-    task === "dispatch_stale_ack"
+    task === "dispatch_stale_ack" || task === "staff_approval_backfill"
   ) {
     try {
       await ensureBotSettings();
@@ -6525,6 +6593,14 @@ Deno.serve(async (req) => {
     const allowed = taskSecretOk(secret) || await dbBillingSecretOk(secret);
     if (!allowed) return new Response("forbidden", { status: 403 });
     try {
+      if (task === "staff_approval_backfill") {
+        const since = url.searchParams.get("since") ||
+          new Date(Date.now() - 6 * 3600_000).toISOString();
+        const result = await backfillStaffApprovals(since);
+        return new Response(JSON.stringify({ ok: true, ...result }), {
+          headers: { "Content-Type": "application/json" },
+        });
+      }
       if (task === "vpn_billing") {
         const p = await park();
         if (!p) return new Response("no park", { status: 500 });
