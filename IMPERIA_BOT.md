@@ -84,7 +84,7 @@ Cron (заголовок `x-imperia-secret`). URL функции уже запи
 
 | job | расписание UTC | task |
 |-----|----------------|------|
-| `imperia-shift-billing` | `0 21 * * *` (00:00 МСК) | `shift_billing` |
+| `imperia-shift-billing` | `58 20 * * *` (23:58 МСК) | `shift_billing` |
 | `imperia-shift-report-morning` | `0 6 * * *` | `shift_report` |
 | `imperia-shift-report-evening` | `0 18 * * *` | `shift_report` |
 | `imperia-referral-settle` | `*/15 * * * *` | `referral_settle` |
