@@ -132,6 +132,7 @@ import {
   ensureShiftBalanceLimit,
   findInFleetByLicense,
   findInParkByPhone,
+  fleetLicenseError,
   isBelowShiftBalanceFloor,
   listWorkRules,
   NEW_DRIVER_PARK_PERCENT,
@@ -3681,10 +3682,19 @@ async function onMessage(msg: any) {
       return askCarModel(chat, brand, Number(payload.model_page) || 0);
     }
     if (dialog.step === "new_vu") {
-      payload.license_number = String(msg.text).trim();
-      if (String(payload.license_number).replace(/\s/g, "").length < 5) {
-        return send(chat, "Слишком короткий номер ВУ. Введите ещё раз:");
+      const typed = String(msg.text).trim();
+      const compact = typed.replace(/\s/g, "");
+      const folded = typed.toLowerCase().replace(/ё/g, "е");
+      if (
+        typed === BTN_DISPATCH ||
+        /связат|диспетчер/.test(folded) ||
+        compact.length < 5 ||
+        !/\d/.test(compact)
+      ) {
+        return send(chat,
+          "Это не номер прав. Введите <b>номер водительского удостоверения</b> — в нём должны быть цифры.");
       }
+      payload.license_number = typed;
       await setDialog(tgId, "new_vu_country", payload);
       return send(chat, "Страна выдачи ВУ:", {
         inline_keyboard: [[
@@ -3704,6 +3714,10 @@ async function onMessage(msg: any) {
     if (dialog.step === "new_vu_expiry") {
       const iso = parseRuDate(String(msg.text));
       if (!iso) return send(chat, "Срок действия ВУ в формате <b>ДД.ММ.ГГГГ</b>:");
+      if (iso === String(payload.license_issue || "").slice(0, 10)) {
+        return send(chat,
+          "Срок ВУ не может совпадать с датой выдачи. Введите <b>срок</b> ещё раз, ДД.ММ.ГГГГ:");
+      }
       payload.license_expiry = iso;
       const emp = String(payload.employment_type || "park_employee") as EmploymentType;
       const yandexPhone = String(payload.yandex_phone || "");
@@ -4279,6 +4293,15 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
         cardText,
         cardKb);
     }
+    const licenseErr = fleetLicenseError({
+      licenseNumber: String(app.license_number || ""),
+      licenseIssue: String(app.license_issue || "").slice(0, 10),
+      licenseExpiry: String(app.license_expiry || "").slice(0, 10),
+    });
+    if (licenseErr) {
+      await answer(cq.id, "ВУ не подходит", true);
+      return send(chat, `❌ ${esc(licenseErr)}`);
+    }
     await answer(cq.id, "Добавляю в парк…");
     try {
       const city = (app.city === "msk" || app.city === "other" || app.city === "spb")
@@ -4390,7 +4413,11 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
         `✅ <b>${esc(app.full_name)}</b> добавлен в парк.${linkNote}${feeLine}\n\n` + text, kb);
     } catch (e) {
       console.error("approve app:", e);
-      return send(chat, `❌ Не удалось добавить в Fleet: ${esc(String(e).slice(0, 280))}`);
+      const raw = String(e?.message || e);
+      const staffText = /invalid_driver_license/i.test(raw)
+        ? "Номер или даты водительского удостоверения Яндекс не принял. В парк не добавил. Пусть водитель укажет номер и даты заново."
+        : raw.replace(/\{[^}]*\}/g, " ").replace(/\s+/g, " ").trim().slice(0, 240);
+      return send(chat, `❌ ${esc(staffText || "Не удалось добавить в парк.")}`);
     }
   }
   if (data.startsWith("SAR|")) {

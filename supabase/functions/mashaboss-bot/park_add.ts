@@ -41,6 +41,35 @@ export function defaultRegistrationAddress(
   return "г. Москва";
 }
 
+/**
+ * Мусор вместо ВУ не отправляем в Fleet.
+ * «Связаться диспетчером» и любая фраза без цифр — не номер.
+ * Одинаковые дата выдачи и срок — тоже нет.
+ */
+export function fleetLicenseError(input: {
+  licenseNumber: string;
+  licenseIssue: string;
+  licenseExpiry: string;
+}): string | null {
+  const raw = String(input.licenseNumber || "").trim();
+  const compact = raw.replace(/\s/g, "");
+  const folded = raw.toLowerCase().replace(/ё/g, "е");
+  const menuLike = /связат|диспетчер|кабинет|договор|выйти/.test(folded);
+  if (!compact || compact.length < 5 || !/\d/.test(compact) || menuLike) {
+    const shown = raw || "пусто";
+    return `Номер ВУ «${shown}» не похож на номер прав. В Fleet такое не отправляю. Попросите водителя ввести номер ещё раз.`;
+  }
+  const issue = String(input.licenseIssue || "").slice(0, 10);
+  const expiry = String(input.licenseExpiry || "").slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(issue) || !/^\d{4}-\d{2}-\d{2}$/.test(expiry)) {
+    return "Даты ВУ не заполнены. В Fleet не отправляю. Пусть водитель укажет выдачу и срок заново.";
+  }
+  if (issue === expiry) {
+    return `Дата выдачи и срок ВУ совпадают (${issue}). В Fleet одинаковые даты не отправляю. Пусть водитель укажет срок заново.`;
+  }
+  return null;
+}
+
 export function splitFio(raw: string): { last_name: string; first_name: string; middle_name: string | null } {
   const parts = raw.trim().split(/\s+/).filter(Boolean);
   if (parts.length === 0) return { last_name: "Водитель", first_name: "Новый", middle_name: null };
@@ -519,6 +548,12 @@ export async function createDriverInPark(
 ): Promise<{ driverId: string }> {
   const phone = toFleetPhone(input.phone);
   if (!phone) throw new Error("Некорректный телефон Яндекс Про");
+  const licenseErr = fleetLicenseError({
+    licenseNumber: input.licenseNumber,
+    licenseIssue: input.licenseIssue,
+    licenseExpiry: input.licenseExpiry,
+  });
+  if (licenseErr) throw new Error(licenseErr);
   const fio = splitFio(input.fullName);
   const city = input.city || "spb";
   const parkPercent = input.parkPercent ?? NEW_DRIVER_PARK_PERCENT;
