@@ -671,10 +671,13 @@ where jobname in (
   'mb-shift-report-morning',
   'mb-shift-report-evening',
   'mb-shift-billing',
+  'mb-shift-billing-tail',
   'mb-referral-settle'
 );
 
 select cron.schedule('mb-shift-report-morning', '0 6 * * *', 'select private.run_mb_shift_report()');
 select cron.schedule('mb-shift-report-evening', '0 18 * * *', 'select private.run_mb_shift_report()');
-select cron.schedule('mb-shift-billing', '*/5 21-23 * * *', 'select private.run_mb_shift_billing()');
+-- 23:30–23:55 МСК, затем хвост до 02:55 МСК. Интерсити 2 не здесь.
+select cron.schedule('mb-shift-billing', '30,35,40,45,50,55 20 * * *', 'select private.run_mb_shift_billing()');
+select cron.schedule('mb-shift-billing-tail', '*/5 21-23 * * *', 'select private.run_mb_shift_billing()');
 select cron.schedule('mb-referral-settle', '*/15 * * * *', 'select private.run_mb_referral_settle()');

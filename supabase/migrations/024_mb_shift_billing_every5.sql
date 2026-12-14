@@ -5,10 +5,16 @@
 
 select cron.unschedule(jobid)
 from cron.job
-where jobname = 'mb-shift-billing';
+where jobname in ('mb-shift-billing', 'mb-shift-billing-tail');
 
 select cron.schedule(
   'mb-shift-billing',
+  '30,35,40,45,50,55 20 * * *',
+  'select private.run_mb_shift_billing()'
+);
+
+select cron.schedule(
+  'mb-shift-billing-tail',
   '*/5 21-23 * * *',
   'select private.run_mb_shift_billing()'
 );
