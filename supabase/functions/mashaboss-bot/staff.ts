@@ -1524,7 +1524,7 @@ export async function staffAppsPage(
   const from = page * PAGE;
   const { data, count } = await sb.from("mb_park_applications")
     .select("*", { count: "exact" })
-    .eq("status", "pending")
+    .or("status.eq.pending,and(status.eq.approved,driver_id.is.null)")
     .order("created_at", { ascending: false })
     .range(from, from + PAGE - 1);
   const total = count ?? 0;
@@ -1541,7 +1541,8 @@ export async function staffAppsPage(
     const pct = row.park_percent != null ? `${Number(row.park_percent)}%` : null;
     const extra = [city, pct].filter(Boolean).join(" · ");
     lines.push(`• ${esc(row.full_name)} · ${esc(row.yandex_phone)} · ${emp}` +
-      (extra ? ` · ${esc(extra)}` : ""));
+      (extra ? ` · ${esc(extra)}` : "") +
+      (row.status === "approved" ? " · без профиля в Fleet" : ""));
     kb.push([btn(`ℹ️ ${String(row.full_name).slice(0, 28)}`, `SAI|${row.id}`)]);
   }
   const nav: Btn[] = [];
@@ -1565,7 +1566,9 @@ export async function staffAppCard(
     : row.city;
   const text = [
     `🆕 <b>Заявка в парк</b>`,
-    `Статус: <b>${row.status}</b>`,
+    `Статус: <b>${esc(appStatusRu(row.status))}</b>` +
+      (row.status === "approved" && row.driver_id ? " · профиль уже в парке" : "") +
+      (row.status === "approved" && !row.driver_id ? " · в Fleet ещё не создан" : ""),
     `ФИО: <b>${esc(row.full_name)}</b>`,
     `Телефон Про: <b>${esc(row.yandex_phone)}</b>`,
     `Занятость: <b>${emp}</b>`,
@@ -1589,11 +1592,15 @@ export async function staffAppCard(
     `Создана: ${fmt(row.created_at)}`,
   ].filter(Boolean).join("\n");
   const kb: Btn[][] = [];
-  if (row.status === "pending") {
-    kb.push([btn("✅ В парк", `SAA|${row.id}`), btn("❌ Отклонить", `SAR|${row.id}`)]);
-    // Если не хватает данных (адрес и т.п.) — написать водителю в этом же боте.
-    kb.push([btn("💬 Отправить сообщение", `MSA|${row.id}`)]);
-  } else if (row.telegram_id) {
+  // pending и approved без профиля — та же кнопка «В парк».
+  // approved с driver_id тоже оставляет кнопку: повтор не создаёт второй профиль.
+  if (row.status === "pending" || row.status === "approved") {
+    const actions: Btn[] = [btn("✅ В парк", `SAA|${row.id}`)];
+    if (row.status === "pending") actions.push(btn("❌ Отклонить", `SAR|${row.id}`));
+    kb.push(actions);
+    if (row.driver_id) kb.push([btn("🚕 Водитель", `SDI|${row.driver_id}`)]);
+  }
+  if (row.telegram_id) {
     kb.push([btn("💬 Отправить сообщение", `MSA|${row.id}`)]);
   }
   kb.push([btn("⬅️ К заявкам", "SA|0")]);
