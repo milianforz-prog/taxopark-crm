@@ -4,6 +4,7 @@ import type { Btn } from "./staff.ts";
 import {
   clipBody,
   loadDispatchWebhookConfig,
+  threadExcerpt,
   type MessageRow,
 } from "./messages.ts";
 
@@ -399,7 +400,15 @@ export async function staffApprovalCard(
     row.decided_at ? `решение: ${fmt(row.decided_at)}` : "",
     "",
     esc(row.body_preview),
+    "",
+    "<b>Переписка</b>",
   ].filter(Boolean);
+  try {
+    lines.push(await threadExcerpt(sb, row.thread_key, 8));
+  } catch (e) {
+    console.error("approval thread:", e);
+    lines.push("Тред не загрузился.");
+  }
 
   const kb: Btn[][] = [];
   if (row.status === "pending") {

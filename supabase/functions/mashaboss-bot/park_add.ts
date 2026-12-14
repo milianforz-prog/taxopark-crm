@@ -33,6 +33,14 @@ export function phoneKey(phone: string): string {
   return d.length >= 10 ? d.slice(-10) : "";
 }
 
+/** Городской адрес-заглушка, когда водитель не указал регистрацию (СМЗ). */
+export function defaultRegistrationAddress(
+  city?: "spb" | "msk" | "other" | string | null,
+): string {
+  if (city === "spb") return "г. Санкт-Петербург";
+  return "г. Москва";
+}
+
 export function splitFio(raw: string): { last_name: string; first_name: string; middle_name: string | null } {
   const parts = raw.trim().split(/\s+/).filter(Boolean);
   if (parts.length === 0) return { last_name: "Водитель", first_name: "Новый", middle_name: null };
@@ -265,6 +273,7 @@ const CLASS_TO_FLEET_CATEGORY: Record<CarClass, string> = {
   ultima: "ultima",
 };
 
+/** Categories Fleet rejects on PUT (loyalty / delivery). Strip from write body. */
 const NON_WRITABLE_VEHICLE_CATEGORIES = new Set([
   "fastmasters_1",
   "fastmasters_2",
@@ -274,8 +283,14 @@ const NON_WRITABLE_VEHICLE_CATEGORIES = new Set([
   "lavka",
 ]);
 
-/** Cap passenger tariffs at `target`. Минивен — служебная категория, пассажирские не режем. */
-export function categoriesForTargetClass(cats: string[], target: CarClass): string[] {
+/**
+ * Cap passenger tariffs at `target`: drop richer classes, keep service cats
+ * (express/intercity/minivan/…) and cheaper passenger tiers, ensure target present.
+ */
+export function categoriesForTargetClass(
+  cats: string[],
+  target: CarClass,
+): string[] {
   const maxRank = CLASS_RANK[target];
   const targetCat = CLASS_TO_FLEET_CATEGORY[target];
   const out: string[] = [];
@@ -335,8 +350,9 @@ export type SetDriverCarClassResult = {
 };
 
 /**
- * Staff: сменить класс/тариф авто. Fleet categories + CRM + цена активной смены.
- * Не трогает work_rule / park_percent и не включает/выключает смену.
+ * Staff: сменить класс/тариф авто (Эконом…Ультима).
+ * Fleet park_profile.categories (cap) + CRM car_class/catalog + active shift.price sync.
+ * Не трогает work_rule / park_percent / вкл-выкл смены.
  */
 export async function setDriverCarClass(
   sb: SupabaseClient,
@@ -381,10 +397,15 @@ export async function setDriverCarClass(
     ).trim();
     if (!sts) {
       if (!vin) {
-        throw new Error("Fleet: пустые СТС и VIN — нельзя обновить categories авто");
+        throw new Error(
+          "Fleet: пустые СТС и VIN — нельзя обновить categories авто",
+        );
       }
       licenses.registration_certificate = vin;
       body.vehicle_licenses = licenses;
+      console.warn(
+        `setDriverCarClass: empty STS → filled from VIN for vehicle ${vehicleId}`,
+      );
     }
     await putFleetVehicle(p, vehicleId, body);
     const verify = await getFleetVehicle(p, vehicleId);
@@ -471,7 +492,12 @@ export type CreateDriverInput = {
   /** Телефон для «Мой налог» (самозанятый); по умолчанию = phone */
   selfemployedPhone?: string;
   taxSystem?: TaxSystem;
-  /** Адрес регистрации (обязателен для ИП) */
+  /**
+   * Адрес регистрации / проживания.
+   * Fleet требует `person.contact_info.address` для СМЗ/ИП
+   * (`missing_required_field_address`); для ИП также `person.id_doc.address`.
+   * Если не передан — подставляем городской дефолт.
+   */
   idDocAddress?: string;
   /** НДС для УСН/УСНП: true/false */
   valueAddedTax?: boolean;
@@ -525,13 +551,15 @@ export async function createDriverInPark(
     employment = { type: "park_employee" };
   }
 
+  // Fleet: СМЗ/ИП падают с missing_required_field_address без contact_info.address.
+  const address = (input.idDocAddress?.trim() || defaultRegistrationAddress(city));
   const person: Record<string, unknown> = {
     full_name: {
       last_name: fio.last_name,
       first_name: fio.first_name,
       ...(fio.middle_name ? { middle_name: fio.middle_name } : {}),
     },
-    contact_info: { phone },
+    contact_info: { phone, address },
     driver_license: {
       country,
       number: input.licenseNumber.replace(/\s/g, ""),
@@ -540,8 +568,12 @@ export async function createDriverInPark(
     },
   };
   if (input.inn) person.tax_identification_number = String(input.inn).replace(/\D/g, "");
-  if (input.employmentType === "individual_entrepreneur") {
-    person.id_doc = { address: String(input.idDocAddress).trim() };
+  // ИП — обязательно id_doc.address; СМЗ — тоже принимается и не мешает.
+  if (
+    input.employmentType === "individual_entrepreneur" ||
+    input.employmentType === "selfemployed"
+  ) {
+    person.id_doc = { address };
   }
   if (
     input.employmentType === "individual_entrepreneur" &&
@@ -642,4 +674,125 @@ export async function findInParkByPhone(
   rows.sort((a, b) =>
     Number(b.work_status === "working") - Number(a.work_status === "working"));
   return rows[0];
+}
+
+/** Поиск профиля в Fleet по номеру ВУ (для link existing при duplicate_driver_license). */
+export async function findInFleetByLicense(
+  p: Park,
+  licenseNumber: string,
+): Promise<{ driverId: string; workStatus: string | null; fullName: string } | null> {
+  const needle = String(licenseNumber || "").replace(/\s/g, "").toLowerCase();
+  if (!needle) return null;
+  const data = await fleetJson(p, "POST", "/v1/parks/driver-profiles/list", {
+    query: { park: { id: p.fleet_park_id }, text: needle },
+    fields: {
+      driver_profile: [
+        "id",
+        "first_name",
+        "last_name",
+        "middle_name",
+        "driver_license",
+        "work_status",
+      ],
+    },
+    limit: 20,
+  });
+  const rows = (data.driver_profiles || []) as Array<{
+    driver_profile?: {
+      id?: string;
+      first_name?: string;
+      last_name?: string;
+      middle_name?: string;
+      work_status?: string;
+      driver_license?: { number?: string; normalized_number?: string };
+    };
+  }>;
+  for (const row of rows) {
+    const dp = row.driver_profile || {};
+    const lic = String(
+      dp.driver_license?.normalized_number || dp.driver_license?.number || "",
+    ).replace(/\s/g, "").toLowerCase();
+    if (lic !== needle || !dp.id) continue;
+    const fullName = [dp.last_name, dp.first_name, dp.middle_name].filter(Boolean).join(" ");
+    return {
+      driverId: String(dp.id),
+      workStatus: dp.work_status ? String(dp.work_status) : null,
+      fullName,
+    };
+  }
+  return null;
+}
+
+/**
+ * Upsert CRM-строки водителя после link existing (approve при duplicate ВУ).
+ */
+export async function upsertCrmDriverFromFleet(
+  sb: SupabaseClient,
+  p: Park,
+  driverId: string,
+  opts?: {
+    fullName?: string;
+    phone?: string;
+    city?: "spb" | "msk" | "other" | string;
+    parkPercent?: number;
+    carBrand?: string | null;
+    carModel?: string | null;
+    carClass?: string | null;
+  },
+): Promise<void> {
+  const profile = await fleetJson(
+    p,
+    "GET",
+    `/v2/parks/contractors/driver-profile?contractor_profile_id=${encodeURIComponent(driverId)}`,
+  );
+  const fioRaw = opts?.fullName || "";
+  const fromProfile = profile?.person?.full_name || {};
+  const fio = fioRaw.trim()
+    ? splitFio(fioRaw)
+    : {
+      last_name: String(fromProfile.last_name || "Водитель"),
+      first_name: String(fromProfile.first_name || "—"),
+      middle_name: fromProfile.middle_name ? String(fromProfile.middle_name) : null,
+    };
+  const phone = toFleetPhone(
+    opts?.phone || profile?.person?.contact_info?.phone || "",
+  );
+  const city = opts?.city || "spb";
+  const parkPercent = opts?.parkPercent ?? NEW_DRIVER_PARK_PERCENT;
+  let workRuleId = profile?.account?.work_rule_id
+    ? String(profile.account.work_rule_id)
+    : "";
+  if (!workRuleId) {
+    try {
+      workRuleId = (await resolveWorkRuleByPercent(p, parkPercent, { preferShift: false })).id;
+    } catch {
+      workRuleId = await resolveDefaultWorkRuleId(p);
+    }
+  }
+  const hire = String(profile?.profile?.hire_date || new Date().toISOString().slice(0, 10)).slice(0, 10);
+  const carBrand = opts?.carBrand?.trim() || null;
+  const carModel = opts?.carModel?.trim() || null;
+  const carClass = opts?.carClass?.trim() || null;
+  const { error } = await sb.from("drivers").upsert({
+    id: driverId,
+    park_id: p.id,
+    last_name: fio.last_name,
+    first_name: fio.first_name,
+    middle_name: fio.middle_name,
+    phone: phone || null,
+    work_status: String(profile?.profile?.work_status || "working"),
+    current_status: "offline",
+    balance: 0,
+    hire_date: hire,
+    work_rule_id: workRuleId,
+    park_percent: parkPercent,
+    city,
+    car: [carBrand, carModel].filter(Boolean).join(" ") || null,
+    car_brand: carBrand,
+    car_model: carModel,
+    car_class: carClass,
+    car_class_source: carClass ? "catalog" : null,
+    updated_at: new Date().toISOString(),
+  });
+  if (error) throw new Error(`CRM link: ${error.message}`);
 }

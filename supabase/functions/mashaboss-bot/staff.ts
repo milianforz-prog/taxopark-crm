@@ -1,6 +1,9 @@
 /** Кабинет сотрудника в боте «Маша Босс» (без веб-CRM). */
 import type { SupabaseClient } from "jsr:@supabase/supabase-js@2";
 
+/** Keep in sync with car_catalog.COMFORT_PLUS_MIN_YEAR_NON_MERCEDES (avoid circular import). */
+const COMFORT_PLUS_MIN_YEAR_NON_MERCEDES = 2022;
+
 export type Staff = {
   id: string;
   telegram_id: number | null;
@@ -156,6 +159,10 @@ type Counts = {
   regs_new: number;
   /** Привязки mb_telegram с path=existing («Уже работаю»). */
   regs_existing: number;
+  /** Сообщения driver↔staff за 48ч. */
+  messages_recent: number;
+  /** Ожидают ✅/❌ сотрудника. */
+  approvals_pending: number;
 };
 
 /** Count park drivers among given ids (no FK embed — mb_* не ссылаются на drivers в схеме). */
@@ -182,10 +189,11 @@ async function countParkDriverIds(
 }
 
 async function counts(sb: SupabaseClient, parkId: string): Promise<Counts> {
+  const sinceMsg = new Date(Date.now() - 48 * 3600_000).toISOString();
   const [
     issued, requested, vpnOff, shifts, apps,
     driversTotal, driversActive, driversFired, driversOnline,
-    vpnActiveRows, tgRows, regNewRows, regExistingRows,
+    vpnActiveRows, tgRows, regNewRows, regExistingRows, messagesRecent, approvalsPending,
   ] = await Promise.all([
     sb.from("mb_contracts").select("id", { count: "exact", head: true }).eq("status", "issued"),
     sb.from("mb_contracts").select("id", { count: "exact", head: true }).eq("status", "requested"),
@@ -201,6 +209,8 @@ async function counts(sb: SupabaseClient, parkId: string): Promise<Counts> {
     sb.from("mb_telegram").select("driver_id"),
     sb.from("mb_telegram").select("driver_id").eq("path", "new"),
     sb.from("mb_telegram").select("driver_id").eq("path", "existing"),
+    sb.from("mb_messages").select("id", { count: "exact", head: true }).gte("created_at", sinceMsg),
+    sb.from("mb_staff_approvals").select("id", { count: "exact", head: true }).eq("status", "pending"),
   ]);
 
   const vpnIds = [...new Set((vpnActiveRows.data || []).map((r) => String(r.driver_id)).filter(Boolean))];
@@ -228,6 +238,8 @@ async function counts(sb: SupabaseClient, parkId: string): Promise<Counts> {
     tg_linked,
     regs_new,
     regs_existing,
+    messages_recent: messagesRecent.count ?? 0,
+    approvals_pending: approvalsPending.count ?? 0,
   };
 }
 
@@ -250,10 +262,6 @@ export const CAR_CLASS_LABEL: Record<CarClass, string> = {
   premier: "Премьер",
   ultima: "Ультима",
 };
-
-/** Ручная смена work rule в карточке. Не массовый перевод покупок. */
-export const STAFF_WORK_RULE_PERCENTS = [3, 6, 8] as const;
-export const SHIFT_MIN_PAID_DAYS = 6;
 
 /** Админка: класс только из catalog; fleet/business в CRM не показываем. */
 export function formatDriverCatalogClass(data: {
@@ -280,6 +288,11 @@ export function formatDriverCatalogClass(data: {
 /** Проценты условий работы для фильтра разового списания. */
 export const PARK_PERCENTS = [3, 4, 6, 8] as const;
 export type ParkPercent = (typeof PARK_PERCENTS)[number];
+/** Staff/driver work-rule quick picks on driver card (3% off / 6% СПб / 8% Москва). */
+export const STAFF_WORK_RULE_PERCENTS = [3, 6, 8] as const;
+export type StaffWorkRulePercent = (typeof STAFF_WORK_RULE_PERCENTS)[number];
+/** Continuous billing: driver cannot self-disable before this many paid days. */
+export const SHIFT_MIN_PAID_DAYS = 6;
 
 /** Supabase/PostgREST отдаёт максимум 1000 строк за запрос — листаем range. */
 export const SB_ROW_PAGE = 1000;
@@ -367,7 +380,8 @@ export function staffSectionBack(section: StaffSection): Btn {
 }
 
 function queueAttention(c: Counts): number {
-  return c.apps_pending + c.contracts_issued + c.contracts_requested + c.vpn_disabled;
+  return c.apps_pending + c.contracts_issued + c.contracts_requested + c.vpn_disabled +
+    c.approvals_pending;
 }
 
 /** Ключевые цифры шапки: роль + 3–4 метрики; нулевые очереди скрыты. */
@@ -436,23 +450,20 @@ export async function staffSection(
   if (section === "q") {
     const lines = [
       "📋 <b>Очереди</b>",
-      "Заявки, переписка, согласования, договоры, VPN.",
+      "Согласования, заявки, регистрации, договоры, VPN, переписка.",
       "",
     ];
     const kb: Btn[][] = [];
     const queueBtns: Array<[number, string, string]> = [
+      [c.approvals_pending, `⏳ Согласования (${c.approvals_pending})`, "SAP|0"],
       [c.apps_pending, `🆕 Заявки в парк (${c.apps_pending})`, "SA|0"],
+      [c.messages_recent, `💬 Переписка (48ч: ${c.messages_recent})`, "SMG|0"],
       [c.regs_new, `📲 Новые через бота (${c.regs_new})`, "SRN|0"],
       [c.regs_existing, `✅ Уже в парке (${c.regs_existing})`, "SRE|0"],
       [c.contracts_issued, `📄 К подписи (${c.contracts_issued})`, "SC|0"],
       [c.contracts_requested, `📝 Запрошены (${c.contracts_requested})`, "SCR|0"],
       [c.vpn_disabled, `🔐 VPN проблемы (${c.vpn_disabled})`, "SV|0"],
     ];
-    const { count: pendingApprovals } = await sb.from("mb_staff_approvals")
-      .select("id", { count: "exact", head: true })
-      .eq("status", "pending");
-    kb.push([btn("💬 Переписка", "SMG|0")]);
-    kb.push([btn(`⏳ Согласования (${pendingApprovals ?? 0})`, "SAP|0")]);
     let shown = 0;
     for (const [n, label, data] of queueBtns) {
       // Нулевые — показываем только внутри раздела (все пункты доступны).
@@ -487,9 +498,20 @@ export async function staffSection(
   }
 
   if (section === "f") {
-    const bonus = staff.referral_code
-      ? `Реф. код <code>${esc(staff.referral_code)}</code> · бонус <b>${Number(staff.bonus_balance || 0).toFixed(0)} ₽</b>`
-      : "Рефералка и отчёты, цены смен, разовое списание.";
+    let bonus: string;
+    if (staff.referral_code) {
+      bonus =
+        `Реф. код <code>${esc(staff.referral_code)}</code> · бонус <b>${Number(staff.bonus_balance || 0).toFixed(0)} ₽</b>`;
+    } else if (staff.role === "owner") {
+      const { count: pendCnt } = await sb.from("mb_referral_payouts")
+        .select("id", { count: "exact", head: true })
+        .eq("status", "pending");
+      bonus = pendCnt
+        ? `Рефералка парка · в ожидании выплат: <b>${pendCnt}</b> (откройте 🎁 Рефералка)`
+        : "Рефералка парка, отчёты, цены смен, разовое списание.";
+    } else {
+      bonus = "Рефералка и отчёты, цены смен, разовое списание.";
+    }
     const text = ["💰 <b>Финансы</b>", bonus].join("\n");
     const kb: Btn[][] = [
       [btn("📊 Отчёты (xlsx)", "SX")],
@@ -787,8 +809,6 @@ export async function staffDriverCard(
     `Договор: ${contract ? esc(contract.status) : "нет"}`,
     `<code>${esc(driverId)}</code>`,
   ].filter(Boolean).join("\n");
-  // Одна карточка на SDI: список, поиск, existing/new, тарифы, линия, смены.
-  // 3/6/8 и класс — у каждого водителя, даже без смены.
   const backKb: Btn[][] = [];
   if (shift) {
     backKb.push([
@@ -802,13 +822,16 @@ export async function staffDriverCard(
   }
   backKb.push(
     STAFF_WORK_RULE_PERCENTS.map((p) =>
-      btn(pctNum === p ? `✅ ${p}%` : `${p}%`, `SDW|${driverId}|${p}`),
+      btn(
+        pctNum === p ? `✅ ${p}%` : `${p}%`,
+        `SDW|${driverId}|${p}`,
+      ),
     ),
   );
   backKb.push([btn("🏷 Сменить класс/тариф", `SDT|${driverId}`)]);
   if (link?.telegram_id) {
     backKb.push([
-      btn("💬 Написать водителю", `MSD|${driverId}`),
+      btn("💬 Написать", `MSD|${driverId}`),
       btn("📜 Переписка", `SMT|${driverId}`),
     ]);
   } else {
@@ -840,7 +863,6 @@ export async function staffDriverEndShiftConfirm(
   const { data: shift } = await sb.from("shifts")
     .select("id, price, charge_count, started_at, next_charge_at, source")
     .eq("driver_id", driverId)
-    .eq("park_id", parkId)
     .eq("status", "active")
     .maybeSingle();
   if (!shift) {
@@ -853,7 +875,9 @@ export async function staffDriverEndShiftConfirm(
   const charged = Math.max(0, Number(shift.charge_count || 0));
   const early = charged < SHIFT_MIN_PAID_DAYS;
   const lines = [
-    early ? `⚠️ <b>Принудительно снять смену?</b>` : `⛔ <b>Выключить смену?</b>`,
+    early
+      ? `⚠️ <b>Принудительно снять смену?</b>`
+      : `⛔ <b>Выключить смену?</b>`,
     `Водитель: <b>${esc(name)}</b>`,
     `Оплачено дней: <b>${charged}</b>` +
       (early ? ` (меньше ${SHIFT_MIN_PAID_DAYS} — водитель сам выключить не может)` : ""),
@@ -866,11 +890,14 @@ export async function staffDriverEndShiftConfirm(
   ]];
 }
 
-export function staffDriverEnableShiftCity(driverId: string): [string, Btn[][]] {
+/** City picker before staff enables bot shift. */
+export function staffDriverEnableShiftCity(
+  driverId: string,
+): [string, Btn[][]] {
   return [
     "🛒 <b>Включить смену бота</b>\n\n" +
       "Выберите город условий (как у водителя при «Включить смену»):\n" +
-      "· СПб / другой → <b>6%</b>\n· Москва → <b>8%</b>\n\n" +
+      `· СПб / другой → <b>6%</b>\n· Москва → <b>8%</b>\n\n` +
       "День 1 спишется сразу по цене класса авто; дальше — ежедневно 00:00 МСК.",
     [
       [btn("🏙 СПб · 6%", `SDC|${driverId}|spb`), btn("🏙 Москва · 8%", `SDC|${driverId}|msk`)],
@@ -880,6 +907,7 @@ export function staffDriverEnableShiftCity(driverId: string): [string, Btn[][]] 
   ];
 }
 
+/** Confirm enable with city + resolved price/class. */
 export function staffDriverEnableShiftConfirm(opts: {
   driverId: string;
   name: string;
@@ -908,6 +936,7 @@ export function staffDriverEnableShiftConfirm(opts: {
   ];
 }
 
+/** Confirm work-rule / commission change. */
 export async function staffDriverWorkRuleConfirm(
   sb: SupabaseClient,
   parkId: string,
@@ -922,11 +951,12 @@ export async function staffDriverWorkRuleConfirm(
     .eq("id", driverId)
     .eq("park_id", parkId)
     .maybeSingle();
-  if (!driver) return ["Водитель не найден.", [[btn("⬅️ К списку", "SD|0")]]];
+  if (!driver) {
+    return ["Водитель не найден.", [[btn("⬅️ К списку", "SD|0")]]];
+  }
   const { data: shift } = await sb.from("shifts")
     .select("id, charge_count")
     .eq("driver_id", driverId)
-    .eq("park_id", parkId)
     .eq("status", "active")
     .maybeSingle();
   const name = [driver.last_name, driver.first_name, driver.middle_name].filter(Boolean).join(" ") || "—";
@@ -950,6 +980,7 @@ export async function staffDriverWorkRuleConfirm(
   ]];
 }
 
+/** Staff picker: class/tariff (Эконом…Ультима) — not commission %. */
 export async function staffDriverCarClassPicker(
   sb: SupabaseClient,
   parkId: string,
@@ -960,7 +991,9 @@ export async function staffDriverCarClassPicker(
     .eq("id", driverId)
     .eq("park_id", parkId)
     .maybeSingle();
-  if (!driver) return ["Водитель не найден.", [[btn("⬅️ К списку", "SD|0")]]];
+  if (!driver) {
+    return ["Водитель не найден.", [[btn("⬅️ К списку", "SD|0")]]];
+  }
   const name = [driver.last_name, driver.first_name, driver.middle_name].filter(Boolean).join(" ") || "—";
   const cur = driver.car_class && CAR_CLASSES.includes(driver.car_class as CarClass) &&
       driver.car_class_source === "catalog"
@@ -968,12 +1001,20 @@ export async function staffDriverCarClassPicker(
     : "не задан";
   const carName = [driver.car_brand, driver.car_model].filter(Boolean).join(" ") || driver.car || "—";
   const { data: prices } = await sb.from("mb_shift_class_prices").select("car_class, price");
-  const priceBy = new Map((prices || []).map((r) => [String(r.car_class), Number(r.price)]));
+  const priceBy = new Map(
+    (prices || []).map((r) => [String(r.car_class), Number(r.price)]),
+  );
   const lines = [
     `🏷 <b>Класс / тариф авто</b>`,
     `Водитель: <b>${esc(name)}</b>`,
     `Авто: <b>${esc(String(carName))}</b>`,
     `Сейчас: <b>${esc(cur)}</b>`,
+    "",
+    `Правило парка: год ≤${COMFORT_PLUS_MIN_YEAR_NON_MERCEDES - 1} — не Комфорт+` +
+      ((`${driver.car_brand || ""} ${driver.car || ""}`.toLowerCase().includes("mercedes") ||
+        `${driver.car_brand || ""} ${driver.car || ""}`.toLowerCase().includes("мерседес"))
+        ? " (Mercedes: исключение)."
+        : " (кроме Mercedes)."),
     "",
     "Меняет Fleet categories + CRM и цену активной смены. Условия 3/6/8% и вкл/выкл смены — отдельно.",
   ];
@@ -995,6 +1036,7 @@ export async function staffDriverCarClassPicker(
   return [lines.join("\n"), kb];
 }
 
+/** Confirm car class / tariff change. */
 export async function staffDriverCarClassConfirm(
   sb: SupabaseClient,
   parkId: string,
@@ -1009,11 +1051,12 @@ export async function staffDriverCarClassConfirm(
     .eq("id", driverId)
     .eq("park_id", parkId)
     .maybeSingle();
-  if (!driver) return ["Водитель не найден.", [[btn("⬅️ К списку", "SD|0")]]];
+  if (!driver) {
+    return ["Водитель не найден.", [[btn("⬅️ К списку", "SD|0")]]];
+  }
   const { data: shift } = await sb.from("shifts")
     .select("id, price, charge_count")
     .eq("driver_id", driverId)
-    .eq("park_id", parkId)
     .eq("status", "active")
     .maybeSingle();
   const { data: priceRow } = await sb.from("mb_shift_class_prices")
@@ -1030,8 +1073,13 @@ export async function staffDriverCarClassConfirm(
     `🏷 <b>Сменить класс на ${esc(CAR_CLASS_LABEL[carClass])}?</b>`,
     `Водитель: <b>${esc(name)}</b>`,
     `Сейчас: <b>${esc(cur)}</b> → будет <b>${esc(CAR_CLASS_LABEL[carClass])}</b>`,
-    "Fleet: categories под выбранный класс; CRM: car_class=catalog.",
+    "Fleet: categories capped под выбранный класс; CRM: car_class=catalog.",
   ];
+  if (carClass === "comfort_plus") {
+    lines.push(
+      `⚠️ Правило: год ≤${COMFORT_PLUS_MIN_YEAR_NON_MERCEDES - 1} и не Mercedes → обычно Комфорт, не Комфорт+.`,
+    );
+  }
   if (shift) {
     const oldP = Math.round(Number(shift.price));
     lines.push(
@@ -1204,28 +1252,150 @@ export async function staffBotRegsPage(
   return [lines.join("\n"), kb];
 }
 
-/** Реферальная ссылка / бонусный баланс сотрудника. */
+function referralStatusRu(status: string | null | undefined): string {
+  if (status === "paid") return "оплачено";
+  if (status === "pending") return "в ожидании";
+  return String(status || "?");
+}
+
+function appStatusRu(status: string | null | undefined): string {
+  if (status === "approved") return "одобрена";
+  if (status === "pending") return "на рассмотрении";
+  if (status === "rejected") return "отклонена";
+  return String(status || "?");
+}
+
+/** Реферальная ссылка / бонусный баланс. Owner без своего кода видит сводку парка. */
 export async function staffReferralPage(
   sb: SupabaseClient,
   staff: Staff,
   botUsername: string | null,
 ): Promise<[string, Btn[][]]> {
   // свежие поля на случай устаревшего RPC-кэша в сессии
-  const { data: fresh } = await sb.from("mb_staff")
-    .select("id, referral_code, bonus_balance, phone, note")
+  const { data: fresh, error: freshErr } = await sb.from("mb_staff")
+    .select("id, referral_code, bonus_balance, phone, note, role")
     .eq("id", staff.id)
     .maybeSingle();
+  if (freshErr) console.error("staffReferralPage staff:", freshErr.message);
+
   const code = fresh?.referral_code || staff.referral_code || null;
   const balance = Number(fresh?.bonus_balance ?? staff.bonus_balance ?? 0);
+  const role = (fresh?.role || staff.role) as Staff["role"];
+  const parkWide = role === "owner" && !code;
   const link = code && botUsername
     ? `https://t.me/${botUsername}?start=ref_${code}`
     : null;
 
-  const { data: payouts } = await sb.from("mb_referral_payouts")
+  const kb: Btn[][] = [
+    [btn("🔄 Обновить", "SREF")],
+    [staffSectionBack("f")],
+  ];
+
+  // --- Owner без личного кода: сводка по всему парку (иначе «Пока пусто» при живых рефералах Маши) ---
+  if (parkWide) {
+    const { data: payouts, error: poErr } = await sb.from("mb_referral_payouts")
+      .select("amount, status, driver_id, staff_id, created_at, paid_at, note")
+      .order("created_at", { ascending: false })
+      .limit(20);
+    if (poErr) {
+      console.error("staffReferralPage park payouts:", poErr.message);
+      return [
+        `🎁 <b>Рефералка парка</b>\n\n❌ Не удалось загрузить выплаты: ${esc(poErr.message)}`,
+        kb,
+      ];
+    }
+
+    const staffIds = [...new Set((payouts || []).map((r) => String(r.staff_id)).filter(Boolean))];
+    const staffById = new Map<string, { code: string; note: string; balance: number }>();
+    if (staffIds.length) {
+      const { data: staffRows } = await sb.from("mb_staff")
+        .select("id, referral_code, note, bonus_balance")
+        .in("id", staffIds);
+      for (const s of staffRows || []) {
+        staffById.set(String(s.id), {
+          code: s.referral_code || "",
+          note: s.note || "",
+          balance: Number(s.bonus_balance || 0),
+        });
+      }
+    }
+
+    // сотрудники с кодом (даже без выплат) — чтобы было видно Машу и ссылку
+    const { data: codedStaff } = await sb.from("mb_staff")
+      .select("id, referral_code, note, bonus_balance, phone, telegram_id")
+      .eq("active", true)
+      .not("referral_code", "is", null)
+      .order("referral_code", { ascending: true });
+
+    const pendingAll = (payouts || []).filter((r) => r.status === "pending");
+    const pendingSum = pendingAll.reduce((s, r) => s + Number(r.amount || 0), 0);
+    const paidAll = (payouts || []).filter((r) => r.status === "paid");
+
+    const lines = [
+      "🎁 <b>Рефералка парка</b>",
+      "У вас нет личного кода — ниже сводка по сотрудникам с реф. кодом.",
+      `Выплат в ожидании: <b>${pendingSum.toFixed(0)} ₽</b> (${pendingAll.length})` +
+        (paidAll.length ? ` · оплачено в списке: ${paidAll.length}` : ""),
+      "",
+      "<b>Сотрудники с кодом:</b>",
+    ];
+
+    if (!codedStaff?.length) {
+      lines.push("Нет активных сотрудников с <code>referral_code</code>.");
+    } else {
+      for (const s of codedStaff) {
+        const sLink = botUsername
+          ? `https://t.me/${botUsername}?start=ref_${s.referral_code}`
+          : null;
+        const mine = (payouts || []).filter((r) => String(r.staff_id) === String(s.id));
+        const pend = mine.filter((r) => r.status === "pending");
+        const pendSum = pend.reduce((a, r) => a + Number(r.amount || 0), 0);
+        lines.push(
+          `• <b>${esc(s.note || s.phone || s.referral_code || shortId(String(s.id)))}</b>` +
+            ` · код <code>${esc(String(s.referral_code))}</code>` +
+            ` · баланс <b>${Number(s.bonus_balance || 0).toFixed(0)} ₽</b>` +
+            (pend.length ? ` · ожидание <b>${pendSum.toFixed(0)} ₽</b> (${pend.length})` : " · выплат нет") +
+            (s.telegram_id ? "" : " · ⚠️ TG не привязан (нужен контакт)"),
+        );
+        if (sLink) lines.push(`  <code>${esc(sLink)}</code>`);
+      }
+    }
+
+    lines.push("", "<b>Последние выплаты:</b>");
+    const out = [lines.filter((x) => x !== "").join("\n")];
+    if (!payouts?.length) {
+      out.push("Пока пусто — после approve + списания 3000 появятся здесь.");
+    } else {
+      for (const row of payouts) {
+        const st = staffById.get(String(row.staff_id));
+        const who = st?.note || st?.code || String(row.staff_id).slice(0, 8);
+        const when = row.status === "paid" && row.paid_at ? row.paid_at : row.created_at;
+        out.push(
+          `• ${esc(fmt(when))} · ${esc(who)}` +
+            (st?.code ? ` (<code>${esc(st.code)}</code>)` : "") +
+            ` · +${Number(row.amount || 0).toFixed(0)} ₽ · <b>${esc(referralStatusRu(row.status))}</b>` +
+            (row.note ? ` · ${esc(row.note)}` : ""),
+        );
+      }
+    }
+    out.push("", "Личный код сотруднику: задайте <code>referral_code</code> в mb_staff или Excel «Рефералы».");
+    return [out.join("\n"), kb];
+  }
+
+  // --- Личная рефералка (Маша и др. с кодом) ---
+  const { data: payouts, error: poErr } = await sb.from("mb_referral_payouts")
     .select("amount, status, driver_id, created_at, paid_at, note")
     .eq("staff_id", staff.id)
     .order("created_at", { ascending: false })
     .limit(12);
+  if (poErr) console.error("staffReferralPage payouts:", poErr.message);
+
+  const { data: apps, error: appErr } = await sb.from("mb_park_applications")
+    .select("full_name, status, yandex_phone, referral_code_used, created_at")
+    .eq("referrer_staff_id", staff.id)
+    .order("created_at", { ascending: false })
+    .limit(12);
+  if (appErr) console.error("staffReferralPage apps:", appErr.message);
 
   const pendingCount = (payouts || []).filter((r) => r.status === "pending").length;
   const pendingSum = (payouts || [])
@@ -1248,29 +1418,40 @@ export async function staffReferralPage(
     "Сразу после approve бонус <b>в ожидании</b>; зачисление на баланс — когда у водителя баланс снова ≥ 0 (долг подключения покрыт).",
     "Обычный вход по username бота — бонуса нет.",
     "",
-    "<b>Последние выплаты:</b>",
-  ].filter((x) => x !== "").join("\n");
+    "<b>Заявки по вашей ссылке:</b>",
+  ].filter((x) => x !== "");
 
-  const out = [lines];
-  if (!payouts?.length) {
-    out.push("Пока пусто.");
+  const out: string[] = [lines.join("\n")];
+  if (appErr) {
+    out.push(`❌ Заявки: ${esc(appErr.message)}`);
+  } else if (!apps?.length) {
+    out.push("Заявок пока нет (нужен /start=ref_" + esc(code || "…") + " → «🆕 Новый»).");
+  } else {
+    for (const row of apps) {
+      out.push(
+        `• ${esc(fmt(row.created_at))} · ${esc(row.full_name || "—")}` +
+          ` · ${esc(row.yandex_phone || "")}` +
+          ` · <b>${esc(appStatusRu(row.status))}</b>` +
+          (row.referral_code_used ? ` · <code>${esc(row.referral_code_used)}</code>` : ""),
+      );
+    }
+  }
+
+  out.push("", "<b>Последние выплаты:</b>");
+  if (poErr) {
+    out.push(`❌ Выплаты: ${esc(poErr.message)}`);
+  } else if (!payouts?.length) {
+    out.push("Пока пусто — появятся после approve и списания 3000 ₽.");
   } else {
     for (const row of payouts) {
-      const statusRu = row.status === "paid"
-        ? "оплачено"
-        : (row.status === "pending" ? "в ожидании" : String(row.status || "?"));
       const when = row.status === "paid" && row.paid_at ? row.paid_at : row.created_at;
       out.push(
-        `• ${esc(fmt(when))} · +${Number(row.amount || 0).toFixed(0)} ₽ · <b>${esc(statusRu)}</b>` +
+        `• ${esc(fmt(when))} · +${Number(row.amount || 0).toFixed(0)} ₽ · <b>${esc(referralStatusRu(row.status))}</b>` +
         (row.note ? ` · ${esc(row.note)}` : ""),
       );
     }
   }
 
-  const kb: Btn[][] = [
-    [btn("🔄 Обновить", "SREF")],
-    [staffSectionBack("f")],
-  ];
   return [out.join("\n"), kb];
 }
 
@@ -1410,6 +1591,10 @@ export async function staffAppCard(
   const kb: Btn[][] = [];
   if (row.status === "pending") {
     kb.push([btn("✅ В парк", `SAA|${row.id}`), btn("❌ Отклонить", `SAR|${row.id}`)]);
+    // Если не хватает данных (адрес и т.п.) — написать водителю в этом же боте.
+    kb.push([btn("💬 Отправить сообщение", `MSA|${row.id}`)]);
+  } else if (row.telegram_id) {
+    kb.push([btn("💬 Отправить сообщение", `MSA|${row.id}`)]);
   }
   kb.push([btn("⬅️ К заявкам", "SA|0")]);
   return [text, kb];
@@ -1593,22 +1778,29 @@ export async function staffShiftsPage(
       const name = d
         ? [d.last_name, d.first_name, d.middle_name].filter(Boolean).join(" ") || "без имени"
         : await driverLabel(sb, row.driver_id);
+      const charged = Math.max(0, Number(row.charge_count || 0));
+      const canEnd = charged >= SHIFT_MIN_PAID_DAYS;
       const fleetSt = d?.current_status || "—";
       const online = FLEET_ONLINE.includes(fleetSt as typeof FLEET_ONLINE[number]) ? "🟢" : "⚫";
-      const charged = Math.min(6, Math.max(0, Number(row.charge_count || 0)));
       lines.push(`• ${online} ${esc(name)} · ${esc(d?.phone || "—")}`);
       lines.push(
         `  смена ${Math.round(Number(row.price))} ₽/день · с ${fmt(row.started_at)}` +
-          ` · оплачено ${charged}/6` +
+          ` · оплачено ${charged}` +
+          (charged < SHIFT_MIN_PAID_DAYS ? `/${SHIFT_MIN_PAID_DAYS}` : "") +
+          (canEnd ? " · можно снять" : " · рано — force с карточки") +
           (row.next_charge_at ? ` · след. ${fmt(row.next_charge_at)}` : "") +
           ` · Fleet: <b>${esc(fleetSt)}</b>`,
       );
       kb.push([btn(`ℹ️ ${String(name).slice(0, 28)}`, `SDI|${row.driver_id}`)]);
-      const early = Number(row.charge_count || 0) < SHIFT_MIN_PAID_DAYS;
-      kb.push([btn(
-        `${early ? "⛔ Force" : "⛔ Снять"} · ${String(name).slice(0, 18)}`,
-        `SDE|${row.driver_id}`,
-      )]);
+      // End goes through driver-card confirm (SDE) so early force always needs ✅.
+      kb.push([
+        btn(
+          canEnd
+            ? `⛔ Снять · ${String(name).slice(0, 18)}`
+            : `⛔ Force · ${String(name).slice(0, 18)}`,
+          `SDE|${row.driver_id}`,
+        ),
+      ]);
     }
   }
   const nav: Btn[] = [];
@@ -1818,7 +2010,7 @@ export async function staffEndShift(
   };
 }
 
-/** Снятие с карточки: force разрешён после подтверждения, парк проверяется. */
+/** End active bot shift by driver id (staff card confirm). Always force-capable. */
 export async function staffEndShiftByDriver(
   sb: SupabaseClient,
   parkId: string,
@@ -1841,7 +2033,7 @@ export async function staffPricesPage(
   const byClass = new Map((data || []).map((r) => [r.car_class as CarClass, r]));
   const lines = [
     "💰 <b>Цены смен по классу авто</b>",
-    "Водитель выбирает авто → цена берётся по классу (эконом, минивен, комфорт…ультима).",
+    "Водитель выбирает авто → цена берётся по классу (эконом…ультима).",
     "",
   ];
   const kb: Btn[][] = [];

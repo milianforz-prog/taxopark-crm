@@ -33,15 +33,16 @@ import {
   staffDriverCard,
   staffDriverCarClassConfirm,
   staffDriverCarClassPicker,
+  staffDriverEndShiftConfirm,
   staffDriverEnableShiftCity,
   staffDriverEnableShiftConfirm,
-  staffDriverEndShiftConfirm,
-  staffDriverSearch,
   staffDriverWorkRuleConfirm,
-  staffDriversPage,
   staffEndShiftByDriver,
-  STAFF_WORK_RULE_PERCENTS,
   SHIFT_MIN_PAID_DAYS,
+  STAFF_WORK_RULE_PERCENTS,
+  staffDriverSearch,
+  staffDriversPage,
+  staffEndShift,
   staffHome,
   staffKeyboard,
   staffPricesPage,
@@ -88,6 +89,13 @@ import {
   type ApprovalRow,
 } from "./approvals.ts";
 import {
+  buildReportXlsx,
+  REPORT_KIND_LABEL,
+  REPORT_PERIOD_LABEL,
+  type ReportKind,
+  type ReportPeriod,
+} from "./reports_xlsx.ts";
+import {
   clipBody,
   composePromptDriver,
   composePromptStaff,
@@ -100,6 +108,9 @@ import {
   loadDispatchAutoAckConfig,
   markThreadAnswered,
   notifyAgentWebhook,
+  staffOutboundNotifyKb,
+  staffOutboundNotifyText,
+  threadHasRecentFirstAck,
   resolveApplicationTarget,
   resolveDriverTelegram,
   staffDriverThreadCard,
@@ -107,26 +118,17 @@ import {
   staffInboundNotifyText,
   staffMessageCard,
   staffMessagesPage,
-  staffOutboundNotifyKb,
-  staffOutboundNotifyText,
-  threadHasRecentFirstAck,
   threadKeyForApplication,
   threadKeyForDriverTg,
   updateMessageDriverTgId,
   updateMessageNotifyId,
 } from "./messages.ts";
-import {
-  buildReportXlsx,
-  REPORT_KIND_LABEL,
-  REPORT_PERIOD_LABEL,
-  type ReportKind,
-  type ReportPeriod,
-} from "./reports_xlsx.ts";
 import { createVpnIssuer } from "./vpn/index.ts";
 import {
   canAffordShiftCharge,
   createDriverInPark,
   ensureShiftBalanceLimit,
+  findInFleetByLicense,
   findInParkByPhone,
   isBelowShiftBalanceFloor,
   listWorkRules,
@@ -138,6 +140,7 @@ import {
   SHIFT_OFF_PARK_PERCENT,
   SHIFT_ON_PARK_PERCENT,
   toFleetPhone,
+  upsertCrmDriverFromFleet,
   type EmploymentType,
   type TaxSystem,
 } from "./park_add.ts";
@@ -190,7 +193,7 @@ const VPN_PRICE = 249;
 const CONNECT_FEE = 3000;
 const TZ = "Europe/Moscow";
 const CLASS_RANK: Record<CarClass, number> = {
-  econom: 1, minivan: 2, comfort: 3, comfort_plus: 4, business: 5, premier: 6, ultima: 7,
+  econom: 1, minivan: 6, comfort: 2, comfort_plus: 3, business: 4, premier: 5, ultima: 6,
 };
 
 type FleetCar = {
@@ -198,6 +201,7 @@ type FleetCar = {
   brand: string | null;
   model: string | null;
   number: string | null;
+  year?: number | null;
   category: string[];
   status?: string | null;
 };
@@ -242,6 +246,8 @@ type Shift = {
   id: string; price: number; status: string; started_at: string; min_end_at: string;
   last_charged_at: string | null; next_charge_at: string | null; charge_count: number;
   telegram_id: number | null;
+  /** bot = включена через бота (cron); import = диспетчер/Fleet (без автосписаний бота). */
+  source: "bot" | "import";
 };
 type Link = {
   telegram_id: number; driver_id: string; phone: string;
@@ -389,13 +395,16 @@ async function applyBotProfile() {
   };
 }
 
-const send = (chat: number, text: string, markup?: unknown, replyTo?: number) => {
+const send = (chat: number, text: string, markup?: unknown, replyToMessageId?: number) => {
   const params: Record<string, unknown> = {
     chat_id: chat, text, parse_mode: "HTML", disable_web_page_preview: true,
   };
   // не слать reply_markup: undefined — и всегда передавать валидную клавиатуру целиком
   if (markup != null) params.reply_markup = markup;
-  if (replyTo && Number.isFinite(replyTo)) params.reply_to_message_id = replyTo;
+  if (replyToMessageId != null && Number.isFinite(replyToMessageId)) {
+    params.reply_to_message_id = replyToMessageId;
+    params.allow_sending_without_reply = true;
+  }
   return tg("sendMessage", params);
 };
 
@@ -428,8 +437,7 @@ const MAIN_KB_WITH_ADMIN = {
   keyboard: [
     [{ text: BTN_CABINET }, { text: BTN_CONTRACT }],
     [{ text: BTN_VPN }, { text: BTN_DISPATCH }],
-    [{ text: BTN_ADMIN }],
-    [{ text: BTN_LOGOUT }],
+    [{ text: BTN_ADMIN }, { text: BTN_LOGOUT }],
   ],
   resize_keyboard: true,
   is_persistent: true,
@@ -443,12 +451,27 @@ const BTN_SHARE_PHONE = "📱 Отправить номер телефона";
 const PHONE_KB = {
   keyboard: [[{ text: BTN_SHARE_PHONE, request_contact: true }]],
   resize_keyboard: true,
-  one_time_keyboard: true,
+  // keep keyboard until contact shared — one_time hides it after a plain text tap
+  one_time_keyboard: false,
 };
 
 function isSharePhoneLabel(text: string): boolean {
   const t = text.replace(/\s+/g, " ").trim();
   return t === BTN_SHARE_PHONE || t === "Отправить номер телефона";
+}
+
+/** После share contact привязать telegram_id к whitelist-строке (даже если раньше был другой TG). */
+async function bindStaffTelegram(staff: Staff, tgId: number): Promise<Staff> {
+  if (!Number.isFinite(tgId) || tgId <= 0) return staff;
+  if (Number(staff.telegram_id) === tgId) return staff;
+  // unique(telegram_id): освободить этот TG у других строк, затем записать на whitelist.
+  await sb.from("mb_staff").update({ telegram_id: null }).eq("telegram_id", tgId).neq("id", staff.id);
+  const { error } = await sb.from("mb_staff").update({ telegram_id: tgId }).eq("id", staff.id);
+  if (error) {
+    console.error("bindStaffTelegram:", error.message);
+    return staff;
+  }
+  return { ...staff, telegram_id: tgId };
 }
 
 function otpResendKb(purpose: OtpPurpose): { inline_keyboard: Btn[][] } {
@@ -607,11 +630,16 @@ function carLabel(car: FleetCar): string {
 function normalizeCar(raw: Record<string, unknown> | null | undefined): FleetCar | null {
   if (!raw?.id) return null;
   const cats = raw.category ?? raw.categories;
+  const yearRaw = raw.year;
+  const year = typeof yearRaw === "number"
+    ? yearRaw
+    : (yearRaw != null && String(yearRaw).match(/^(19|20)\d{2}$/) ? Number(yearRaw) : null);
   return {
     id: String(raw.id),
     brand: raw.brand ? String(raw.brand) : null,
     model: raw.model ? String(raw.model) : null,
     number: raw.number ? String(raw.number) : null,
+    year,
     category: Array.isArray(cats) ? cats.map(String) : [],
     status: raw.status ? String(raw.status) : null,
   };
@@ -622,7 +650,7 @@ async function driverBoundCar(p: Park, driverId: string): Promise<FleetCar | nul
     const resp = await fleet(p, "/v1/parks/driver-profiles/list", {
       query: { park: { id: p.fleet_park_id, driver_profile: { id: [driverId] } } },
       fields: {
-        car: ["id", "brand", "model", "number", "category", "status"],
+        car: ["id", "brand", "model", "number", "year", "category", "status"],
         driver_profile: ["id"],
       },
       limit: 1,
@@ -639,7 +667,7 @@ async function findCarsByPlate(p: Park, plate: string): Promise<FleetCar[]> {
   if (text.length < 3) return [];
   const resp = await fleet(p, "/v1/parks/cars/list", {
     query: { park: { id: p.fleet_park_id }, text },
-    fields: { car: ["id", "brand", "model", "number", "category", "status"] },
+    fields: { car: ["id", "brand", "model", "number", "year", "category", "status"] },
     limit: 12,
   });
   return (resp.cars || []).map((c: Record<string, unknown>) => normalizeCar(c)).filter(Boolean) as FleetCar[];
@@ -648,7 +676,7 @@ async function findCarsByPlate(p: Park, plate: string): Promise<FleetCar[]> {
 async function getCarById(p: Park, carId: string): Promise<FleetCar | null> {
   const resp = await fleet(p, "/v1/parks/cars/list", {
     query: { park: { id: p.fleet_park_id, car: { id: [carId] } } },
-    fields: { car: ["id", "brand", "model", "number", "category", "status"] },
+    fields: { car: ["id", "brand", "model", "number", "year", "category", "status"] },
     limit: 1,
   });
   return normalizeCar(resp.cars?.[0]);
@@ -711,7 +739,7 @@ async function plateSearchResultsKb(
 ): Promise<[string, Btn[][]]> {
   const kb: Btn[][] = cars.map((c) => {
     const offerClass = resolveClassFromCar(
-      c.brand, c.model, undefined, undefined, carLabel(c),
+      c.brand, c.model, undefined, undefined, carLabel(c), c.year,
     ).carClass;
     const label = offerClass ? CAR_CLASS_LABEL[offerClass] : "?";
     return [btn(`${carLabel(c).slice(0, 48)} · ${label}`, `${selectPrefix}|${c.id}`)];
@@ -730,6 +758,7 @@ async function addCarConfirmScreen(car: FleetCar): Promise<[string, Btn[][]] | {
     undefined,
     undefined,
     carLabel(car),
+    car.year,
   );
   if (!resolved.carClass) {
     return {
@@ -862,6 +891,7 @@ async function getVpn(driverId: string): Promise<VpnRow | null> {
 async function activeShift(driverId: string): Promise<Shift | null> {
   const { data } = await sb.from("shifts").select("*").eq("driver_id", driverId).eq("status", "active").maybeSingle();
   if (!data) return null;
+  const source = data.source === "import" ? "import" : "bot";
   return {
     ...data,
     price: Number(data.price),
@@ -869,6 +899,7 @@ async function activeShift(driverId: string): Promise<Shift | null> {
     last_charged_at: data.last_charged_at ?? null,
     next_charge_at: data.next_charge_at ?? null,
     telegram_id: data.telegram_id ?? null,
+    source,
   } as Shift;
 }
 
@@ -886,8 +917,8 @@ async function resolveShiftOffer(p: Park, driverId: string, driver?: Driver | nu
 }
 
 /**
- * Класс смены: 1) залоченный catalog у водителя, 2) каталог по марке/модели авто.
- * Fleet category не используется.
+ * Класс смены: каталог brand+model+year (K5/Camry 2021→comfort; ≤2021 never Comfort+ unless Mercedes).
+ * Fleet category не используется. Год из Fleet поправляет устаревший catalog lock.
  */
 async function resolveShiftOfferForCar(
   car: FleetCar,
@@ -895,6 +926,33 @@ async function resolveShiftOfferForCar(
 ): Promise<{
   carClass: CarClass | null; price: number | null; label: string; car: FleetCar; source: string | null;
 }> {
+  const resolved = resolveClassFromCar(
+    car.brand,
+    car.model,
+    undefined,
+    undefined,
+    [car.brand, car.model].filter(Boolean).join(" "),
+    car.year,
+  );
+  if (resolved.carClass) {
+    if (driver && driver.car_class !== resolved.carClass) {
+      await persistCatalogClass(driver.id, {
+        carClass: resolved.carClass,
+        brand: resolved.row?.brand || car.brand,
+        model: resolved.row?.model || car.model,
+        car: [car.brand, car.model].filter(Boolean).join(" ") || null,
+        carNumber: car.number,
+      });
+    }
+    const price = await classShiftPrice(resolved.carClass);
+    return {
+      carClass: resolved.carClass,
+      price,
+      label: CAR_CLASS_LABEL[resolved.carClass],
+      car,
+      source: resolved.source,
+    };
+  }
   if (driver && isCatalogLocked(driver)) {
     const carClass = driver.car_class as CarClass;
     const price = await classShiftPrice(carClass);
@@ -906,24 +964,7 @@ async function resolveShiftOfferForCar(
       source: "catalog",
     };
   }
-  const resolved = resolveClassFromCar(
-    car.brand,
-    car.model,
-    undefined,
-    undefined,
-    [car.brand, car.model].filter(Boolean).join(" "),
-  );
-  if (!resolved.carClass) {
-    return { carClass: null, price: null, label: "класс авто не определён", car, source: null };
-  }
-  const price = await classShiftPrice(resolved.carClass);
-  return {
-    carClass: resolved.carClass,
-    price,
-    label: CAR_CLASS_LABEL[resolved.carClass],
-    car,
-    source: resolved.source,
-  };
+  return { carClass: null, price: null, label: "класс авто не определён", car, source: null };
 }
 
 /** Починить незалоченные/fleet классы из каталога (Kia Rio → econom). Catalog lock не трогаем. */
@@ -989,8 +1030,9 @@ async function persistCatalogClass(
 }
 
 /**
- * Класс кабинета: залоченный catalog в CRM — источник истины.
+ * Класс кабинета: каталог brand+model+year.
  * Fleet category никогда не пишет car_class. Sync тоже не трогает.
+ * Год из Fleet уточняет класс (K5/Camry 2021 → comfort; ≤2021 never Comfort+ unless Mercedes).
  */
 async function resolveDriverDisplayClass(
   p: Park,
@@ -1003,7 +1045,20 @@ async function resolveDriverDisplayClass(
 }> {
   const bound = await driverBoundCar(p, d.id).catch(() => null);
 
-  // 1) Уже назначен каталогом (регистрация) — не даём Fleet/sync перебить
+  // 1) Привязанное авто + год из Fleet → каталог (может поправить устаревший lock)
+  if (bound) {
+    const offer = await resolveShiftOfferForCar(bound, d);
+    if (offer.carClass) {
+      return {
+        carClass: offer.carClass,
+        label: offer.label,
+        car: bound,
+        source: "catalog",
+      };
+    }
+  }
+
+  // 2) Уже назначен каталогом без года/авто — оставляем lock
   if (isCatalogLocked(d)) {
     return {
       carClass: d.car_class as CarClass,
@@ -1013,25 +1068,7 @@ async function resolveDriverDisplayClass(
     };
   }
 
-  // 2) Иначе пробуем каталог по привязанному авто / CRM полям и ЛОЧИМ
-  if (bound) {
-    const offer = await resolveShiftOfferForCar(bound);
-    if (offer.carClass) {
-      await persistCatalogClass(d.id, {
-        carClass: offer.carClass,
-        brand: bound.brand,
-        model: bound.model,
-        car: [bound.brand, bound.model].filter(Boolean).join(" ") || null,
-        carNumber: bound.number,
-      });
-      return {
-        carClass: offer.carClass,
-        label: offer.label,
-        car: bound,
-        source: "catalog",
-      };
-    }
-  }
+  // 3) CRM brand/model без года
   const fromCrm = resolveClassFromCar(
     d.car_brand,
     d.car_model,
@@ -1097,7 +1134,6 @@ async function shiftConfirmScreen(
   const city = parseCityCode(d.city);
   const shiftPct = parkPercentForCity(city);
   const cityLabel = CITY_LABEL[city];
-  const until = new Date(Date.now() + MIN_DAYS * 86400_000).toISOString();
   const after = d.balance - offer.price;
   const floorHint = after < 0
     ? `\n📉 Допустимый минус на смене: до <b>${money(SHIFT_BALANCE_FLOOR)}</b>`
@@ -1107,12 +1143,12 @@ async function shiftConfirmScreen(
     `🚗 ${esc(carLabel(car))}\n` +
     `🏷 Класс: <b>${esc(offer.label)}</b>\n` +
     `🏙 Город: <b>${esc(cityLabel)}</b>\n` +
-    `💳 Сегодня к оплате: <b>${money(offer.price)}</b> (1 из ${MIN_DAYS})\n` +
-    `📅 Далее: каждый день в <b>00:00 МСК</b> ещё ${MIN_DAYS - 1} дней — цена смены\n` +
+    `💳 Сегодня к оплате: <b>${money(offer.price)}</b> (день 1)\n` +
+    `📅 Далее: каждый день в <b>00:00 МСК</b>, пока смена включена\n` +
     `💰 Баланс: ${money(d.balance)} → ${money(after)}\n` +
     `📊 Условия: <b>${shiftPct}%</b> на время смены` +
     floorHint + `\n` +
-    `🔒 Отключить не раньше чем через <b>${MIN_DAYS} дней</b> — с ${fmt(until)}.`;
+    `🔒 Отключить нельзя раньше <b>${MIN_DAYS} оплаченных дней</b>.`;
   return [text, [
     [btn("✅ Оплатить и включить", "Y"), btn("❌ Отмена", "R")],
     [btn("🏙 Сменить город", "B")],
@@ -1142,6 +1178,7 @@ function pathChoiceText(name: string): [string, Btn[][]] {
   const kb: Btn[][] = [
     [btn("🆕 Новый водитель", "P|new")],
     [btn("✅ Уже работаю", "P|existing")],
+    [btn("💬 Связаться с диспетчером", "MSG")],
   ];
   return [text, kb];
 }
@@ -1212,20 +1249,28 @@ async function cabinet(p: Park, d: Driver, link: Link): Promise<[string, Btn[][]
 
   if (shift) {
     // День смены = число списаний (1 при включении, далее cron 00:00 МСК), не «полные сутки».
-    const charged = Math.min(MIN_DAYS, Math.max(0, shift.charge_count || 0));
-    lines.push(`🕐 <b>Смена активна</b> · ${money(shift.price)}/день`);
+    // source=import: диспетчерская смена — бот не биллит (даже после привязки TG).
+    const charged = Math.max(0, shift.charge_count || 0);
+    const fromDispatcher = shift.source === "import";
     lines.push(
-      `📅 С ${fmt(shift.started_at)} · оплачено <b>${charged}/${MIN_DAYS}</b>` +
-        (charged > 0 ? ` (день ${charged})` : ""),
+      fromDispatcher
+        ? `🕐 <b>Смена активна</b> (диспетчер / Fleet) · ${money(shift.price)}/день`
+        : `🕐 <b>Смена активна</b> · ${money(shift.price)}/день`,
     );
-    if (shift.next_charge_at && charged < MIN_DAYS) {
+    lines.push(
+      `📅 С ${fmt(shift.started_at)} · оплачено <b>${charged}</b>` +
+        (charged > 0 ? ` (день ${charged})` : "") +
+        (charged < MIN_DAYS ? ` · мин. ${MIN_DAYS} дн.` : ""),
+    );
+    if (fromDispatcher) {
+      lines.push("💳 Списания — как в диспетчерской Yandex Fleet (бот не списывает автоматически)");
+    } else if (shift.next_charge_at) {
       lines.push(`💳 Следующее списание: <b>${fmt(shift.next_charge_at)}</b> (00:00 МСК)`);
-    } else if (charged >= MIN_DAYS) {
-      lines.push("✅ Ежедневные списания за 6 дней завершены");
     }
-    lines.push(Date.now() >= Date.parse(shift.min_end_at)
+    // Рано выключить нельзя: только после 6 оплаченных дней (charge_count), не раньше.
+    lines.push(charged >= MIN_DAYS
       ? "✅ Смену можно отключить"
-      : `🔒 Отключить можно с <b>${fmt(shift.min_end_at)}</b>`);
+      : `🔒 Отключить нельзя раньше <b>${MIN_DAYS} оплаченных дней</b> (сейчас ${charged})`);
     kb.push([btn("⛔ Отключить смену", "X")]);
   } else {
     lines.push("🕐 Смена не подключена");
@@ -1256,6 +1301,7 @@ async function cabinet(p: Park, d: Driver, link: Link): Promise<[string, Btn[][]
   if (!contract || contract.status !== "signed") {
     kb.push([btn("📄 Трудовой договор", "C")]);
   }
+  kb.push([btn("💬 Связаться с диспетчером", "MSG")]);
   kb.push([btn("🔄 Обновить", "R")]);
   kb.push([btn("↩️ Сменить режим (новый / уже работаю)", "P")]);
   return [lines.join("\n"), kb];
@@ -2186,6 +2232,572 @@ async function processVpnBilling(p: Park) {
 
 // ---------- обработка ----------
 
+// ---------- переписка водитель ↔ диспетчер ----------
+
+async function beginDriverDispatchCompose(chat: number, tgId: number) {
+  await setDialog(tgId, "dispatch_compose", {});
+  await send(chat, composePromptDriver());
+}
+
+async function messagePartyLabel(row: {
+  driver_telegram_id: number;
+  driver_id?: string | null;
+  application_id?: string | null;
+}): Promise<string> {
+  let who = `TG ${row.driver_telegram_id}`;
+  if (row.driver_id) {
+    const { data } = await sb.from("drivers")
+      .select("last_name, first_name, middle_name, phone")
+      .eq("id", row.driver_id).maybeSingle();
+    if (data) {
+      const name = [data.last_name, data.first_name, data.middle_name].filter(Boolean).join(" ") || "Без имени";
+      who = data.phone ? `${name} · ${data.phone}` : name;
+    }
+  } else if (row.application_id) {
+    const { data } = await sb.from("mb_park_applications")
+      .select("full_name, yandex_phone")
+      .eq("id", row.application_id).maybeSingle();
+    if (data) who = `${data.full_name || "Заявка"} · ${data.yandex_phone || ""}`.trim();
+  }
+  return who;
+}
+
+async function notifyStaffDriverMessage(row: {
+  id: string;
+  thread_key: string;
+  body: string;
+  driver_telegram_id: number;
+  driver_id?: string | null;
+  application_id?: string | null;
+  created_at?: string;
+  answered_at?: string | null;
+  answered_by?: string | null;
+  agent_notified_at?: string | null;
+  staff_id?: string | null;
+  staff_telegram_id?: number | null;
+  reply_to_id?: string | null;
+  driver_tg_message_id?: number | null;
+  staff_notify_tg_message_id?: number | null;
+  direction?: "in" | "out";
+}) {
+  const who = await messagePartyLabel(row);
+  const kinds = classifyDriverRequest(row.body);
+  let approval: ApprovalRow | null = null;
+  if (kinds.length) {
+    try {
+      approval = await insertApproval(sb, {
+        message_id: row.id,
+        thread_key: row.thread_key,
+        driver_telegram_id: row.driver_telegram_id,
+        driver_id: row.driver_id ?? null,
+        application_id: row.application_id ?? null,
+        kinds,
+        body: row.body,
+      });
+    } catch (e) {
+      console.error("insert staff approval:", e);
+    }
+  }
+
+  const text = approval
+    ? staffApprovalNotifyText(who, row.body, approval.kinds, { applicationId: row.application_id })
+    : staffInboundNotifyText(who, row.body, { applicationId: row.application_id });
+  const kb = approval
+    ? staffApprovalNotifyKb(approval.id, row.id, {
+      driverId: row.driver_id,
+      applicationId: row.application_id,
+    })
+    : staffInboundNotifyKb(row.id, {
+      driverId: row.driver_id,
+      applicationId: row.application_id,
+    });
+  const ids = await listStaffTelegramIds(sb);
+  let firstNotifyId: number | null = null;
+  for (const id of ids) {
+    try {
+      const res = await send(id, text, { inline_keyboard: kb });
+      const mid = Number(res?.result?.message_id);
+      if (!firstNotifyId && Number.isFinite(mid)) firstNotifyId = mid;
+    } catch (e) {
+      console.error("notify staff message:", id, e);
+    }
+  }
+  if (firstNotifyId) {
+    try { await updateMessageNotifyId(sb, row.id, firstNotifyId); } catch { /* ignore */ }
+  }
+  // Важный kind не будит Automation, даже если insertApproval не записался.
+  const deferAgent = shouldDeferAgentWake(kinds);
+  if (!deferAgent) {
+    try {
+      await notifyAgentWebhook(sb, {
+        id: row.id,
+        thread_key: row.thread_key,
+        direction: "in",
+        body: row.body,
+        driver_telegram_id: row.driver_telegram_id,
+        driver_id: row.driver_id ?? null,
+        application_id: row.application_id ?? null,
+        staff_id: row.staff_id ?? null,
+        staff_telegram_id: row.staff_telegram_id ?? null,
+        reply_to_id: row.reply_to_id ?? null,
+        driver_tg_message_id: row.driver_tg_message_id ?? null,
+        staff_notify_tg_message_id: row.staff_notify_tg_message_id ?? null,
+        answered_at: row.answered_at ?? null,
+        answered_by: row.answered_by ?? null,
+        agent_notified_at: row.agent_notified_at ?? null,
+        created_at: row.created_at || new Date().toISOString(),
+      }, who, undefined);
+    } catch (e) {
+      console.error("notify agent webhook:", e);
+    }
+  }
+  try {
+    await sendDispatchFirstAck({
+      id: row.id,
+      thread_key: row.thread_key,
+      driver_telegram_id: row.driver_telegram_id,
+      driver_id: row.driver_id ?? null,
+      application_id: row.application_id ?? null,
+      driver_tg_message_id: row.driver_tg_message_id ?? null,
+    });
+  } catch (e) {
+    console.error("dispatch first-ack:", e);
+  }
+}
+
+async function executeApprovedShiftOff(
+  p: Park,
+  driverId: string | null | undefined,
+): Promise<{ shiftEnded: boolean; shiftAlreadyOff: boolean; shiftError: string | null }> {
+  if (!driverId) {
+    return { shiftEnded: false, shiftAlreadyOff: true, shiftError: null };
+  }
+  try {
+    const { data: shift } = await sb.from("shifts")
+      .select("id, driver_id")
+      .eq("driver_id", driverId)
+      .eq("status", "active")
+      .maybeSingle();
+    if (!shift?.id) {
+      return { shiftEnded: false, shiftAlreadyOff: true, shiftError: null };
+    }
+    const { data: driver } = await sb.from("drivers")
+      .select("id, park_id")
+      .eq("id", driverId)
+      .eq("park_id", p.id)
+      .maybeSingle();
+    if (!driver) {
+      return { shiftEnded: false, shiftAlreadyOff: false, shiftError: "водитель не этого парка" };
+    }
+    await sb.from("shifts").update({
+      status: "ended",
+      ended_at: new Date().toISOString(),
+      ended_reason: "сотрудник подтвердил запрос водителя",
+      next_charge_at: null,
+      error: "согласование mashaboss-bot",
+    }).eq("id", shift.id).eq("status", "active");
+    try {
+      await setDriverWorkPercent(sb, p, driverId, SHIFT_OFF_PARK_PERCENT, { preferShift: false });
+    } catch (e) {
+      console.error("approval shift off work rule:", driverId, e);
+    }
+    return { shiftEnded: true, shiftAlreadyOff: false, shiftError: null };
+  } catch (e) {
+    return { shiftEnded: false, shiftAlreadyOff: false, shiftError: String(e).slice(0, 160) };
+  }
+}
+
+/** First-ack не ставит answered_at. */
+async function sendStaffDecisionToDriver(opts: {
+  messageId: string;
+  threadKey: string;
+  driverTelegramId: number;
+  driverId?: string | null;
+  applicationId?: string | null;
+  driverTgMessageId?: number | null;
+  text: string;
+  staff: Staff;
+  staffTelegramId: number;
+  byLabel: string;
+}): Promise<void> {
+  const targetTg = Number(opts.driverTelegramId);
+  if (!Number.isFinite(targetTg) || targetTg <= 0) return;
+  const out = await insertMessage(sb, {
+    thread_key: opts.threadKey,
+    direction: "out",
+    body: opts.text,
+    driver_telegram_id: targetTg,
+    driver_id: opts.driverId ?? null,
+    application_id: opts.applicationId ?? null,
+    staff_id: opts.staff.id,
+    staff_telegram_id: opts.staffTelegramId,
+    reply_to_id: opts.messageId,
+  });
+  let replyTgMsg: number | undefined;
+  if (opts.driverTgMessageId) {
+    const n = Number(opts.driverTgMessageId);
+    if (Number.isFinite(n)) replyTgMsg = n;
+  }
+  const driverText = `💬 <b>Сообщение от диспетчера</b>\n\n` + esc(opts.text);
+  const res = await send(targetTg, driverText, undefined, replyTgMsg);
+  const mid = Number(res?.result?.message_id);
+  if (Number.isFinite(mid)) {
+    try { await updateMessageDriverTgId(sb, out.id, mid); } catch { /* ignore */ }
+  }
+  try {
+    await markThreadAnswered(sb, opts.threadKey, `staff:${opts.staff.id}`, opts.messageId);
+  } catch (e) {
+    console.error("mark answered after approval decision:", e);
+  }
+  try {
+    await notifyStaffDispatcherReply(out, {
+      by: opts.byLabel,
+      skipTelegramId: opts.staffTelegramId,
+    });
+  } catch (e) {
+    console.error("approval decision outbound notify:", e);
+  }
+}
+
+async function sendDispatchFirstAck(row: {
+  id: string;
+  thread_key: string;
+  driver_telegram_id: number;
+  driver_id?: string | null;
+  application_id?: string | null;
+  driver_tg_message_id?: number | null;
+}): Promise<{ ok: boolean; skipped?: boolean; reply_id?: string }> {
+  const cfg = await loadDispatchAutoAckConfig(sb);
+  if (!cfg.enabled) return { ok: true, skipped: true };
+  const targetTg = Number(row.driver_telegram_id);
+  if (!Number.isFinite(targetTg) || targetTg <= 0) return { ok: true, skipped: true };
+  if (await threadHasRecentFirstAck(sb, row.thread_key)) {
+    return { ok: true, skipped: true };
+  }
+  const out = await insertMessage(sb, {
+    thread_key: row.thread_key,
+    direction: "out",
+    body: DISPATCH_FIRST_ACK_TEXT,
+    driver_telegram_id: targetTg,
+    driver_id: row.driver_id ?? null,
+    application_id: row.application_id ?? null,
+    staff_id: null,
+    staff_telegram_id: null,
+    reply_to_id: row.id,
+  });
+  const driverText = `💬 <b>Сообщение от диспетчера</b>\n\n` + esc(DISPATCH_FIRST_ACK_TEXT);
+  let replyTgMsg: number | undefined;
+  if (row.driver_tg_message_id) {
+    const n = Number(row.driver_tg_message_id);
+    if (Number.isFinite(n)) replyTgMsg = n;
+  }
+  const res = await send(targetTg, driverText, undefined, replyTgMsg);
+  const mid = Number(res?.result?.message_id);
+  if (Number.isFinite(mid)) {
+    try { await updateMessageDriverTgId(sb, out.id, mid); } catch { /* ignore */ }
+  }
+  return { ok: true, reply_id: out.id };
+}
+
+async function notifyStaffDispatcherReply(
+  row: {
+    id: string;
+    body: string;
+    driver_telegram_id: number;
+    driver_id?: string | null;
+    application_id?: string | null;
+  },
+  opts?: { by?: string | null; skipTelegramId?: number | null },
+): Promise<void> {
+  if (!row.body?.trim()) return;
+  if (row.body.includes(DISPATCH_FIRST_ACK_TEXT.slice(0, 40))) return;
+  const who = await messagePartyLabel(row);
+  const text = staffOutboundNotifyText(who, row.body, {
+    by: opts?.by || null,
+    applicationId: row.application_id,
+  });
+  const kb = staffOutboundNotifyKb(row.id, {
+    driverId: row.driver_id,
+    applicationId: row.application_id,
+  });
+  const ids = await listStaffTelegramIds(sb);
+  const skip = opts?.skipTelegramId != null ? Number(opts.skipTelegramId) : null;
+  for (const id of ids) {
+    if (skip != null && Number(id) === skip) continue;
+    try {
+      await send(id, text, { inline_keyboard: kb });
+    } catch (e) {
+      console.error("notify staff outbound:", id, e);
+    }
+  }
+}
+
+async function acceptDriverDispatchText(chat: number, tgId: number, raw: string, linkedDriverId?: string | null) {
+  const body = clipBody(raw);
+  if (body.length < 2) {
+    await send(chat, "Слишком коротко. Напишите текст или /cancel.");
+    return;
+  }
+  // если есть pending-заявка этого TG — привяжем к ней
+  let applicationId: string | null = null;
+  const { data: app } = await sb.from("mb_park_applications")
+    .select("id")
+    .eq("telegram_id", tgId)
+    .eq("status", "pending")
+    .order("created_at", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  if (app?.id) applicationId = String(app.id);
+
+  const thread_key = applicationId
+    ? threadKeyForApplication(applicationId)
+    : threadKeyForDriverTg(tgId);
+  const row = await insertMessage(sb, {
+    thread_key,
+    direction: "in",
+    body,
+    driver_telegram_id: tgId,
+    driver_id: linkedDriverId || null,
+    application_id: applicationId,
+    driver_tg_message_id: undefined,
+  });
+  await clearDialog(tgId);
+  await notifyStaffDriverMessage(row);
+  await send(chat,
+    "✅ Сообщение отправлено диспетчеру. Ответ придёт в этот чат.",
+    driverKb(!!(await loadStaff(sb, tgId))));
+}
+
+async function acceptStaffComposeText(
+  chat: number,
+  tgId: number,
+  staff: Staff,
+  payload: Record<string, unknown>,
+  raw: string,
+) {
+  const body = clipBody(raw);
+  if (body.length < 1) {
+    await send(chat, "Пусто. Напишите текст или /cancel.");
+    return;
+  }
+  const targetTg = Number(payload.target_tg);
+  if (!Number.isFinite(targetTg) || targetTg <= 0) {
+    await clearDialog(tgId);
+    await send(chat, "❌ Нет telegram_id получателя.");
+    return;
+  }
+  const replyToId = payload.reply_to_id ? String(payload.reply_to_id) : null;
+  let replyTgMsg: number | undefined;
+  let thread_key = payload.thread_key ? String(payload.thread_key) : threadKeyForDriverTg(targetTg);
+  let driverId = payload.driver_id ? String(payload.driver_id) : null;
+  let applicationId = payload.application_id ? String(payload.application_id) : null;
+  if (replyToId) {
+    const prev = await getMessage(sb, replyToId);
+    if (prev) {
+      thread_key = prev.thread_key;
+      driverId = driverId || prev.driver_id;
+      applicationId = applicationId || prev.application_id;
+      if (prev.driver_tg_message_id) replyTgMsg = Number(prev.driver_tg_message_id);
+    }
+  }
+  const row = await insertMessage(sb, {
+    thread_key,
+    direction: "out",
+    body,
+    driver_telegram_id: targetTg,
+    driver_id: driverId,
+    application_id: applicationId,
+    staff_id: staff.id,
+    staff_telegram_id: staff.telegram_id,
+    reply_to_id: replyToId,
+  });
+  const driverText =
+    `💬 <b>Сообщение от диспетчера</b>\n\n` +
+    esc(body);
+  const res = await send(
+    targetTg,
+    driverText,
+    undefined,
+    replyTgMsg,
+  );
+  const mid = Number(res?.result?.message_id);
+  if (Number.isFinite(mid)) {
+    try { await updateMessageDriverTgId(sb, row.id, mid); } catch { /* ignore */ }
+  }
+  try {
+    await markThreadAnswered(sb, thread_key, `staff:${staff.id}`, replyToId);
+  } catch (e) {
+    console.error("mark answered staff compose:", e);
+  }
+  try {
+    await notifyStaffDispatcherReply(row, {
+      by: staff.note || staff.phone || `staff:${staff.id}`,
+      skipTelegramId: tgId,
+    });
+  } catch (e) {
+    console.error("staff compose notify:", e);
+  }
+  await clearDialog(tgId);
+  await send(chat, "✅ Отправлено водителю.");
+}
+
+async function processDispatchInbox(url: URL) {
+  const limit = Number(url.searchParams.get("limit") || "20");
+  const olderThan = url.searchParams.get("older_than");
+  const { items, total } = await listUnansweredInbox(sb, {
+    limit: Number.isFinite(limit) ? limit : 20,
+    olderThan: olderThan || null,
+  });
+  return {
+    total,
+    items: items.map((m) => ({
+      id: m.id,
+      thread_key: m.thread_key,
+      body: m.body,
+      driver_telegram_id: m.driver_telegram_id,
+      driver_id: m.driver_id,
+      application_id: m.application_id,
+      created_at: m.created_at,
+    })),
+  };
+}
+
+async function processDispatchThread(url: URL) {
+  const messageId = String(url.searchParams.get("message_id") || "");
+  let threadKey = String(url.searchParams.get("thread_key") || "");
+  if (messageId) {
+    const prev = await getMessage(sb, messageId);
+    if (!prev) throw new Error("message not found");
+    threadKey = prev.thread_key;
+  }
+  if (!threadKey) throw new Error("thread_key or message_id required");
+  const messages = await listThreadMessages(sb, threadKey);
+  const unanswered = messages.filter((m) => m.direction === "in" && !m.answered_at).length;
+  return {
+    thread_key: threadKey,
+    unanswered,
+    messages: messages.map((m) => ({
+      id: m.id,
+      direction: m.direction,
+      body: m.body,
+      driver_telegram_id: m.driver_telegram_id,
+      driver_id: m.driver_id,
+      application_id: m.application_id,
+      answered_at: m.answered_at,
+      answered_by: m.answered_by,
+      created_at: m.created_at,
+    })),
+  };
+}
+
+function replyAnchorMessageId(prev: { id: string; direction: string; reply_to_id?: string | null }): string {
+  if (prev.direction === "in") return prev.id;
+  return prev.reply_to_id || prev.id;
+}
+
+async function processDispatchReply(url: URL, body: Record<string, unknown>) {
+  const messageId = String(body.message_id || url.searchParams.get("message_id") || "");
+  let text = clipBody(String(body.text || body.body || url.searchParams.get("text") || ""));
+  if (!messageId) throw new Error("message_id required");
+  if (text.length < 1) throw new Error("text required");
+
+  const prev = await getMessage(sb, messageId);
+  if (!prev) throw new Error("message not found");
+  const targetTg = Number(prev.driver_telegram_id);
+  if (!Number.isFinite(targetTg) || targetTg <= 0) {
+    throw new Error("no driver telegram_id");
+  }
+  if (body.driver_telegram_id != null && body.driver_telegram_id !== "") {
+    const claimed = Number(body.driver_telegram_id);
+    if (Number.isFinite(claimed) && claimed !== targetTg) {
+      throw new Error("driver_telegram_id mismatch: reply only to message_id's driver");
+    }
+  }
+  if (body.driver_id != null && body.driver_id !== "" && prev.driver_id) {
+    if (String(body.driver_id) !== String(prev.driver_id)) {
+      throw new Error("driver_id mismatch: reply only to message_id's driver");
+    }
+  }
+
+  let rewrittenForApprovalGate = false;
+  let approvalGate: { approval_id: string; status: string; kinds: ApprovalKind[] } | null = null;
+  try {
+    const approval = await getApprovalByMessageId(sb, replyAnchorMessageId(prev));
+    if (approval) {
+      approvalGate = { approval_id: approval.id, status: approval.status, kinds: approval.kinds };
+      if (approval.status !== "confirmed" && textClaimsPrematureOps(text)) {
+        text = APPROVAL_PENDING_SAFE_REPLY;
+        rewrittenForApprovalGate = true;
+      }
+    } else {
+      const kinds = classifyDriverRequest(prev.body || "");
+      if (shouldDeferAgentWake(kinds) && textClaimsPrematureOps(text)) {
+        text = APPROVAL_PENDING_SAFE_REPLY;
+        rewrittenForApprovalGate = true;
+        approvalGate = { approval_id: "", status: "pending", kinds };
+      }
+    }
+  } catch (e) {
+    console.error("dispatch_reply approval gate:", e);
+  }
+
+  const replyToId = prev.direction === "in" ? prev.id : (prev.reply_to_id || prev.id);
+  let replyTgMsg: number | undefined;
+  if (prev.driver_tg_message_id) replyTgMsg = Number(prev.driver_tg_message_id);
+
+  const row = await insertMessage(sb, {
+    thread_key: prev.thread_key,
+    direction: "out",
+    body: text,
+    driver_telegram_id: targetTg,
+    driver_id: prev.driver_id,
+    application_id: prev.application_id,
+    staff_id: null,
+    staff_telegram_id: null,
+    reply_to_id: replyToId,
+  });
+  const driverText = `💬 <b>Сообщение от диспетчера</b>\n\n` + esc(text);
+  const res = await send(targetTg, driverText, undefined, replyTgMsg);
+  const mid = Number(res?.result?.message_id);
+  if (Number.isFinite(mid)) {
+    try { await updateMessageDriverTgId(sb, row.id, mid); } catch { /* ignore */ }
+  }
+  const marked = await markThreadAnswered(sb, prev.thread_key, "agent", replyToId);
+  try {
+    await notifyStaffDispatcherReply(row, { by: "agent" });
+  } catch (e) {
+    console.error("agent outbound staff notify:", e);
+  }
+  return {
+    reply_id: row.id,
+    thread_key: prev.thread_key,
+    driver_telegram_id: targetTg,
+    marked_answered: marked,
+    rewritten_for_approval_gate: rewrittenForApprovalGate || undefined,
+    approval: approvalGate || undefined,
+    execute_allowed: approvalGate ? approvalGate.status === "confirmed" : true,
+    guardrails:
+      "Маша Босс only; scope=message_id driver only; " +
+      "shift_off/pricing/class/refund ONLY after mb_staff_approvals status=confirmed",
+  };
+}
+
+async function processDispatchMark(url: URL, body: Record<string, unknown>) {
+  const messageId = String(body.message_id || url.searchParams.get("message_id") || "");
+  const threadKeyParam = String(body.thread_key || url.searchParams.get("thread_key") || "");
+  const answeredBy = String(body.answered_by || "agent").slice(0, 120);
+  let threadKey = threadKeyParam;
+  if (messageId) {
+    const prev = await getMessage(sb, messageId);
+    if (!prev) throw new Error("message not found");
+    threadKey = prev.thread_key;
+  }
+  if (!threadKey) throw new Error("thread_key or message_id required");
+  const marked = await markThreadAnswered(sb, threadKey, answeredBy || "agent", messageId || null);
+  return { thread_key: threadKey, marked_answered: marked };
+}
+
+
 async function askPhone(chat: number) {
   const [text, kb] = pathChoiceText("Водитель");
   await send(chat,
@@ -2685,9 +3297,10 @@ async function onMessage(msg: any) {
     }
 
     if (staffByPhone) {
+      const staffBound = await bindStaffTelegram(staffByPhone, tgId);
       await clearDialog(tgId);
       await send(chat, "✅ Вход сотрудника по телефону из whitelist.", staffKeyboard(false));
-      return openStaffHome(chat, staffByPhone, false);
+      return openStaffHome(chat, staffBound, false);
     }
     await send(chat,
       "Сначала выберите режим на экране /start:\n«🆕 Новый водитель» или «✅ Уже работаю».",
@@ -2710,6 +3323,23 @@ async function onMessage(msg: any) {
   let staff = await loadStaff(sb, tgId, linked?.link.phone || linked?.driver.phone);
   const dialog = await getDialog(tgId);
 
+  // --- переписка: cancel / compose / кнопка ---
+  if (msg.text === "/cancel" && dialog?.step && (
+    dialog.step === "dispatch_compose" || dialog.step === "staff_msg_compose"
+  )) {
+    await clearDialog(tgId);
+    return send(chat, "Ок, отменил.", linked ? driverKb(!!staff) : (staff ? staffKeyboard(false) : undefined));
+  }
+  if (dialog?.step === "dispatch_compose" && msg.text && !msg.text.startsWith("/")) {
+    return acceptDriverDispatchText(chat, tgId, String(msg.text), linked?.driver.id || null);
+  }
+  if (staff && dialog?.step === "staff_msg_compose" && msg.text && !msg.text.startsWith("/")) {
+    return acceptStaffComposeText(chat, tgId, staff, dialog.payload || {}, String(msg.text));
+  }
+  if (msg.text === BTN_DISPATCH || msg.text === "/dispatch") {
+    return beginDriverDispatchCompose(chat, tgId);
+  }
+
   if (msg.text === "/start" || String(msg.text || "").startsWith("/start ")) {
     const startArg = String(msg.text || "").replace(/^\/start(?:@\w+)?\s*/i, "").trim();
     const refPayload = startArg ? await referralFromStartArg(startArg) : {};
@@ -2717,17 +3347,16 @@ async function onMessage(msg: any) {
     if (Object.keys(refPayload).length) {
       await setDialog(tgId, "path_choice", refPayload);
     }
-    if (staff && !linked) {
-      return openStaffHome(chat, staff, false);
+    // Staff (manager/owner) always goes to staff cabinet — even if also a linked driver.
+    // No TG bind yet → askPhone with request_contact (whitelist phones).
+    if (staff) {
+      return openStaffHome(chat, staff, !!linked);
     }
     if (linked) {
       const p = await park();
-      if (!p) return send(chat, "Парк временно недоступен.", driverKb(!!staff));
+      if (!p) return send(chat, "Парк временно недоступен.", driverKb(false));
       const d = await refresh(p, linked.driver);
-      const greet = staff
-        ? "Главное меню 👇\nДоступны кабинет водителя и кнопка <b>🛠 Админ</b>."
-        : "Главное меню бота «Маша Босс» 👇";
-      await send(chat, greet, driverKb(!!staff));
+      await send(chat, "Главное меню бота «Маша Босс» 👇", driverKb(false));
       const [text, kb] = await cabinet(p, d, linked.link);
       await send(chat, text, { inline_keyboard: kb });
       return;
@@ -3074,23 +3703,6 @@ async function onMessage(msg: any) {
     await setDialog(tgId, "add_car_transmission", payload);
     return askCreateCarTransmission(chat);
   }
-  if (
-    (dialog?.step === "dispatch_compose" || dialog?.step === "staff_msg_compose") &&
-    msg.text === "/cancel"
-  ) {
-    await clearDialog(tgId);
-    await send(chat, "Отменено.", staff ? staffKeyboard(!!linked) : driverKb(!!staff));
-    return;
-  }
-  if (dialog?.step === "dispatch_compose" && msg.text && !msg.text.startsWith("/")) {
-    const driverId = linked?.driver.id || null;
-    await acceptDriverDispatchText(chat, tgId, String(msg.text), driverId);
-    return;
-  }
-  if (staff && dialog?.step === "staff_msg_compose" && msg.text && !msg.text.startsWith("/")) {
-    await acceptStaffComposeText(chat, tgId, staff, dialog.payload || {}, String(msg.text));
-    return;
-  }
   if (staff && dialog?.step === "staff_driver_search" && msg.text && !msg.text.startsWith("/")) {
     const pOk = await park();
     if (!pOk) {
@@ -3191,9 +3803,6 @@ async function onMessage(msg: any) {
   if (msg.text === BTN_VPN || msg.text === "/vpn") {
     return askVpnPaymentConfirm(chat, parkOk, d, link);
   }
-  if (msg.text === BTN_DISPATCH || msg.text === "/dispatch") {
-    return beginDriverDispatchCompose(chat, tgId);
-  }
   // любая кнопка reply-меню / неизвестный текст → кабинет + постоянная reply-клава
   await send(chat,
     msg.text === BTN_DRIVER || msg.text === BTN_CABINET
@@ -3203,569 +3812,6 @@ async function onMessage(msg: any) {
   d = await refresh(parkOk, d);
   const [text, kb] = await cabinet(parkOk, d, link);
   await send(chat, text, { inline_keyboard: kb });
-}
-
-
-// ---------- переписка водитель ↔ диспетчер (Маша Босс) ----------
-
-async function beginDriverDispatchCompose(chat: number, tgId: number) {
-  await setDialog(tgId, "dispatch_compose", {});
-  await send(chat, composePromptDriver());
-}
-
-async function messagePartyLabel(row: {
-  driver_telegram_id: number;
-  driver_id?: string | null;
-  application_id?: string | null;
-}): Promise<string> {
-  let who = `TG ${row.driver_telegram_id}`;
-  if (row.driver_id) {
-    const { data } = await sb.from("drivers")
-      .select("last_name, first_name, middle_name, phone")
-      .eq("id", row.driver_id).maybeSingle();
-    if (data) {
-      const name = [data.last_name, data.first_name, data.middle_name].filter(Boolean).join(" ") || "Без имени";
-      who = data.phone ? `${name} · ${data.phone}` : name;
-    }
-  } else if (row.application_id) {
-    const { data } = await sb.from("mb_park_applications")
-      .select("full_name, yandex_phone")
-      .eq("id", row.application_id).maybeSingle();
-    if (data) who = `${data.full_name || "Заявка"} · ${data.yandex_phone || ""}`.trim();
-  }
-  return who;
-}
-
-async function notifyStaffDriverMessage(row: {
-  id: string;
-  thread_key: string;
-  body: string;
-  driver_telegram_id: number;
-  driver_id?: string | null;
-  application_id?: string | null;
-  created_at?: string;
-  answered_at?: string | null;
-  answered_by?: string | null;
-  agent_notified_at?: string | null;
-  staff_id?: string | null;
-  staff_telegram_id?: number | null;
-  reply_to_id?: string | null;
-  driver_tg_message_id?: number | null;
-  staff_notify_tg_message_id?: number | null;
-  direction?: "in" | "out";
-}) {
-  const who = await messagePartyLabel(row);
-  const kinds = classifyDriverRequest(row.body);
-  let approval: ApprovalRow | null = null;
-  if (kinds.length) {
-    try {
-      approval = await insertApproval(sb, {
-        message_id: row.id,
-        thread_key: row.thread_key,
-        driver_telegram_id: row.driver_telegram_id,
-        driver_id: row.driver_id ?? null,
-        application_id: row.application_id ?? null,
-        kinds,
-        body: row.body,
-      });
-    } catch (e) {
-      console.error("insert staff approval:", e);
-    }
-  }
-
-  const text = approval
-    ? staffApprovalNotifyText(who, row.body, approval.kinds, { applicationId: row.application_id })
-    : staffInboundNotifyText(who, row.body, { applicationId: row.application_id });
-  const kb = approval
-    ? staffApprovalNotifyKb(approval.id, row.id, {
-      driverId: row.driver_id,
-      applicationId: row.application_id,
-    })
-    : staffInboundNotifyKb(row.id, {
-      driverId: row.driver_id,
-      applicationId: row.application_id,
-    });
-  const ids = await listStaffTelegramIds(sb);
-  let firstNotifyId: number | null = null;
-  for (const id of ids) {
-    try {
-      const res = await send(id, text, { inline_keyboard: kb });
-      const mid = Number(res?.result?.message_id);
-      if (!firstNotifyId && Number.isFinite(mid)) firstNotifyId = mid;
-    } catch (e) {
-      console.error("notify staff message:", id, e);
-    }
-  }
-  if (firstNotifyId) {
-    try { await updateMessageNotifyId(sb, row.id, firstNotifyId); } catch { /* ignore */ }
-  }
-  // Важный kind не будит Automation, даже если insertApproval не записался.
-  const deferAgent = shouldDeferAgentWake(kinds);
-  if (!deferAgent) {
-    try {
-      await notifyAgentWebhook(sb, {
-        id: row.id,
-        thread_key: row.thread_key,
-        direction: "in",
-        body: row.body,
-        driver_telegram_id: row.driver_telegram_id,
-        driver_id: row.driver_id ?? null,
-        application_id: row.application_id ?? null,
-        staff_id: row.staff_id ?? null,
-        staff_telegram_id: row.staff_telegram_id ?? null,
-        reply_to_id: row.reply_to_id ?? null,
-        driver_tg_message_id: row.driver_tg_message_id ?? null,
-        staff_notify_tg_message_id: row.staff_notify_tg_message_id ?? null,
-        answered_at: row.answered_at ?? null,
-        answered_by: row.answered_by ?? null,
-        agent_notified_at: row.agent_notified_at ?? null,
-        created_at: row.created_at || new Date().toISOString(),
-      }, who, undefined);
-    } catch (e) {
-      console.error("notify agent webhook:", e);
-    }
-  }
-  try {
-    await sendDispatchFirstAck({
-      id: row.id,
-      thread_key: row.thread_key,
-      driver_telegram_id: row.driver_telegram_id,
-      driver_id: row.driver_id ?? null,
-      application_id: row.application_id ?? null,
-      driver_tg_message_id: row.driver_tg_message_id ?? null,
-    });
-  } catch (e) {
-    console.error("dispatch first-ack:", e);
-  }
-}
-
-async function sendStaffDecisionToDriver(opts: {
-  messageId: string;
-  threadKey: string;
-  driverTelegramId: number;
-  driverId?: string | null;
-  applicationId?: string | null;
-  driverTgMessageId?: number | null;
-  text: string;
-  staff: Staff;
-  staffTelegramId: number;
-  byLabel: string;
-}): Promise<void> {
-  const targetTg = Number(opts.driverTelegramId);
-  if (!Number.isFinite(targetTg) || targetTg <= 0) return;
-  const out = await insertMessage(sb, {
-    thread_key: opts.threadKey,
-    direction: "out",
-    body: opts.text,
-    driver_telegram_id: targetTg,
-    driver_id: opts.driverId ?? null,
-    application_id: opts.applicationId ?? null,
-    staff_id: opts.staff.id,
-    staff_telegram_id: opts.staffTelegramId,
-    reply_to_id: opts.messageId,
-  });
-  let replyTgMsg: number | undefined;
-  if (opts.driverTgMessageId) {
-    const n = Number(opts.driverTgMessageId);
-    if (Number.isFinite(n)) replyTgMsg = n;
-  }
-  const driverText = `💬 <b>Сообщение от диспетчера</b>\n\n` + esc(opts.text);
-  const res = await send(targetTg, driverText, undefined, replyTgMsg);
-  const mid = Number(res?.result?.message_id);
-  if (Number.isFinite(mid)) {
-    try { await updateMessageDriverTgId(sb, out.id, mid); } catch { /* ignore */ }
-  }
-  try {
-    await markThreadAnswered(sb, opts.threadKey, `staff:${opts.staff.id}`, opts.messageId);
-  } catch (e) {
-    console.error("mark answered after approval decision:", e);
-  }
-  try {
-    await notifyStaffDispatcherReply(out, {
-      by: opts.byLabel,
-      skipTelegramId: opts.staffTelegramId,
-    });
-  } catch (e) {
-    console.error("approval decision outbound notify:", e);
-  }
-}
-
-async function executeApprovedShiftOff(
-  p: Park,
-  driverId: string | null | undefined,
-): Promise<{ shiftEnded: boolean; shiftAlreadyOff: boolean; shiftError: string | null }> {
-  if (!driverId) {
-    return { shiftEnded: false, shiftAlreadyOff: true, shiftError: null };
-  }
-  try {
-    const { data: shift } = await sb.from("shifts")
-      .select("id, driver_id")
-      .eq("driver_id", driverId)
-      .eq("status", "active")
-      .maybeSingle();
-    if (!shift?.id) {
-      return { shiftEnded: false, shiftAlreadyOff: true, shiftError: null };
-    }
-    const { data: driver } = await sb.from("drivers")
-      .select("id, park_id")
-      .eq("id", driverId)
-      .eq("park_id", p.id)
-      .maybeSingle();
-    if (!driver) {
-      return { shiftEnded: false, shiftAlreadyOff: false, shiftError: "водитель не этого парка" };
-    }
-    await sb.from("shifts").update({
-      status: "ended",
-      ended_at: new Date().toISOString(),
-      ended_reason: "сотрудник подтвердил запрос водителя",
-      next_charge_at: null,
-      error: "согласование mashaboss-bot",
-    }).eq("id", shift.id).eq("status", "active");
-    try {
-      await setDriverWorkPercent(sb, p, driverId, SHIFT_OFF_PARK_PERCENT, { preferShift: false });
-    } catch (e) {
-      console.error("approval shift off work rule:", driverId, e);
-    }
-    return { shiftEnded: true, shiftAlreadyOff: false, shiftError: null };
-  } catch (e) {
-    return { shiftEnded: false, shiftAlreadyOff: false, shiftError: String(e).slice(0, 160) };
-  }
-}
-
-/** First-ack не ставит answered_at. */
-async function sendDispatchFirstAck(row: {
-  id: string;
-  thread_key: string;
-  driver_telegram_id: number;
-  driver_id?: string | null;
-  application_id?: string | null;
-  driver_tg_message_id?: number | null;
-}): Promise<{ ok: boolean; skipped?: boolean; reply_id?: string }> {
-  const cfg = await loadDispatchAutoAckConfig(sb);
-  if (!cfg.enabled) return { ok: true, skipped: true };
-  const targetTg = Number(row.driver_telegram_id);
-  if (!Number.isFinite(targetTg) || targetTg <= 0) return { ok: true, skipped: true };
-  if (await threadHasRecentFirstAck(sb, row.thread_key)) {
-    return { ok: true, skipped: true };
-  }
-  const out = await insertMessage(sb, {
-    thread_key: row.thread_key,
-    direction: "out",
-    body: DISPATCH_FIRST_ACK_TEXT,
-    driver_telegram_id: targetTg,
-    driver_id: row.driver_id ?? null,
-    application_id: row.application_id ?? null,
-    staff_id: null,
-    staff_telegram_id: null,
-    reply_to_id: row.id,
-  });
-  const driverText = `💬 <b>Сообщение от диспетчера</b>\n\n` + esc(DISPATCH_FIRST_ACK_TEXT);
-  let replyTgMsg: number | undefined;
-  if (row.driver_tg_message_id) {
-    const n = Number(row.driver_tg_message_id);
-    if (Number.isFinite(n)) replyTgMsg = n;
-  }
-  const res = await send(targetTg, driverText, undefined, replyTgMsg);
-  const mid = Number(res?.result?.message_id);
-  if (Number.isFinite(mid)) {
-    try { await updateMessageDriverTgId(sb, out.id, mid); } catch { /* ignore */ }
-  }
-  return { ok: true, reply_id: out.id };
-}
-
-async function notifyStaffDispatcherReply(
-  row: {
-    id: string;
-    body: string;
-    driver_telegram_id: number;
-    driver_id?: string | null;
-    application_id?: string | null;
-  },
-  opts?: { by?: string | null; skipTelegramId?: number | null },
-): Promise<void> {
-  if (!row.body?.trim()) return;
-  if (row.body.includes(DISPATCH_FIRST_ACK_TEXT.slice(0, 40))) return;
-  const who = await messagePartyLabel(row);
-  const text = staffOutboundNotifyText(who, row.body, {
-    by: opts?.by || null,
-    applicationId: row.application_id,
-  });
-  const kb = staffOutboundNotifyKb(row.id, {
-    driverId: row.driver_id,
-    applicationId: row.application_id,
-  });
-  const ids = await listStaffTelegramIds(sb);
-  const skip = opts?.skipTelegramId != null ? Number(opts.skipTelegramId) : null;
-  for (const id of ids) {
-    if (skip != null && Number(id) === skip) continue;
-    try {
-      await send(id, text, { inline_keyboard: kb });
-    } catch (e) {
-      console.error("notify staff outbound:", id, e);
-    }
-  }
-}
-
-async function acceptDriverDispatchText(
-  chat: number,
-  tgId: number,
-  raw: string,
-  linkedDriverId?: string | null,
-) {
-  const body = clipBody(raw);
-  if (body.length < 2) {
-    await send(chat, "Слишком коротко. Напишите текст или /cancel.");
-    return;
-  }
-  let applicationId: string | null = null;
-  const { data: app } = await sb.from("mb_park_applications")
-    .select("id")
-    .eq("telegram_id", tgId)
-    .eq("status", "pending")
-    .order("created_at", { ascending: false })
-    .limit(1)
-    .maybeSingle();
-  if (app?.id) applicationId = String(app.id);
-
-  const thread_key = applicationId
-    ? threadKeyForApplication(applicationId)
-    : threadKeyForDriverTg(tgId);
-  const row = await insertMessage(sb, {
-    thread_key,
-    direction: "in",
-    body,
-    driver_telegram_id: tgId,
-    driver_id: linkedDriverId || null,
-    application_id: applicationId,
-  });
-  await clearDialog(tgId);
-  await notifyStaffDriverMessage(row);
-  const isStaffMember = !!(await loadStaff(sb, tgId));
-  await send(chat,
-    "✅ Сообщение отправлено диспетчеру. Ответ придёт в этот чат.",
-    driverKb(isStaffMember));
-}
-
-async function acceptStaffComposeText(
-  chat: number,
-  tgId: number,
-  staff: Staff,
-  payload: Record<string, unknown>,
-  raw: string,
-) {
-  const body = clipBody(raw);
-  if (body.length < 1) {
-    await send(chat, "Пусто. Напишите текст или /cancel.");
-    return;
-  }
-  const targetTg = Number(payload.target_tg);
-  if (!Number.isFinite(targetTg) || targetTg <= 0) {
-    await clearDialog(tgId);
-    await send(chat, "❌ Нет telegram_id получателя.");
-    return;
-  }
-  const replyToId = payload.reply_to_id ? String(payload.reply_to_id) : null;
-  let replyTgMsg: number | undefined;
-  let thread_key = payload.thread_key ? String(payload.thread_key) : threadKeyForDriverTg(targetTg);
-  let driverId = payload.driver_id ? String(payload.driver_id) : null;
-  let applicationId = payload.application_id ? String(payload.application_id) : null;
-  if (replyToId) {
-    const prev = await getMessage(sb, replyToId);
-    if (prev) {
-      thread_key = prev.thread_key;
-      driverId = driverId || prev.driver_id;
-      applicationId = applicationId || prev.application_id;
-      if (prev.driver_tg_message_id) replyTgMsg = Number(prev.driver_tg_message_id);
-    }
-  }
-  const row = await insertMessage(sb, {
-    thread_key,
-    direction: "out",
-    body,
-    driver_telegram_id: targetTg,
-    driver_id: driverId,
-    application_id: applicationId,
-    staff_id: staff.id,
-    staff_telegram_id: tgId,
-    reply_to_id: replyToId,
-  });
-  const driverText = `💬 <b>Сообщение от диспетчера</b>\n\n` + esc(body);
-  const res = await send(targetTg, driverText, undefined, replyTgMsg);
-  const mid = Number(res?.result?.message_id);
-  if (Number.isFinite(mid)) {
-    try { await updateMessageDriverTgId(sb, row.id, mid); } catch { /* ignore */ }
-  }
-  if (replyToId) {
-    try { await markThreadAnswered(sb, thread_key, `staff:${staff.id}`, replyToId); } catch (e) {
-      console.error("mark answered staff compose:", e);
-    }
-  }
-  await clearDialog(tgId);
-  try {
-    await notifyStaffDispatcherReply(row, {
-      by: staff.note || staff.phone || `staff:${staff.id}`,
-      skipTelegramId: tgId,
-    });
-  } catch (e) {
-    console.error("staff compose notify:", e);
-  }
-  await send(chat, "✅ Отправлено водителю.", staffKeyboard(true));
-}
-
-async function processDispatchInbox(url: URL) {
-  const limit = Number(url.searchParams.get("limit") || "20");
-  const olderThan = url.searchParams.get("older_than");
-  const { items, total } = await listUnansweredInbox(sb, {
-    limit: Number.isFinite(limit) ? limit : 20,
-    olderThan: olderThan || null,
-  });
-  return {
-    total,
-    items: items.map((m) => ({
-      id: m.id,
-      thread_key: m.thread_key,
-      body: m.body,
-      driver_telegram_id: m.driver_telegram_id,
-      driver_id: m.driver_id,
-      application_id: m.application_id,
-      created_at: m.created_at,
-    })),
-  };
-}
-
-async function processDispatchThread(url: URL) {
-  const messageId = String(url.searchParams.get("message_id") || "");
-  let threadKey = String(url.searchParams.get("thread_key") || "");
-  if (messageId) {
-    const prev = await getMessage(sb, messageId);
-    if (!prev) throw new Error("message not found");
-    threadKey = prev.thread_key;
-  }
-  if (!threadKey) throw new Error("thread_key or message_id required");
-  const messages = await listThreadMessages(sb, threadKey);
-  const unanswered = messages.filter((m) => m.direction === "in" && !m.answered_at).length;
-  return {
-    thread_key: threadKey,
-    unanswered,
-    messages: messages.map((m) => ({
-      id: m.id,
-      direction: m.direction,
-      body: m.body,
-      driver_telegram_id: m.driver_telegram_id,
-      driver_id: m.driver_id,
-      application_id: m.application_id,
-      answered_at: m.answered_at,
-      answered_by: m.answered_by,
-      created_at: m.created_at,
-    })),
-  };
-}
-
-function replyAnchorMessageId(prev: { id: string; direction: string; reply_to_id?: string | null }): string {
-  if (prev.direction === "in") return prev.id;
-  return prev.reply_to_id || prev.id;
-}
-
-async function processDispatchReply(url: URL, body: Record<string, unknown>) {
-  const messageId = String(body.message_id || url.searchParams.get("message_id") || "");
-  let text = clipBody(String(body.text || body.body || url.searchParams.get("text") || ""));
-  if (!messageId) throw new Error("message_id required");
-  if (text.length < 1) throw new Error("text required");
-
-  const prev = await getMessage(sb, messageId);
-  if (!prev) throw new Error("message not found");
-  const targetTg = Number(prev.driver_telegram_id);
-  if (!Number.isFinite(targetTg) || targetTg <= 0) {
-    throw new Error("no driver telegram_id");
-  }
-  if (body.driver_telegram_id != null && body.driver_telegram_id !== "") {
-    const claimed = Number(body.driver_telegram_id);
-    if (Number.isFinite(claimed) && claimed !== targetTg) {
-      throw new Error("driver_telegram_id mismatch: reply only to message_id's driver");
-    }
-  }
-  if (body.driver_id != null && body.driver_id !== "" && prev.driver_id) {
-    if (String(body.driver_id) !== String(prev.driver_id)) {
-      throw new Error("driver_id mismatch: reply only to message_id's driver");
-    }
-  }
-
-  let rewrittenForApprovalGate = false;
-  let approvalGate: { approval_id: string; status: string; kinds: ApprovalKind[] } | null = null;
-  try {
-    const approval = await getApprovalByMessageId(sb, replyAnchorMessageId(prev));
-    if (approval) {
-      approvalGate = { approval_id: approval.id, status: approval.status, kinds: approval.kinds };
-      if (approval.status !== "confirmed" && textClaimsPrematureOps(text)) {
-        text = APPROVAL_PENDING_SAFE_REPLY;
-        rewrittenForApprovalGate = true;
-      }
-    } else {
-      const kinds = classifyDriverRequest(prev.body || "");
-      if (shouldDeferAgentWake(kinds) && textClaimsPrematureOps(text)) {
-        text = APPROVAL_PENDING_SAFE_REPLY;
-        rewrittenForApprovalGate = true;
-        approvalGate = { approval_id: "", status: "pending", kinds };
-      }
-    }
-  } catch (e) {
-    console.error("dispatch_reply approval gate:", e);
-  }
-
-  const replyToId = prev.direction === "in" ? prev.id : (prev.reply_to_id || prev.id);
-  let replyTgMsg: number | undefined;
-  if (prev.driver_tg_message_id) replyTgMsg = Number(prev.driver_tg_message_id);
-
-  const row = await insertMessage(sb, {
-    thread_key: prev.thread_key,
-    direction: "out",
-    body: text,
-    driver_telegram_id: targetTg,
-    driver_id: prev.driver_id,
-    application_id: prev.application_id,
-    staff_id: null,
-    staff_telegram_id: null,
-    reply_to_id: replyToId,
-  });
-  const driverText = `💬 <b>Сообщение от диспетчера</b>\n\n` + esc(text);
-  const res = await send(targetTg, driverText, undefined, replyTgMsg);
-  const mid = Number(res?.result?.message_id);
-  if (Number.isFinite(mid)) {
-    try { await updateMessageDriverTgId(sb, row.id, mid); } catch { /* ignore */ }
-  }
-  const marked = await markThreadAnswered(sb, prev.thread_key, "agent", replyToId);
-  try {
-    await notifyStaffDispatcherReply(row, { by: "agent" });
-  } catch (e) {
-    console.error("agent outbound staff notify:", e);
-  }
-  return {
-    reply_id: row.id,
-    thread_key: prev.thread_key,
-    driver_telegram_id: targetTg,
-    marked_answered: marked,
-    rewritten_for_approval_gate: rewrittenForApprovalGate || undefined,
-    approval: approvalGate || undefined,
-    execute_allowed: approvalGate ? approvalGate.status === "confirmed" : true,
-    guardrails:
-      "Маша Босс only; scope=message_id driver only; " +
-      "shift_off/pricing/class/refund ONLY after mb_staff_approvals status=confirmed",
-  };
-}
-
-async function processDispatchMark(url: URL, body: Record<string, unknown>) {
-  const messageId = String(body.message_id || url.searchParams.get("message_id") || "");
-  const threadKeyParam = String(body.thread_key || url.searchParams.get("thread_key") || "");
-  const answeredBy = String(body.answered_by || "agent").slice(0, 120);
-  let threadKey = threadKeyParam;
-  if (messageId) {
-    const prev = await getMessage(sb, messageId);
-    if (!prev) throw new Error("message not found");
-    threadKey = prev.thread_key;
-  }
-  if (!threadKey) throw new Error("thread_key or message_id required");
-  const marked = await markThreadAnswered(sb, threadKey, answeredBy || "agent", messageId || null);
-  return { thread_key: threadKey, marked_answered: marked };
 }
 
 async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
@@ -3798,6 +3844,8 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
     const [text, kb] = await staffSection(sb, p.id, staff, section, fleetShifts);
     return edit(chat, msgId, text, kb);
   }
+
+  // --- переписка (TP-94) ---
   if (data.startsWith("SMG|")) {
     await answer(cq.id);
     const page = Number(data.split("|")[1] || 0);
@@ -3826,31 +3874,6 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
       thread_key: msgRow.thread_key,
     });
     return send(chat, composePromptStaff(`TG ${msgRow.driver_telegram_id}`));
-  }
-  if (data.startsWith("MSA|")) {
-    const appId = data.slice(4);
-    const target = await resolveApplicationTarget(sb, appId);
-    if (!target) return answer(cq.id, "Заявка не найдена", true);
-    await answer(cq.id);
-    await setDialog(cq.from.id, "staff_msg_compose", {
-      target_tg: target.telegram_id,
-      driver_id: target.driver_id,
-      application_id: appId,
-      thread_key: threadKeyForApplication(appId),
-    });
-    return send(chat, composePromptStaff(`${target.full_name} · заявка`));
-  }
-  if (data.startsWith("MSD|")) {
-    const driverId = data.slice(4);
-    const tgLink = await resolveDriverTelegram(sb, driverId);
-    if (!tgLink) return answer(cq.id, "У водителя нет привязки Telegram", true);
-    await answer(cq.id);
-    await setDialog(cq.from.id, "staff_msg_compose", {
-      target_tg: tgLink.telegram_id,
-      driver_id: driverId,
-      thread_key: threadKeyForDriverTg(tgLink.telegram_id),
-    });
-    return send(chat, composePromptStaff(`TG ${tgLink.telegram_id}`));
   }
   if (data.startsWith("SAP|") && !data.startsWith("SAPI|") && !data.startsWith("SAPC|") && !data.startsWith("SAPR|")) {
     await answer(cq.id);
@@ -3950,6 +3973,31 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
     const [text, kb] = await staffApprovalCard(sb, approvalId);
     return edit(chat, msgId, `❌ <b>Отклонено</b>\n\n${text}`, kb);
   }
+  if (data.startsWith("MSA|")) {
+    const appId = data.slice(4);
+    const target = await resolveApplicationTarget(sb, appId);
+    if (!target) return answer(cq.id, "Заявка не найдена", true);
+    await answer(cq.id);
+    await setDialog(cq.from.id, "staff_msg_compose", {
+      target_tg: target.telegram_id,
+      driver_id: target.driver_id,
+      application_id: appId,
+      thread_key: threadKeyForApplication(appId),
+    });
+    return send(chat, composePromptStaff(`${target.full_name} · заявка`));
+  }
+  if (data.startsWith("MSD|")) {
+    const driverId = data.slice(4);
+    const tgLink = await resolveDriverTelegram(sb, driverId);
+    if (!tgLink) return answer(cq.id, "У водителя нет привязки Telegram", true);
+    await answer(cq.id);
+    await setDialog(cq.from.id, "staff_msg_compose", {
+      target_tg: tgLink.telegram_id,
+      driver_id: driverId,
+      thread_key: threadKeyForDriverTg(tgLink.telegram_id),
+    });
+    return send(chat, composePromptStaff(`TG ${tgLink.telegram_id}`));
+  }
   if (data.startsWith("SA|")) {
     await answer(cq.id);
     const page = Number(data.split("|")[1] || 0);
@@ -3974,7 +4022,7 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
         : "spb";
       // Все новые водители — 3% (смена потом поднимает до 6%).
       const parkPercent = NEW_DRIVER_PARK_PERCENT;
-      const { driverId } = await createDriverInPark(sb, p, {
+      const createInput = {
         phone: String(app.yandex_phone),
         fullName: String(app.full_name),
         licenseNumber: String(app.license_number),
@@ -3992,8 +4040,46 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
         carBrand: app.car_brand ? String(app.car_brand) : undefined,
         carModel: app.car_model ? String(app.car_model) : undefined,
         carClass: app.car_class ? String(app.car_class) : undefined,
-        carClassSource: app.car_class ? "catalog" : undefined,
-      });
+        carClassSource: (app.car_class ? "catalog" : undefined) as "catalog" | undefined,
+      };
+      let driverId = "";
+      let linkNote = "";
+      try {
+        ({ driverId } = await createDriverInPark(sb, p, createInput));
+      } catch (createErr) {
+        const errText = String(createErr);
+        const emp = createInput.employmentType;
+        // СМЗ без регистрации в «Мой налог» / адрес — fallback на штатного.
+        const seFallback = emp === "selfemployed" &&
+          /missing_required_field_address|taxpayer_unregistred|taxpayer_unregistered|FNS_UNAVAILABLE|external_service_error/i
+            .test(errText);
+        if (seFallback) {
+          console.warn("approve SE→park_employee fallback:", errText.slice(0, 200));
+          ({ driverId } = await createDriverInPark(sb, p, {
+            ...createInput,
+            employmentType: "park_employee",
+            selfemployedPhone: undefined,
+          }));
+          linkNote = " (СМЗ недоступен → штатный)";
+        } else if (/duplicate_driver_license/i.test(errText)) {
+          const existing = await findInFleetByLicense(p, createInput.licenseNumber);
+          if (!existing?.driverId) throw createErr;
+          driverId = existing.driverId;
+          await upsertCrmDriverFromFleet(sb, p, driverId, {
+            fullName: createInput.fullName,
+            phone: createInput.phone,
+            city,
+            parkPercent,
+            carBrand: createInput.carBrand || null,
+            carModel: createInput.carModel || null,
+            carClass: createInput.carClass || null,
+          });
+          linkNote = " (уже был в Fleet → привязали)";
+          console.warn("approve link existing by license:", driverId, existing.workStatus);
+        } else {
+          throw createErr;
+        }
+      }
       await sb.from("mb_park_applications").update({
         status: "approved",
         driver_id: driverId,
@@ -4037,7 +4123,7 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
       // finishParkAdd sends to driver chat; also confirm to staff
       const [text, kb] = await staffAppsPage(sb, 0);
       return edit(chat, msgId,
-        `✅ <b>${esc(app.full_name)}</b> добавлен в парк.${feeLine}\n\n` + text, kb);
+        `✅ <b>${esc(app.full_name)}</b> добавлен в парк.${linkNote}${feeLine}\n\n` + text, kb);
     } catch (e) {
       console.error("approve app:", e);
       return send(chat, `❌ Не удалось добавить в Fleet: ${esc(String(e).slice(0, 280))}`);
@@ -4153,17 +4239,18 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
     }
   }
   if (data.startsWith("SHE|")) {
+    // Legacy button from old messages → open confirm (SDE) by shift → driver.
     const shiftId = data.slice(4);
     const { data: sh } = await sb.from("shifts")
-      .select("driver_id")
+      .select("driver_id, charge_count")
       .eq("id", shiftId)
-      .eq("park_id", p.id)
       .maybeSingle();
     if (!sh?.driver_id) return answer(cq.id, "Смена не найдена", true);
     await answer(cq.id);
     const [text, kb] = await staffDriverEndShiftConfirm(sb, p.id, String(sh.driver_id));
     return edit(chat, msgId, text, kb);
   }
+
   if (data === "SP") {
     await answer(cq.id);
     const [text, kb] = await staffPricesPage(sb);
@@ -4259,7 +4346,9 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
     const [text, kb] = await staffDriverCard(sb, p.id, data.slice(4));
     return edit(chat, msgId, text, kb);
   }
-  if (data.startsWith("SDE|") && !data.startsWith("SDEX|")) {
+
+  // Staff driver card: end shift confirm → execute (force OK if charge_count < 6).
+  if (data.startsWith("SDE|")) {
     await answer(cq.id);
     const driverId = data.slice(4);
     const [text, kb] = await staffDriverEndShiftConfirm(sb, p.id, driverId);
@@ -4288,6 +4377,7 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
       kb,
     );
   }
+  // Staff driver card: enable shift — city → confirm → charge day 1 + source=bot.
   if (data.startsWith("SDON|")) {
     await answer(cq.id);
     const driverId = data.slice(5);
@@ -4297,12 +4387,15 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
   if (data.startsWith("SDC|")) {
     const parts = data.split("|");
     const driverId = parts[1] || "";
-    const city = parseCityCode(parts[2] || "");
+    const cityRaw = parts[2] || "";
+    const city = parseCityCode(cityRaw);
     if (!driverId) return answer(cq.id, "Нет driver_id", true);
     const { data: d0 } = await sb.from("drivers").select("*").eq("id", driverId).eq("park_id", p.id)
       .maybeSingle();
     if (!d0) return answer(cq.id, "Водитель не найден", true);
-    if (await activeShift(driverId)) return answer(cq.id, "Смена уже активна", true);
+    if (await activeShift(driverId)) {
+      return answer(cq.id, "Смена уже активна", true);
+    }
     let d = { ...d0, balance: Number(d0.balance) } as Driver;
     d = await refresh(p, d);
     const offer = await resolveShiftOffer(p, driverId, d);
@@ -4350,7 +4443,9 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
     const driverId = parts[1] || "";
     const city = parseCityCode(parts[2] || "");
     if (!driverId) return answer(cq.id, "Нет driver_id", true);
-    if (await activeShift(driverId)) return answer(cq.id, "Смена уже активна", true);
+    if (await activeShift(driverId)) {
+      return answer(cq.id, "Смена уже активна", true);
+    }
     const { data: d0 } = await sb.from("drivers").select("*").eq("id", driverId).eq("park_id", p.id)
       .maybeSingle();
     if (!d0) return answer(cq.id, "Водитель не найден", true);
@@ -4361,6 +4456,7 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
       return answer(cq.id, "Нужны авто + класс + цена", true);
     }
     const price = offer.price;
+    const carClass = offer.carClass;
     const label = offer.label;
     if (!canAffordShiftCharge(d.balance, price)) {
       return answer(cq.id, "Недостаточно баланса с учётом лимита −8000", true);
@@ -4379,6 +4475,7 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
       error: "auto-fail stale pending before staff enable",
       next_charge_at: null,
     }).eq("driver_id", driverId).eq("status", "pending");
+
     const { data: shift, error: shiftErr } = await sb.from("shifts").insert({
       driver_id: driverId,
       park_id: p.id,
@@ -4420,7 +4517,7 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
         p,
         d,
         price,
-        `Смена Маша Босс (${label}), день 1/${MIN_DAYS}, staff, ${fmt(now.toISOString())}`,
+        `Смена Маша Босс (${label}), день 1, staff, ${fmt(now.toISOString())}`,
         shiftChargeIdempotency(shift.id, now),
       );
     } catch (e) {
@@ -4448,7 +4545,7 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
       balance: d.balance - price,
       city,
       updated_at: now.toISOString(),
-    }).eq("id", driverId).eq("park_id", p.id);
+    }).eq("id", driverId);
     let workPctNote = `${shiftPct}%`;
     try {
       await setDriverWorkPercent(sb, p, driverId, shiftPct, { preferShift: true });
@@ -4460,11 +4557,13 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
     return edit(
       chat,
       msgId,
-      `✅ Смена включена сотрудником. Списано ${money(price)}; условия <b>${esc(workPctNote)}</b>.\n\n` + text,
+      `✅ Смена включена сотрудником. Списано ${money(price)}; условия <b>${esc(workPctNote)}</b>.\n\n` +
+        text,
       kb,
     );
   }
-  if (data.startsWith("SDW|") && !data.startsWith("SDWX|")) {
+  // Staff driver card: change work rule 3/6/8% with confirm.
+  if (data.startsWith("SDW|")) {
     const parts = data.split("|");
     const driverId = parts[1] || "";
     const percent = Number(parts[2]);
@@ -4503,7 +4602,8 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
       return answer(cq.id, `Ошибка Fleet: ${String(e).slice(0, 140)}`, true);
     }
   }
-  if (data.startsWith("SDT|") && !data.startsWith("SDTC|") && !data.startsWith("SDTX|")) {
+  // Staff driver card: car class / tariff (Эконом…Ультима) — Fleet + CRM + shift price.
+  if (data.startsWith("SDT|")) {
     await answer(cq.id);
     const driverId = data.slice(4);
     if (!driverId) return answer(cq.id, "Нет водителя", true);
@@ -4773,9 +4873,6 @@ async function onCallback(cq: any) {
   // админ-колбэки (S…) — только сотрудникам, профиль водителя не обязателен.
   // Не ловить SCY| (выбор города при «Включить смену» у обычного водителя).
   if (data === "S" || data.startsWith("SM|") ||
-      data.startsWith("SMG|") || data.startsWith("SMI|") || data.startsWith("SMT|") ||
-      data.startsWith("MSR|") || data.startsWith("MSA|") || data.startsWith("MSD|") ||
-      data.startsWith("SAP|") || data.startsWith("SAPI|") || data.startsWith("SAPC|") || data.startsWith("SAPR|") ||
       data.startsWith("SC|") || data.startsWith("SCR|") || data.startsWith("SCI|") || data.startsWith("SCU|") ||
       data.startsWith("SV") || data.startsWith("SH") ||
       data === "SHRF" || data.startsWith("SW") ||
@@ -4786,7 +4883,10 @@ async function onCallback(cq: any) {
       data === "SF" || data.startsWith("SF|") || data.startsWith("SF0|") ||
       data === "SB" || data.startsWith("SB%") || data.startsWith("SBL|") ||
       data.startsWith("SBA|") || data === "SBY" || data === "SBN" ||
-      data === "ST" || data.startsWith("STA") || data.startsWith("STR")) {
+      data === "ST" || data.startsWith("STA") || data.startsWith("STR") ||
+      data.startsWith("SMG|") || data.startsWith("SMI|") || data.startsWith("SMT|") ||
+      data.startsWith("SAP") || data.startsWith("MSR|") ||
+      data.startsWith("MSA|") || data.startsWith("MSD|")) {
     if (!staff) return answer(cq.id, "Нет доступа сотрудника", true);
     return onStaffCallback(cq, staff, !!linked);
   }
@@ -5018,6 +5118,11 @@ async function onCallback(cq: any) {
   }
 
   // выбор режима — можно без привязки к парку
+  if (data === "MSG") {
+    await answer(cq.id);
+    return beginDriverDispatchCompose(chat, cq.from.id);
+  }
+
   if (data === "P" || data === "P|new" || data === "P|existing") {
     if (data === "P") {
       await answer(cq.id);
@@ -5211,7 +5316,7 @@ async function onCallback(cq: any) {
       ]);
     }
     const resolved = resolveClassFromCar(
-      car.brand, car.model, undefined, undefined, carLabel(car),
+      car.brand, car.model, undefined, undefined, carLabel(car), car.year,
     );
     await setDialog(cq.from.id, "add_car_confirm", {
       car_id: car.id,
@@ -5284,8 +5389,12 @@ async function onCallback(cq: any) {
     const shift = await activeShift(d.id);
     if (!shift) {
       await answer(cq.id, "Смена не подключена");
-    } else if (Date.now() < Date.parse(shift.min_end_at)) {
-      return answer(cq.id, `🔒 Отключить можно с ${fmt(shift.min_end_at)}`, true);
+    } else if ((shift.charge_count || 0) < MIN_DAYS) {
+      return answer(
+        cq.id,
+        `🔒 Отключить нельзя раньше ${MIN_DAYS} оплаченных дней (сейчас ${shift.charge_count || 0})`,
+        true,
+      );
     } else {
       await answer(cq.id);
       return edit(chat, msgId, "⛔ <b>Отключить смену?</b>\n\nДеньги за смену не возвращаются.",
@@ -5297,8 +5406,12 @@ async function onCallback(cq: any) {
 
   if (data === "XY") {
     const shift = await activeShift(d.id);
-    if (shift && Date.now() < Date.parse(shift.min_end_at)) {
-      return answer(cq.id, `🔒 Отключить можно с ${fmt(shift.min_end_at)}`, true);
+    if (shift && (shift.charge_count || 0) < MIN_DAYS) {
+      return answer(
+        cq.id,
+        `🔒 Отключить нельзя раньше ${MIN_DAYS} оплаченных дней (сейчас ${shift.charge_count || 0})`,
+        true,
+      );
     }
     if (shift) {
       await sb.from("shifts").update({
@@ -5643,6 +5756,8 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
     next_charge_at: null,
   }).eq("driver_id", d.id).eq("status", "pending");
 
+  // Единственная точка включения bot-биллинга: «Включить смену» в боте.
+  // charge_count / next_charge_at всегда с нуля при повторном включении.
   const { data: shift, error } = await sb.from("shifts").insert({
     driver_id: d.id, park_id: p.id, price, status: "pending", telegram_id: cq.from.id,
     started_at: now.toISOString(),
@@ -5650,6 +5765,7 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
     charge_count: 0,
     last_charged_at: null,
     next_charge_at: nextCharge.toISOString(),
+    source: "bot",
   }).select().single();
   if (error || !shift) {
     console.error("shift insert:", error);
@@ -5696,7 +5812,7 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
     }
     await chargeDriver(
       p, d, price,
-      `Смена Маша Босс (${label}), день 1/${MIN_DAYS}, ${fmt(now.toISOString())}`,
+      `Смена Маша Босс (${label}), день 1, ${fmt(now.toISOString())}`,
       shiftChargeIdempotency(shift.id, now),
     );
   } catch (e) {
@@ -5753,7 +5869,8 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
   const carName = carMeta ? carLabel(carMeta) : String(dialog.payload.car_label || "");
   return edit(chat, msgId,
     `✅ <b>Смена включена</b> (${esc(label)}${carName ? ` · ${esc(carName)}` : ""}).\n` +
-    `Списано сегодня ${money(price)}; дальше — ежедневно в 00:00 МСК до ${MIN_DAYS} дней.\n` +
+    `Списано сегодня ${money(price)}; дальше — ежедневно в 00:00 МСК, пока смена включена.\n` +
+    `Отключить можно после ${MIN_DAYS} оплаченных дней.\n` +
     `Условия работы: <b>${esc(workPctNote)}</b>.\n\n` + text,
     kb);
 }
@@ -5850,7 +5967,11 @@ async function processImportActiveShifts(p: Park, dryRun: boolean): Promise<Impo
   });
 }
 
-/** Ежедневные списания смен (cron 00:00 МСК): до 6 списаний с started_at. */
+/**
+ * Ежедневные списания смен (cron 00:00 МСК): только source=bot, пока status=active.
+ * Лимита 6 дней нет — после 6 водитель может выключить; ended не биллим.
+ * source=import никогда не биллим.
+ */
 async function processShiftBilling(p: Park): Promise<{ charged: number; ended: number; skipped: number }> {
   const now = new Date();
   const nowIso = now.toISOString();
@@ -5858,26 +5979,40 @@ async function processShiftBilling(p: Park): Promise<{ charged: number; ended: n
     .select("*")
     .eq("status", "active")
     .eq("park_id", p.id)
+    .eq("source", "bot")
     .lte("next_charge_at", nowIso)
-    .lt("charge_count", MIN_DAYS)
-    .limit(100);
+    .order("next_charge_at", { ascending: true })
+    .limit(500);
 
   let charged = 0;
   let ended = 0;
   let skipped = 0;
 
+  // Safety net: снять next_charge_at у импортированных (диспетчер), если ещё не очищено.
+  const { data: importedDue } = await sb.from("shifts")
+    .select("id")
+    .eq("status", "active")
+    .eq("park_id", p.id)
+    .eq("source", "import")
+    .not("next_charge_at", "is", null)
+    .limit(1000);
+  for (const row of importedDue || []) {
+    await sb.from("shifts").update({ next_charge_at: null }).eq("id", row.id);
+    skipped++;
+  }
+
   for (const row of due || []) {
+    if (String(row.source || "") !== "bot") {
+      await sb.from("shifts").update({ next_charge_at: null }).eq("id", row.id);
+      skipped++;
+      continue;
+    }
     const price = Number(row.price);
     if (!(price > 0)) {
       skipped++;
       continue;
     }
     const count = Number(row.charge_count || 0);
-    if (count >= MIN_DAYS) {
-      await sb.from("shifts").update({ next_charge_at: null }).eq("id", row.id);
-      skipped++;
-      continue;
-    }
 
     const { data: d0 } = await sb.from("drivers").select("*").eq("id", row.driver_id).maybeSingle();
     if (!d0) {
@@ -5930,14 +6065,14 @@ async function processShiftBilling(p: Park): Promise<{ charged: number; ended: n
       }
       await chargeDriver(
         p, d, price,
-        `Смена Маша Босс (ежедневно), день ${dayNum}/${MIN_DAYS}, ${fmt(nowIso)}`,
+        `Смена Маша Босс (ежедневно), день ${dayNum}, ${fmt(nowIso)}`,
         idem,
       );
     } catch (e) {
       console.error("shift billing charge:", row.id, e);
       await endShift(
         "ошибка списания",
-        `🕐 Смена отключена: не удалось списать ${money(price)} (день ${dayNum}/${MIN_DAYS}). ` +
+        `🕐 Смена отключена: не удалось списать ${money(price)} (день ${dayNum}). ` +
           `Условия: <b>${SHIFT_OFF_PARK_PERCENT}%</b>. Обратитесь к диспетчеру.`,
       );
       try {
@@ -5949,7 +6084,7 @@ async function processShiftBilling(p: Park): Promise<{ charged: number; ended: n
     }
 
     const newCount = count + 1;
-    const next = newCount < MIN_DAYS ? nextMoscowMidnight(now).toISOString() : null;
+    const next = nextMoscowMidnight(now).toISOString();
     await sb.from("shifts").update({
       charge_count: newCount,
       last_charged_at: nowIso,
@@ -5961,10 +6096,14 @@ async function processShiftBilling(p: Park): Promise<{ charged: number; ended: n
     const tgId = row.telegram_id ? Number(row.telegram_id) : null;
     if (tgId) {
       try {
+        const canEnd = newCount >= MIN_DAYS
+          ? "\n✅ Смену можно отключить в кабинете."
+          : "";
         await send(
           tgId,
-          `💳 Списание смены: <b>${money(price)}</b> (день ${newCount}/${MIN_DAYS}).` +
-            (next ? `\nСледующее: ${fmt(next)} (00:00 МСК).` : "\nЕжедневные списания за 6 дней завершены."),
+          `💳 Списание смены: <b>${money(price)}</b> (день ${newCount}).` +
+            `\nСледующее: ${fmt(next)} (00:00 МСК).` +
+            canEnd,
         );
       } catch (e) {
         console.error("shift billing receipt:", row.id, e);
@@ -6301,6 +6440,72 @@ Deno.serve(async (req) => {
     }
   }
 
+  // Live probe: webhook + askPhone reply_markup (+ optional send to chat_id).
+  if (task === "staff_login_probe") {
+    try {
+      await ensureBotSettings();
+    } catch {
+      return new Response("not configured", { status: 500 });
+    }
+    const secret = req.headers.get("x-mb-secret") || "";
+    if (!taskSecretOk(secret) && !serviceRoleOk(req) && !(await dbBillingSecretOk(secret))) {
+      return new Response("forbidden", { status: 403 });
+    }
+    try {
+      const me = await tg("getMe", {});
+      const wh = await tg("getWebhookInfo", {});
+      const staffPhones = ["+79627049891", "+79932212131"];
+      const staffRows: unknown[] = [];
+      for (const phone of staffPhones) {
+        // Read-only lookup — do NOT call mb_bot_staff(0, phone): TG id 0 would stick on the row.
+        const key = phone.replace(/\D/g, "").slice(-10);
+        const { data: row } = await sb.from("mb_staff").select(
+          "id, role, phone, phone_key, telegram_id, active, note, referral_code",
+        ).eq("phone_key", key).eq("active", true).maybeSingle();
+        staffRows.push({ phone, by_phone: row });
+      }
+      const askPhoneText =
+        "Сотрудникам из whitelist: нажмите <b>«📱 Отправить номер телефона»</b> внизу.\n" +
+        "Telegram передаст номер этого аккаунта (не текст). Кабинет откроется сразу, дальше хватит /start.";
+      const payload: Record<string, unknown> = {
+        ok: true,
+        version_hint: "staff_login_probe",
+        me: me?.result ?? me,
+        webhook: wh?.result ?? wh,
+        phone_kb: PHONE_KB,
+        ask_phone_text: askPhoneText,
+        request_contact: true,
+        staff_rows: staffRows,
+      };
+      const chatId = Number(url.searchParams.get("chat_id") || "");
+      if (Number.isFinite(chatId) && chatId > 0) {
+        const sent1 = await send(
+          chatId,
+          "👋 <b>Бот парка «Маша Босс»</b>\n\n(probe) Нажмите кнопку контакта ниже.",
+          { inline_keyboard: pathChoiceText("Водитель")[1] },
+        );
+        const sent2 = await send(chatId, askPhoneText, PHONE_KB);
+        payload.sent = {
+          chat_id: chatId,
+          first: sent1,
+          second: sent2,
+          second_reply_markup: PHONE_KB,
+        };
+      }
+      return new Response(JSON.stringify(payload), {
+        headers: { "Content-Type": "application/json" },
+      });
+    } catch (e) {
+      return new Response(JSON.stringify({
+        ok: false,
+        error: String(e?.message || e).slice(0, 400),
+      }), {
+        status: 500,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+  }
+
   // Внутренние задачи (cron / ручной вызов).
   if (
     task === "vpn_billing" || task === "shift_report" || task === "shift_billing" ||
@@ -6316,8 +6521,7 @@ Deno.serve(async (req) => {
       return new Response("not configured", { status: 500 });
     }
     const secret = req.headers.get("x-mb-secret") || "";
-    // Cron шлёт mashaboss_billing_secret из private.settings. В env функции его нет,
-    // поэтому taskSecretOk один давал 403 и ночные смены не обновлялись.
+    // Cron шлёт mashaboss_billing_secret из private.settings. В env функции его нет.
     const allowed = taskSecretOk(secret) || await dbBillingSecretOk(secret);
     if (!allowed) return new Response("forbidden", { status: 403 });
     try {
@@ -6365,6 +6569,23 @@ Deno.serve(async (req) => {
           if (runtime?.waitUntil) runtime.waitUntil(promise);
           else void promise.catch((e) => console.error("shift68 continue:", String(e).slice(0, 120)));
         }
+        return new Response(JSON.stringify(result), {
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (task === "import_active_shifts") {
+        const p = await park();
+        if (!p) return new Response("no park", { status: 500 });
+        const dryRun = url.searchParams.get("dry_run") !== "0";
+        // sync=1 — точечно обновить work_rule_id/% (медленно на всём парке).
+        if (url.searchParams.get("sync") === "1") {
+          try {
+            await syncDriverWorkRulesFromFleet(p);
+          } catch (e) {
+            console.error("import pre-sync work rules:", e);
+          }
+        }
+        const result = await processImportActiveShifts(p, dryRun);
         return new Response(JSON.stringify(result), {
           headers: { "Content-Type": "application/json" },
         });
@@ -6419,27 +6640,7 @@ Deno.serve(async (req) => {
             results.push({ message_id: row.id, ok: false });
           }
         }
-        return new Response(JSON.stringify({
-          ok: true,
-          park: "mashaboss",
-          scanned: stale.length,
-          results,
-        }), { headers: { "Content-Type": "application/json" } });
-      }
-      if (task === "import_active_shifts") {
-        const p = await park();
-        if (!p) return new Response("no park", { status: 500 });
-        const dryRun = url.searchParams.get("dry_run") !== "0";
-        // sync=1 — точечно обновить work_rule_id/% (медленно на всём парке).
-        if (url.searchParams.get("sync") === "1") {
-          try {
-            await syncDriverWorkRulesFromFleet(p);
-          } catch (e) {
-            console.error("import pre-sync work rules:", e);
-          }
-        }
-        const result = await processImportActiveShifts(p, dryRun);
-        return new Response(JSON.stringify(result), {
+        return new Response(JSON.stringify({ ok: true, park: "mashaboss", count: results.length, results }), {
           headers: { "Content-Type": "application/json" },
         });
       }

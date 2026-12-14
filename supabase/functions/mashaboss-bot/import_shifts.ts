@@ -645,6 +645,8 @@ export async function importActiveFleetShifts(deps: ImportDeps): Promise<ImportR
     }
 
     const billing = shiftBillingFromStart(inferred.started_at, now, helpers);
+    // Импорт/диспетчер: кабинет видит дни/min_end, но cron бота НЕ ставит в очередь.
+    // source=bot + next_charge_at — только после «Включить смену» в Telegram.
     const sample: ImportSample = {
       driver_id: d.id,
       name,
@@ -654,9 +656,9 @@ export async function importActiveFleetShifts(deps: ImportDeps): Promise<ImportR
       min_end_at: billing.min_end_at,
       price,
       charge_count: billing.charge_count,
-      next_charge_at: billing.next_charge_at,
+      next_charge_at: null,
       bucket: "create",
-      note: priceNote,
+      note: `${priceNote}; source=import (dispatcher; no bot midnight bill)`,
     };
     counts.create++;
     pushSample(sample);
@@ -672,7 +674,8 @@ export async function importActiveFleetShifts(deps: ImportDeps): Promise<ImportR
       min_end_at: billing.min_end_at,
       charge_count: billing.charge_count,
       last_charged_at: billing.last_charged_at,
-      next_charge_at: billing.next_charge_at,
+      next_charge_at: null,
+      source: "import",
       telegram_id: tgByDriver.get(d.id) ?? null,
       ended_reason: null,
       error: null,
@@ -769,7 +772,7 @@ export function formatImportReport(r: ImportResult): string {
           (s.price != null ? ` · ${Math.round(s.price)} ₽` : "") +
           ` · с ${start}` +
           (s.min_end_at ? ` · до ${end}` : "") +
-          (s.charge_count != null ? ` · ${s.charge_count}/6` : ""),
+          (s.charge_count != null ? ` · ${s.charge_count} дн.` : ""),
       );
     }
   }
