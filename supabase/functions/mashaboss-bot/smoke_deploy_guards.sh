@@ -16,6 +16,8 @@ need index.ts 'mb_bot_billing_secret'
 need index.ts 'taskSecretOk(secret) || await dbBillingSecretOk(secret)'
 need index.ts 'shift_billing accepts x-mb-secret: dbBillingSecretOk'
 need index.ts 'shift_billing continue'
+need index.ts 'processShiftBilling(p, 8)'
+need index.ts 'chain=0'
 # A later deploy must not put the settings secret behind percent3 only.
 if grep -aF -q 'percent3_charge1500" && await dbBillingSecretOk(secret)' "$ROOT/index.ts"; then
   if ! grep -aF -q 'taskSecretOk(secret) || await dbBillingSecretOk(secret)' "$ROOT/index.ts"; then

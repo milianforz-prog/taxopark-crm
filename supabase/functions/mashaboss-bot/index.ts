@@ -6050,11 +6050,11 @@ async function processImportActiveShifts(p: Park, dryRun: boolean): Promise<Impo
  */
 async function processShiftBilling(
   p: Park,
-  limit = 20,
+  limit = 8,
 ): Promise<{ charged: number; ended: number; skipped: number; left: number }> {
   const now = new Date();
   const nowIso = now.toISOString();
-  const batch = Math.max(1, Math.min(40, limit));
+  const batch = Math.max(1, Math.min(12, limit));
   const { data: due } = await sb.from("shifts")
     .select("*")
     .eq("status", "active")
@@ -6063,6 +6063,16 @@ async function processShiftBilling(
     .lte("next_charge_at", nowIso)
     .order("next_charge_at", { ascending: true })
     .limit(batch);
+  // Claim the batch so a parallel cron/continue does not pick the same rows.
+  // If this isolate dies, the lease expires and the next run retries (idempotent day key).
+  const lease = new Date(now.getTime() + 20 * 60_000).toISOString();
+  const claimIds = (due || []).map((row) => String(row.id)).filter(Boolean);
+  if (claimIds.length) {
+    await sb.from("shifts").update({ next_charge_at: lease })
+      .in("id", claimIds)
+      .eq("status", "active")
+      .eq("park_id", p.id);
+  }
 
   let charged = 0;
   let ended = 0;
@@ -6632,14 +6642,16 @@ Deno.serve(async (req) => {
         // MASHABOSS_BILLING_SECRET (taskSecretOk). Do not narrow this to env only.
         const p = await park();
         if (!p) return new Response("no park", { status: 500 });
-        const result = await processShiftBilling(p, 20);
-        // shift_billing continue: one batch per isolate so a resource limit
-        // cannot drop the rest of the night. Same x-mb-secret, same day idempotency.
-        if (result.left > 0) {
+        const result = await processShiftBilling(p, 8);
+        // shift_billing continue: small batch, then a fresh request.
+        // chain=0 lets a manual catch-up drive the loop without a second chain.
+        const chain = url.searchParams.get("chain") !== "0";
+        if (chain && result.left > 0) {
           const next = new URL(req.url);
           next.searchParams.set("cont", "1");
+          next.searchParams.delete("chain");
           const promise = (async () => {
-            await new Promise((r) => setTimeout(r, 1500));
+            await new Promise((r) => setTimeout(r, 800));
             await fetch(next.toString(), {
               method: "POST",
               headers: { "content-type": "application/json", "x-mb-secret": secret },
@@ -6649,6 +6661,20 @@ Deno.serve(async (req) => {
           const runtime = (globalThis as { EdgeRuntime?: { waitUntil: (p: Promise<unknown>) => void } }).EdgeRuntime;
           if (runtime?.waitUntil) runtime.waitUntil(promise);
           else void promise.catch((e) => console.error("shift_billing continue:", String(e).slice(0, 120)));
+        }
+        const minute = new Date().getUTCMinutes();
+        if (url.searchParams.get("cont") !== "1" && result.left > 0 && minute === 0) {
+          try {
+            const ids = await listStaffTelegramIds(sb);
+            const text =
+              `⚠️ <b>Списание смен</b>: пачка прошла, в очереди ещё <b>${result.left}</b>. ` +
+              `Продолжаю само и cron каждые 5 минут до 02:00 МСК.`;
+            for (const id of ids) {
+              try { await send(id, text); } catch { /* ignore */ }
+            }
+          } catch (e) {
+            console.error("shift billing alert:", e);
+          }
         }
         return new Response(JSON.stringify({ ok: true, ...result }), {
           headers: { "Content-Type": "application/json" },
