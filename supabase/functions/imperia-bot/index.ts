@@ -450,9 +450,9 @@ function driverKb(isStaffMember: boolean) {
 }
 /** Контакт TG — только для whitelist сотрудников / «Мой налог», не для Яндекс Про. */
 const PHONE_KB = {
-  keyboard: [[{ text: "📱 Отправить номер телефона", request_contact: true }]],
+  keyboard: [[{ text: "📱 Поделиться номером", request_contact: true }]],
   resize_keyboard: true,
-  one_time_keyboard: true,
+  is_persistent: true,
 };
 
 function otpResendKb(purpose: OtpPurpose): { inline_keyboard: Btn[][] } {
@@ -2557,8 +2557,9 @@ async function processVpnBilling(p: Park) {
 async function askPhone(chat: number) {
   await send(chat,
     "👋 <b>Бот парка «Империя»</b>\n\n" +
-    "Выберите режим. Сотрудникам из whitelist достаточно /start (или отправить контакт).",
-    { remove_keyboard: true });
+    "Сотрудник: нажмите <b>📱 Поделиться номером</b> — если номер в списке, откроется кабинет.\n" +
+    "Водитель: выберите режим кнопками ниже.",
+    PHONE_KB);
   const [text, kb] = pathChoiceText("Водитель");
   await send(chat, text, { inline_keyboard: kb });
 }
@@ -3104,7 +3105,7 @@ async function onMessage(msg: any) {
 
   if (msg.contact) {
     if (msg.contact.user_id !== tgId) {
-      await send(chat, "⛔ Отправьте <b>свой</b> номер кнопкой «📱 Отправить номер телефона».", PHONE_KB);
+      await send(chat, "⛔ Отправьте <b>свой</b> номер кнопкой «📱 Поделиться номером».", PHONE_KB);
       return;
     }
     const phone = String(msg.contact.phone_number || "");
