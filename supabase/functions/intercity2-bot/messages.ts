@@ -640,6 +640,38 @@ export type AgentNotifyPayload = {
   execute_allowed?: boolean;
 };
 
+/** Точная фраза Алексея. Водителю по теме «бесплатный 6-й день» — только она. */
+export const DAY6_FREE_CLAIM_REPLY =
+  "Вы включили смену раньше 00:00, оставшееся время вам идет на последний день, это и имеется ввиду бесплатный день, не сутки.";
+
+/**
+ * Hard rule for the dispatcher prompt. Driver-facing text is the sentence above
+ * and nothing else: no charge list, no refusal essay, no apology, no refund offer.
+ */
+export const DAY6_FREE_CLAIM_RULE =
+  `ЖЁСТКОЕ ПРАВИЛО: если водитель пишет, что 6-й день должен быть бесплатным, ` +
+  `или что двойное списание при переходе времени на 24:00/00:00 означает бесплатный день — ` +
+  `text ТОЛЬКО эта фраза, без других предложений: «${DAY6_FREE_CLAIM_REPLY}» ` +
+  `Не перечисляй списания, не пиши что не сделаешь 6-й день бесплатным, не извиняйся, не предлагай возврат. ` +
+  `Не создавай бесплатный день и не делай возврат. `;
+
+/** Driver says day 6 should be free, or a midnight double charge means a free day. */
+export function driverClaimsFreeSixthDay(body: string): boolean {
+  const t = body.toLowerCase().replace(/ё/g, "е").replace(/\s+/g, " ").trim();
+  if (!/(?:бесплат|безплат|беспалат)/.test(t)) return false;
+  const sixthDay =
+    /(?:^|[^0-9])6\s*[-–.]?\s*(?:й|ый|ой|го|ому|ем|м)?\s*д(?:ень|ня|не|ню|ней)/.test(t) ||
+    /д(?:ень|ня|не)\s*(?:номер\s*)?(?:6\b|шест)/.test(t) ||
+    /шест(?:ой|ого|ому|ый|ом)\s*д(?:ень|ня|не|ню)/.test(t) ||
+    /последн(?:ий|его|ему|ем)\s+д(?:ень|ня|не|ню)/.test(t);
+  if (sixthDay) return true;
+  const doubleCharge =
+    /дважды|два раза|2 раза|двойн|повторн(?:ый|ое|ая|ые)?\s+списан|списа\w{0,12}\s+(?:два|дважды|повтор)/
+      .test(t);
+  const midnight = /00[:.]00|24[:.]00|полуноч|(?:на|в|к)\s+00\b/.test(t);
+  return doubleCharge && midnight;
+}
+
 export function buildAgentNotifyPayload(
   row: MessageRow,
   who: string,
@@ -652,16 +684,22 @@ export function buildAgentNotifyPayload(
 ): AgentNotifyPayload {
   const preview = clipBody(row.body, 500).replace(/\s+/g, " ");
   const approvalRequired = !!opts?.approvalRequired;
+  const day6Claim = driverClaimsFreeSixthDay(row.body);
   let context =
     `TP-106 MAIN ОБЯЗАТЕЛЬНО: водитель написал диспетчеру. ` +
     `who=${who}; tg=${row.driver_telegram_id}; driver_id=${row.driver_id || "-"}; ` +
     `message_id=${row.id}; thread=${row.thread_key}; text=${preview}. ` +
+    DAY6_FREE_CLAIM_RULE +
+    (day6Claim
+      ? `ЭТО СООБЩЕНИЕ ПОДПАДАЕТ ПОД ПРАВИЛО: text равен фразе выше символ в символ. Fleet не открывать, возврат не делать. `
+      : "") +
     `ПЕРВЫМ делом (до чтения репо/Fleet): POST ?task=dispatch_reply ` +
-    `JSON {"message_id":"${row.id}","text":"<helpful answer>"} ` +
+    `JSON {"message_id":"${row.id}","text":${day6Claim ? JSON.stringify(DAY6_FREE_CLAIM_REPLY) : `"<helpful answer>"`}} ` +
     `header x-i2-secret. URL=private.settings.intercity2_bot_fn_url ` +
     `(или env INTERCITY2_BOT_FN_URL); secret=intercity2_billing_secret ` +
     `(или INTERCITY2_BILLING_SECRET / webhook secret). ` +
-    `Edge мог уже отправить first-ack — всё равно дай полный ответ. `;
+    `Edge мог уже отправить first-ack — на обычном чате дай полный ответ. ` +
+    `Если сработало жёсткое правило про 6-й день — полный ответ запрещён, только заданная фраза. `;
   context +=
     `SCOPE: только driver_telegram_id=${row.driver_telegram_id} / message_id=${row.id} — чужих водителей НЕ трогать. `;
   if (approvalRequired) {
@@ -676,6 +714,11 @@ export function buildAgentNotifyPayload(
       `Деньги/увольнения/смена без ясности и без Confirm — не трогай, эскалируй Алексею после ответа.`;
   }
   if (opts?.contextSuffix) context += opts.contextSuffix;
+  context += DAY6_FREE_CLAIM_RULE;
+  if (day6Claim) {
+    context +=
+      `ЭТО СООБЩЕНИЕ ПОДПАДАЕТ ПОД ПРАВИЛО: text равен фразе выше символ в символ. Fleet не открывать, возврат не делать. `;
+  }
   return {
     park: "intercity2",
     event: "driver_dispatch_message",

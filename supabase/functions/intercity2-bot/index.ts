@@ -96,8 +96,10 @@ import {
   clipBody,
   composePromptDriver,
   composePromptStaff,
+  DAY6_FREE_CLAIM_REPLY,
   dispatchPhotoBody,
   DISPATCH_FIRST_ACK_TEXT,
+  driverClaimsFreeSixthDay,
   getMessage,
   inboxItemWithWho,
   insertMessage,
@@ -6944,6 +6946,25 @@ async function processDispatchReply(
     console.error("dispatch_reply approval gate:", e);
   }
 
+  // Free 6th-day claim: driver gets Alexey's sentence only, whatever the agent drafted.
+  let rewrittenForDay6Reply = false;
+  try {
+    let claimBody = prev.direction === "in" ? (prev.body || "") : "";
+    if (!driverClaimsFreeSixthDay(claimBody)) {
+      const anchorId = replyAnchorMessageId(prev);
+      if (anchorId && anchorId !== prev.id) {
+        const anchor = await getMessage(sb, anchorId);
+        if (anchor?.direction === "in") claimBody = anchor.body || "";
+      }
+    }
+    if (driverClaimsFreeSixthDay(claimBody)) {
+      text = DAY6_FREE_CLAIM_REPLY;
+      rewrittenForDay6Reply = true;
+    }
+  } catch (e) {
+    console.error("dispatch_reply day6 wording:", e);
+  }
+
   const replyToId = prev.direction === "in" ? prev.id : (prev.reply_to_id || prev.id);
   let replyTgMsg: number | undefined;
   if (prev.direction === "in" && prev.driver_tg_message_id) {
@@ -6985,6 +7006,7 @@ async function processDispatchReply(
     driver_telegram_id: targetTg,
     marked_answered: marked,
     rewritten_for_approval_gate: rewrittenForApprovalGate || undefined,
+    rewritten_for_day6_reply: rewrittenForDay6Reply || undefined,
     approval: approvalGate || undefined,
     execute_allowed: approvalGate
       ? approvalGate.status === "confirmed"
