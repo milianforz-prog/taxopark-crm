@@ -282,6 +282,15 @@ mustInclude("index.ts", index, [
 if (index.includes('.lt("charge_count", MIN_DAYS)')) {
   throw new Error("index.ts: night billing must not stop at charge_count < MIN_DAYS");
 }
+if (index.includes("23 * 60 + 30") || index.includes("23:30")) {
+  throw new Error("index.ts: shifts must become due at 23:58, not 23:30");
+}
+if (!index.includes("SHIFT_BILLING_OPEN_MIN = 23 * 60 + 58")) {
+  throw new Error("index.ts: night window must open at 23:58");
+}
+if (staff.includes("23:30")) {
+  throw new Error("staff.ts: shift copy must say 23:58, not 23:30");
+}
 
 console.log(
   "OK intercity2-bot deploy guards: TP-80 parkWide + TP-93 address + TP-94 messaging + TP-102 agent inbox + TP-106 first-ack + TP-107 staff outbound thread + TP-108 staff approvals + TP-109 approval gate + TP-113 staff driver card shift/% + TP-114 staff car class/tariff + TP-120 pricing typo/amount gate + TP-136 cash/payment approval + cashless restore + night billing continuation present",

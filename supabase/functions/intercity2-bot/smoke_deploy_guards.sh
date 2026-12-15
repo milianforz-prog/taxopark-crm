@@ -197,6 +197,14 @@ need index.ts \
 if grep -Fq '.lt("charge_count", MIN_DAYS)' "$DIR/index.ts"; then
   fail "index.ts: night billing must not stop at charge_count < MIN_DAYS"
 fi
+if grep -Fq '23 * 60 + 30' "$DIR/index.ts" || grep -Fq '23:30' "$DIR/index.ts"; then
+  fail "index.ts: shifts must become due at 23:58, not 23:30"
+fi
+grep -Fq 'SHIFT_BILLING_OPEN_MIN = 23 * 60 + 58' "$DIR/index.ts" \
+  || fail "index.ts: night window must open at 23:58"
+if grep -Fq '23:30' "$DIR/staff.ts"; then
+  fail "staff.ts: shift copy must say 23:58, not 23:30"
+fi
 if grep -Fq '.limit(100)' "$DIR/index.ts" && grep -Fq 'async function processShiftBilling' "$DIR/index.ts"; then
   # .limit(100) may exist outside billing; fail only if billing itself selects 100.
   if awk '/async function processShiftBilling/,/async function processShiftBillingRun/' "$DIR/index.ts" | grep -Fq '.limit(100)'; then
