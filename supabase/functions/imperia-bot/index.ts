@@ -1170,7 +1170,6 @@ async function shiftConfirmScreen(
   const city = parseCityCode(d.city);
   const shiftPct = parkPercentForCity(city);
   const cityLabel = CITY_LABEL[city];
-  const until = new Date(Date.now() + MIN_DAYS * 86400_000).toISOString();
   const after = d.balance - offer.price;
   const floorHint = after < 0
     ? `\n📉 Допустимый минус на смене: до <b>${money(SHIFT_BALANCE_FLOOR)}</b>`
@@ -1180,12 +1179,12 @@ async function shiftConfirmScreen(
     `🚗 ${esc(carLabel(car))}\n` +
     `🏷 Класс: <b>${esc(offer.label)}</b>\n` +
     `🏙 Город: <b>${esc(cityLabel)}</b>\n` +
-    `💳 Сегодня к оплате: <b>${money(offer.price)}</b> (1 из ${MIN_DAYS})\n` +
-    `📅 Далее: каждый день в <b>23:58 МСК</b> ещё ${MIN_DAYS - 1} дней — цена смены\n` +
+    `💳 Сегодня к оплате: <b>${money(offer.price)}</b> (день 1)\n` +
+    `📅 Далее: каждый день в <b>23:58 МСК</b>, пока смена включена\n` +
     `💰 Баланс: ${money(d.balance)} → ${money(after)}\n` +
     `📊 Условия: <b>${shiftPct}%</b> на время смены` +
     floorHint + `\n` +
-    `🔒 Отключить не раньше чем через <b>${MIN_DAYS} дней</b> — с ${fmt(until)}.`;
+    `Отключить смену можно в любой день. Уже списанный день не возвращается.`;
   return [text, [
     [btn("✅ Оплатить и включить", "Y"), btn("❌ Отмена", "R")],
     [btn("🏙 Сменить город", "B")],
@@ -1280,20 +1279,16 @@ async function cabinet(p: Park, d: Driver, _link: Link): Promise<[string, Btn[][
 
   if (shift) {
     // День смены = число списаний (1 при включении, далее cron 23:58 МСК), не «полные сутки».
-    const charged = Math.min(MIN_DAYS, Math.max(0, shift.charge_count || 0));
+    const charged = Math.max(0, shift.charge_count || 0);
     lines.push(`🕐 <b>Смена активна</b> · ${money(shift.price)}/день`);
     lines.push(
-      `📅 С ${fmt(shift.started_at)} · оплачено <b>${charged}/${MIN_DAYS}</b>` +
+      `📅 С ${fmt(shift.started_at)} · оплачено <b>${charged}</b> дн.` +
         (charged > 0 ? ` (день ${charged})` : ""),
     );
-    if (shift.next_charge_at && charged < MIN_DAYS) {
+    if (shift.next_charge_at) {
       lines.push(`💳 Следующее списание: <b>${fmt(shift.next_charge_at)}</b> (23:58 МСК)`);
-    } else if (charged >= MIN_DAYS) {
-      lines.push("✅ Ежедневные списания за 6 дней завершены");
     }
-    lines.push(Date.now() >= Date.parse(shift.min_end_at)
-      ? "✅ Смену можно отключить"
-      : `🔒 Отключить можно с <b>${fmt(shift.min_end_at)}</b>`);
+    lines.push("Смена списывается каждый день, пока вы её не отключите.");
     kb.push([btn("⛔ Отключить смену", "X")]);
   } else {
     lines.push("🕐 Смена не подключена");
@@ -5066,11 +5061,9 @@ async function onCallback(cq: any) {
     const shift = await activeShift(d.id);
     if (!shift) {
       await answer(cq.id, "Смена не подключена");
-    } else if (Date.now() < Date.parse(shift.min_end_at)) {
-      return answer(cq.id, `🔒 Отключить можно с ${fmt(shift.min_end_at)}`, true);
     } else {
       await answer(cq.id);
-      return edit(chat, msgId, "⛔ <b>Отключить смену?</b>\n\nДеньги за смену не возвращаются.",
+      return edit(chat, msgId, "⛔ <b>Отключить смену?</b>\n\nДеньги за уже списанный день не возвращаются. Дальше списаний не будет.",
         [[btn("✅ Отключить", "XY"), btn("❌ Отмена", "R")]]);
     }
     const [text, kb] = await cabinet(p, d, link);
@@ -5079,9 +5072,6 @@ async function onCallback(cq: any) {
 
   if (data === "XY") {
     const shift = await activeShift(d.id);
-    if (shift && Date.now() < Date.parse(shift.min_end_at)) {
-      return answer(cq.id, `🔒 Отключить можно с ${fmt(shift.min_end_at)}`, true);
-    }
     if (shift) {
       await sb.from("shifts").update({
         status: "ended",
@@ -5532,7 +5522,8 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
   const carName = carMeta ? carLabel(carMeta) : String(dialog.payload.car_label || "");
   return edit(chat, msgId,
     `✅ <b>Смена включена</b> (${esc(label)}${carName ? ` · ${esc(carName)}` : ""}).\n` +
-    `Списано сегодня ${money(price)}; дальше — ежедневно в 23:58 МСК до ${MIN_DAYS} дней.\n` +
+    `Списано сегодня ${money(price)}; дальше — ежедневно в 23:58 МСК, пока смена включена.\n` +
+    `Отключить можно в любой день.\n` +
     `Условия работы: <b>${esc(workPctNote)}</b>.\n\n` + text,
     kb);
 }
@@ -5639,7 +5630,7 @@ async function processImportActiveShifts(p: Park, dryRun: boolean): Promise<Impo
   });
 }
 
-/** Ежедневные списания смен (cron 23:58 МСК): до 6 списаний с started_at. */
+/** Ежедневные списания смен (cron 23:58 МСК), пока смена active. На 6-м дне не останавливаем. */
 async function processShiftBilling(p: Park): Promise<{ charged: number; ended: number; skipped: number }> {
   const now = new Date();
   const nowIso = now.toISOString();
@@ -5648,7 +5639,6 @@ async function processShiftBilling(p: Park): Promise<{ charged: number; ended: n
     .eq("status", "active")
     .eq("park_id", p.id)
     .lte("next_charge_at", nowIso)
-    .lt("charge_count", MIN_DAYS)
     .limit(100);
 
   let charged = 0;
@@ -5662,11 +5652,6 @@ async function processShiftBilling(p: Park): Promise<{ charged: number; ended: n
       continue;
     }
     const count = Number(row.charge_count || 0);
-    if (count >= MIN_DAYS) {
-      await sb.from("shifts").update({ next_charge_at: null }).eq("id", row.id);
-      skipped++;
-      continue;
-    }
 
     const { data: d0 } = await sb.from("drivers").select("*").eq("id", row.driver_id).maybeSingle();
     if (!d0) {
@@ -5719,14 +5704,14 @@ async function processShiftBilling(p: Park): Promise<{ charged: number; ended: n
       }
       await chargeDriver(
         p, d, price,
-        `Смена «Империя» (ежедневно), день ${dayNum}/${MIN_DAYS}, ${fmt(nowIso)}`,
+        `Смена «Империя» (ежедневно), день ${dayNum}, ${fmt(nowIso)}`,
         idem,
       );
     } catch (e) {
       console.error("shift billing charge:", row.id, e);
       await endShift(
         "ошибка списания",
-        `🕐 Смена отключена: не удалось списать ${money(price)} (день ${dayNum}/${MIN_DAYS}). ` +
+        `🕐 Смена отключена: не удалось списать ${money(price)} (день ${dayNum}). ` +
           `Условия: <b>${SHIFT_OFF_PARK_PERCENT}%</b>. Обратитесь к диспетчеру.`,
       );
       try {
@@ -5738,7 +5723,7 @@ async function processShiftBilling(p: Park): Promise<{ charged: number; ended: n
     }
 
     const newCount = count + 1;
-    const next = newCount < MIN_DAYS ? nextShiftChargeAt(now).toISOString() : null;
+    const next = nextShiftChargeAt(now).toISOString();
     await sb.from("shifts").update({
       charge_count: newCount,
       last_charged_at: nowIso,
@@ -5752,8 +5737,9 @@ async function processShiftBilling(p: Park): Promise<{ charged: number; ended: n
       try {
         await send(
           tgId,
-          `💳 Списание смены: <b>${money(price)}</b> (день ${newCount}/${MIN_DAYS}).` +
-            (next ? `\nСледующее: ${fmt(next)} (23:58 МСК).` : "\nЕжедневные списания за 6 дней завершены."),
+          `💳 Списание смены: <b>${money(price)}</b> (день ${newCount}).\n` +
+            `Следующее: ${fmt(next)} (23:58 МСК).\n` +
+            `Смена списывается каждый день, пока вы её не отключите.`,
         );
       } catch (e) {
         console.error("shift billing receipt:", row.id, e);

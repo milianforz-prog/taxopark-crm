@@ -758,10 +758,10 @@ export async function staffDriverCard(
   const charged = Math.max(0, Number(shift?.charge_count || 0));
   const shiftLine = !shift
     ? "Смена бота: <b>выкл</b>"
-    : `Смена бота: <b>вкл</b> · ${Number(shift.price)} ₽/день · оплачено ${charged}/${SHIFT_CARD_MIN_DAYS}` +
+    : `Смена бота: <b>вкл</b> · ${Number(shift.price)} ₽/день · оплачено ${charged}` +
       (shift.source ? ` · ${esc(String(shift.source))}` : "") +
       ` · с ${staffWhen(shift.started_at)}` +
-      (shift.next_charge_at ? ` · след. ${staffWhen(shift.next_charge_at)}` : " · след. нет (лимит 6 дней)");
+      (shift.next_charge_at ? ` · след. ${staffWhen(shift.next_charge_at)}` : " · след. не задано");
   const contractStatus = contract?.status ? String(contract.status) : "";
   const contractLine = contractStatus
     ? `Договор: <b>${esc(CONTRACT_STATUS_LABEL[contractStatus] || contractStatus)}</b>`
@@ -789,8 +789,7 @@ export async function staffDriverCard(
 
   const kb: Btn[][] = [];
   if (shift) {
-    const early = charged < SHIFT_CARD_MIN_DAYS;
-    kb.push([btn(early ? "⛔ Снять смену (force)" : "⛔ Выключить смену", `SDE|${driverId}`)]);
+    kb.push([btn("⛔ Выключить смену", `SDE|${driverId}`)]);
   } else {
     kb.push([btn("🛒 Включить смену", `SDON|${driverId}`)]);
   }
@@ -831,17 +830,16 @@ export async function staffDriverEndShiftConfirm(
     return ["Активной смены нет.", [[btn("⬅️ К карточке", `SDI|${driverId}`)]]];
   }
   const charged = Math.max(0, Number(shift.charge_count || 0));
-  const early = charged < SHIFT_CARD_MIN_DAYS;
   const text = [
-    early ? "⛔ <b>Снять смену до 6 дней</b>" : "⛔ <b>Выключить смену</b>",
+    "⛔ <b>Выключить смену</b>",
     "",
-    `Оплачено <b>${charged}/${SHIFT_CARD_MIN_DAYS}</b> · ${Number(shift.price)} ₽/день.`,
+    `Оплачено <b>${charged}</b> дн. · ${Number(shift.price)} ₽/день.`,
     "Деньги за уже оплаченные дни не возвращаются.",
+    "Дальше ежедневных списаний не будет.",
     "Процент условий (3/6/8) <b>не меняется</b> — его ставят отдельные кнопки.",
-    early ? "Сотрудник может снять смену раньше 6 дней." : "",
-  ].filter(Boolean).join("\n");
+  ].join("\n");
   return [text, [
-    [btn(early ? "⛔ Снять принудительно" : "⛔ Выключить", `SDEX|${driverId}`)],
+    [btn("⛔ Выключить", `SDEX|${driverId}`)],
     [btn("⬅️ К карточке", `SDI|${driverId}`)],
   ]];
 }
@@ -873,8 +871,8 @@ export async function staffDriverEnableShiftConfirm(
       "🛒 <b>Подтвердить смену</b>",
       "",
       `Класс: <b>${esc(label)}</b>`,
-      `Списать <b>${Math.round(price)} ₽</b> сейчас (день 1 из ${SHIFT_CARD_MIN_DAYS}).`,
-      `Далее каждый день в <b>23:58 МСК</b> до ${SHIFT_CARD_MIN_DAYS} дней. Потолок минуса −8000 ₽.`,
+      `Списать <b>${Math.round(price)} ₽</b> сейчас (день 1).`,
+      `Далее каждый день в <b>23:58 МСК</b>, пока смена включена. Потолок минуса −8000 ₽.`,
       `Условия работы: <b>${pct}%</b> (${esc(cityLabel)}).`,
     ].join("\n"),
     [
