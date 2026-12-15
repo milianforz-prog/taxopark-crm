@@ -96,6 +96,7 @@ import {
   clipBody,
   composePromptDriver,
   composePromptStaff,
+  dispatchPhotoBody,
   DISPATCH_FIRST_ACK_TEXT,
   getMessage,
   inboxItemWithWho,
@@ -2693,6 +2694,128 @@ async function messagePartyLabel(row: {
   return who;
 }
 
+type DispatchMedia = {
+  fileId: string;
+  uniqueId: string | null;
+  mediaType: "photo" | "image_document";
+};
+
+function dispatchMediaFromMessage(msg: any): DispatchMedia | null {
+  if (Array.isArray(msg?.photo) && msg.photo.length) {
+    const best = msg.photo[msg.photo.length - 1];
+    if (best?.file_id) {
+      return {
+        fileId: String(best.file_id),
+        uniqueId: best.file_unique_id ? String(best.file_unique_id) : null,
+        mediaType: "photo",
+      };
+    }
+  }
+  const doc = msg?.document;
+  const mime = String(doc?.mime_type || "").toLowerCase();
+  const name = String(doc?.file_name || "").toLowerCase();
+  const imageDoc = mime.startsWith("image/") || /\.(jpe?g|png|webp|gif)$/i.test(name);
+  if (doc?.file_id && imageDoc) {
+    return {
+      fileId: String(doc.file_id),
+      uniqueId: doc.file_unique_id ? String(doc.file_unique_id) : null,
+      mediaType: "image_document",
+    };
+  }
+  return null;
+}
+
+function unsupportedDispatchMedia(msg: any): boolean {
+  return !!(msg?.video || msg?.voice || msg?.audio || msg?.video_note || msg?.sticker ||
+    msg?.animation || (msg?.document && !dispatchMediaFromMessage(msg)));
+}
+
+const DISPATCH_ALBUM_MS = 20_000;
+
+function dispatchAlbumStillOpen(dialog: { step?: string; payload?: Record<string, unknown> } | null): boolean {
+  const until = Number(dialog?.payload?.album_until || 0);
+  if (!until) return true;
+  return until > Date.now();
+}
+
+async function sendDispatchMediaToChat(
+  chat: number,
+  fileId: string,
+  mediaType: string | null | undefined,
+  caption?: string,
+  markup?: unknown,
+  replyToMessageId?: number,
+) {
+  const asDocument = mediaType === "image_document";
+  const params: Record<string, unknown> = {
+    chat_id: chat,
+    [asDocument ? "document" : "photo"]: fileId,
+  };
+  if (caption) {
+    params.caption = caption.slice(0, 1024);
+    params.parse_mode = "HTML";
+  }
+  if (markup != null) params.reply_markup = markup;
+  if (replyToMessageId != null && Number.isFinite(replyToMessageId)) {
+    params.reply_to_message_id = replyToMessageId;
+    params.allow_sending_without_reply = true;
+  }
+  const sent = await tg(asDocument ? "sendDocument" : "sendPhoto", params);
+  if (!sent?.ok && !asDocument) {
+    const fallback: Record<string, unknown> = { ...params, document: fileId };
+    delete fallback.photo;
+    return tg("sendDocument", fallback);
+  }
+  if (!sent?.ok && asDocument) {
+    const fallback: Record<string, unknown> = { ...params, photo: fileId };
+    delete fallback.document;
+    return tg("sendPhoto", fallback);
+  }
+  return sent;
+}
+
+async function sendPhotoRowsToStaff(
+  chat: number,
+  photos: Array<{
+    direction: string;
+    body: string;
+    media_type?: string | null;
+    telegram_file_id?: string | null;
+  }>,
+) {
+  for (const m of photos) {
+    if (!m.telegram_file_id) continue;
+    const who = m.direction === "in" ? "водителя" : "диспетчера";
+    const caption = `📷 Фото ${who}: ${esc(clipBody(m.body, 180))}`;
+    try {
+      await sendDispatchMediaToChat(chat, String(m.telegram_file_id), m.media_type, caption);
+    } catch (e) {
+      console.error("thread photo:", e);
+    }
+  }
+}
+
+async function sendThreadPhotosToStaff(chat: number, threadKey: string) {
+  const thread = await listThreadMessages(sb, threadKey, 40);
+  await sendPhotoRowsToStaff(chat, thread.filter((m) => m.telegram_file_id).slice(-8));
+}
+
+async function sendDriverPhotosToStaff(chat: number, driverId: string, telegramId?: number | null) {
+  let q = sb.from("i2_messages")
+    .select("direction, body, media_type, telegram_file_id, created_at, driver_id, driver_telegram_id")
+    .not("telegram_file_id", "is", null)
+    .order("created_at", { ascending: false })
+    .limit(8);
+  if (telegramId) q = q.eq("driver_telegram_id", telegramId);
+  else q = q.eq("driver_id", driverId);
+  const { data, error } = await q;
+  if (error) {
+    console.error("driver thread photos:", error.message);
+    return;
+  }
+  await sendPhotoRowsToStaff(chat, [...(data || [])].reverse());
+}
+
 async function notifyStaffDriverMessage(row: {
   id: string;
   thread_key: string;
@@ -2710,6 +2833,9 @@ async function notifyStaffDriverMessage(row: {
   driver_tg_message_id?: number | null;
   staff_notify_tg_message_id?: number | null;
   direction?: "in" | "out";
+  media_type?: string | null;
+  telegram_file_id?: string | null;
+  telegram_file_unique_id?: string | null;
 }) {
   const who = await messagePartyLabel(row);
   // TP-108: important requests → staff Confirm/Reject before money/ops.
@@ -2743,10 +2869,23 @@ async function notifyStaffDriverMessage(row: {
       driverId: row.driver_id,
       applicationId: row.application_id,
     });
+  if (row.telegram_file_id) {
+    kb.unshift([{ text: "📷 Показать фото", callback_data: `SMP|${row.id}` }]);
+  }
   const ids = await listStaffTelegramIds(sb);
   let firstNotifyId: number | null = null;
   for (const id of ids) {
     try {
+      if (row.telegram_file_id) {
+        const photoCaption = `📷 Фото от водителя\n${esc(clipBody(row.body, 900))}`;
+        await sendDispatchMediaToChat(
+          id,
+          row.telegram_file_id,
+          row.media_type,
+          photoCaption,
+          { inline_keyboard: kb },
+        );
+      }
       const res = await send(id, text, { inline_keyboard: kb });
       const mid = Number(res?.result?.message_id);
       if (!firstNotifyId && Number.isFinite(mid)) firstNotifyId = mid;
@@ -2965,6 +3104,8 @@ async function notifyStaffDispatcherReply(
     driver_telegram_id: number;
     driver_id?: string | null;
     application_id?: string | null;
+    media_type?: string | null;
+    telegram_file_id?: string | null;
   },
   opts?: { by?: string | null; skipTelegramId?: number | null },
 ): Promise<void> {
@@ -2979,16 +3120,76 @@ async function notifyStaffDispatcherReply(
     driverId: row.driver_id,
     applicationId: row.application_id,
   });
+  if (row.telegram_file_id) {
+    kb.unshift([{ text: "📷 Показать фото", callback_data: `SMP|${row.id}` }]);
+  }
   const ids = await listStaffTelegramIds(sb);
   const skip = opts?.skipTelegramId != null ? Number(opts.skipTelegramId) : null;
   for (const id of ids) {
     if (skip != null && Number(id) === skip) continue;
     try {
+      if (row.telegram_file_id) {
+        await sendDispatchMediaToChat(
+          id,
+          row.telegram_file_id,
+          row.media_type,
+          `📷 Фото от диспетчера\n${esc(clipBody(row.body, 900))}`,
+          { inline_keyboard: kb },
+        );
+      }
       await send(id, text, { inline_keyboard: kb });
     } catch (e) {
       console.error("notify staff outbound:", id, e);
     }
   }
+}
+
+async function resolveDispatchApplicationId(tgId: number): Promise<string | null> {
+  const { data: app } = await sb.from("i2_park_applications")
+    .select("id")
+    .eq("telegram_id", tgId)
+    .eq("status", "pending")
+    .order("created_at", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  return app?.id ? String(app.id) : null;
+}
+
+async function acceptDriverDispatchPhoto(
+  chat: number,
+  tgId: number,
+  msg: any,
+  linkedDriverId?: string | null,
+) {
+  const media = dispatchMediaFromMessage(msg);
+  if (!media) {
+    await send(chat, "Пришлите фото или текст. Отмена: /cancel.");
+    return;
+  }
+  const body = dispatchPhotoBody(msg?.caption ? String(msg.caption) : "");
+  const applicationId = await resolveDispatchApplicationId(tgId);
+  const thread_key = applicationId
+    ? threadKeyForApplication(applicationId)
+    : threadKeyForDriverTg(tgId);
+  const incomingId = Number(msg?.message_id);
+  const row = await insertMessage(sb, {
+    thread_key,
+    direction: "in",
+    body,
+    driver_telegram_id: tgId,
+    driver_id: linkedDriverId || null,
+    application_id: applicationId,
+    driver_tg_message_id: Number.isFinite(incomingId) ? incomingId : undefined,
+    media_type: media.mediaType,
+    telegram_file_id: media.fileId,
+    telegram_file_unique_id: media.uniqueId,
+  });
+  // Keep compose open briefly so an album (several photos) still reaches the dispatcher.
+  await setDialog(tgId, "dispatch_compose", { album_until: Date.now() + DISPATCH_ALBUM_MS });
+  await notifyStaffDriverMessage(row);
+  await send(chat,
+    "✅ Фото отправлено диспетчеру. Ответ придёт в этот чат.",
+    driverKb(!!(await loadStaff(sb, tgId))));
 }
 
 async function acceptDriverDispatchText(chat: number, tgId: number, raw: string, linkedDriverId?: string | null) {
@@ -3025,6 +3226,99 @@ async function acceptDriverDispatchText(chat: number, tgId: number, raw: string,
   await send(chat,
     "✅ Сообщение отправлено диспетчеру. Ответ придёт в этот чат.",
     driverKb(!!(await loadStaff(sb, tgId))));
+}
+
+async function acceptStaffComposePhoto(
+  chat: number,
+  tgId: number,
+  staff: Staff,
+  payload: Record<string, unknown>,
+  msg: any,
+) {
+  const media = dispatchMediaFromMessage(msg);
+  if (!media) {
+    await send(chat, "Пришлите фото или текст. Отмена: /cancel.");
+    return;
+  }
+  const body = dispatchPhotoBody(msg?.caption ? String(msg.caption) : "");
+  const targetTg = Number(payload.target_tg);
+  if (!Number.isFinite(targetTg) || targetTg <= 0) {
+    await clearDialog(tgId);
+    await send(chat, "❌ Нет telegram_id получателя.");
+    return;
+  }
+  const replyToId = payload.reply_to_id ? String(payload.reply_to_id) : null;
+  let replyTgMsg: number | undefined;
+  let thread_key = payload.thread_key ? String(payload.thread_key) : threadKeyForDriverTg(targetTg);
+  let driverId = payload.driver_id ? String(payload.driver_id) : null;
+  let applicationId = payload.application_id ? String(payload.application_id) : null;
+  if (replyToId) {
+    const prev = await getMessage(sb, replyToId);
+    if (prev) {
+      thread_key = prev.thread_key;
+      driverId = driverId || prev.driver_id;
+      applicationId = applicationId || prev.application_id;
+      if (prev.driver_tg_message_id) replyTgMsg = Number(prev.driver_tg_message_id);
+    }
+  }
+  const row = await insertMessage(sb, {
+    thread_key,
+    direction: "out",
+    body,
+    driver_telegram_id: targetTg,
+    driver_id: driverId,
+    application_id: applicationId,
+    staff_id: staff.id,
+    staff_telegram_id: staff.telegram_id,
+    reply_to_id: replyToId,
+    media_type: media.mediaType,
+    telegram_file_id: media.fileId,
+    telegram_file_unique_id: media.uniqueId,
+  });
+  const captionBody = body === "📷 Фото" ? "📷 Фото" : esc(clipBody(body, 900));
+  const driverCaption = `💬 <b>Сообщение от диспетчера</b>\n\n${captionBody}`;
+  const res = await sendDispatchMediaToChat(
+    targetTg,
+    media.fileId,
+    media.mediaType,
+    driverCaption,
+    undefined,
+    replyTgMsg,
+  );
+  if (body.length > 900) {
+    await send(targetTg, `💬 <b>Сообщение от диспетчера</b>\n\n${esc(body)}`);
+  }
+  const mid = Number(res?.result?.message_id);
+  if (Number.isFinite(mid)) {
+    try { await updateMessageDriverTgId(sb, row.id, mid); } catch { /* ignore */ }
+  }
+  try {
+    await markThreadAnswered(sb, thread_key, `staff:${staff.id}`, replyToId);
+  } catch (e) {
+    console.error("mark answered staff photo reply:", e);
+  }
+  try {
+    await notifyStaffDispatcherReply(row, {
+      by: staff.note || staff.phone || `staff:${staff.id}`,
+      skipTelegramId: tgId,
+    });
+  } catch (e) {
+    console.error("staff outbound photo notify:", e);
+  }
+  await setDialog(tgId, "staff_msg_compose", {
+    ...payload,
+    thread_key,
+    driver_id: driverId,
+    application_id: applicationId,
+    album_until: Date.now() + DISPATCH_ALBUM_MS,
+  });
+  try {
+    const [threadText, threadKb] = await staffMessageCard(sb, row.id);
+    await send(chat, `✅ Фото отправлено водителю.\n\n${threadText}`, { inline_keyboard: threadKb });
+  } catch (e) {
+    console.error("staff photo thread card:", e);
+    await send(chat, "✅ Фото отправлено водителю.");
+  }
 }
 
 async function acceptStaffComposeText(
@@ -3607,7 +3901,16 @@ async function onMessage(msg: any) {
   const linked = await linkedDriver(tgId);
   // staff по TG или по телефону привязанного водителя (owner +996… и т.п.)
   let staff = await loadStaff(sb, tgId, linked?.link.phone || linked?.driver.phone);
-  const dialog = await getDialog(tgId);
+  let dialog = await getDialog(tgId);
+  if (
+    dialog &&
+    (dialog.step === "dispatch_compose" || dialog.step === "staff_msg_compose") &&
+    Number(dialog.payload?.album_until || 0) > 0 &&
+    !dispatchAlbumStillOpen(dialog)
+  ) {
+    await clearDialog(tgId);
+    dialog = null;
+  }
 
   // --- переписка: cancel / compose / кнопка ---
   if (msg.text === "/cancel" && dialog?.step && (
@@ -3616,6 +3919,12 @@ async function onMessage(msg: any) {
     await clearDialog(tgId);
     return send(chat, "Ок, отменил.", linked ? driverKb(!!staff) : (staff ? staffKeyboard(false) : undefined));
   }
+  if (dialog?.step === "dispatch_compose" && dispatchMediaFromMessage(msg)) {
+    return acceptDriverDispatchPhoto(chat, tgId, msg, linked?.driver.id || null);
+  }
+  if (dialog?.step === "dispatch_compose" && unsupportedDispatchMedia(msg)) {
+    return send(chat, "В чат диспетчера можно отправить текст или фото. Отмена: /cancel.");
+  }
   if (dialog?.step === "dispatch_compose" && msg.text && !msg.text.startsWith("/")) {
     // Кнопки меню не должны уходить диспетчеру, пока открыт чат.
     if (isDriverMenuButton(String(msg.text))) {
@@ -3623,6 +3932,12 @@ async function onMessage(msg: any) {
     } else {
       return acceptDriverDispatchText(chat, tgId, String(msg.text), linked?.driver.id || null);
     }
+  }
+  if (staff && dialog?.step === "staff_msg_compose" && dispatchMediaFromMessage(msg)) {
+    return acceptStaffComposePhoto(chat, tgId, staff, dialog.payload || {}, msg);
+  }
+  if (staff && dialog?.step === "staff_msg_compose" && unsupportedDispatchMedia(msg)) {
+    return send(chat, "Водителю можно отправить текст или фото. Отмена: /cancel.");
   }
   if (staff && dialog?.step === "staff_msg_compose" && msg.text && !msg.text.startsWith("/")) {
     return acceptStaffComposeText(chat, tgId, staff, dialog.payload || {}, String(msg.text));
@@ -4136,13 +4451,34 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
   }
   if (data.startsWith("SMI|")) {
     await answer(cq.id);
-    const [text, kb] = await staffMessageCard(sb, data.slice(4));
-    return edit(chat, msgId, text, kb);
+    const messageId = data.slice(4);
+    const [text, kb] = await staffMessageCard(sb, messageId);
+    await edit(chat, msgId, text, kb);
+    const opened = await getMessage(sb, messageId);
+    if (opened?.thread_key) await sendThreadPhotosToStaff(chat, opened.thread_key);
+    return;
   }
   if (data.startsWith("SMT|")) {
     await answer(cq.id);
-    const [text, kb] = await staffDriverThreadCard(sb, data.slice(4));
-    return edit(chat, msgId, text, kb);
+    const driverId = data.slice(4);
+    const [text, kb] = await staffDriverThreadCard(sb, driverId);
+    await edit(chat, msgId, text, kb);
+    const link = await resolveDriverTelegram(sb, driverId);
+    await sendDriverPhotosToStaff(chat, driverId, link?.telegram_id ?? null);
+    return;
+  }
+  if (data.startsWith("SMP|")) {
+    const photoRow = await getMessage(sb, data.slice(4));
+    if (!photoRow?.telegram_file_id) return answer(cq.id, "Фото не найдено", true);
+    await answer(cq.id);
+    const who = photoRow.direction === "in" ? "водителя" : "диспетчера";
+    await sendDispatchMediaToChat(
+      chat,
+      photoRow.telegram_file_id,
+      photoRow.media_type,
+      `📷 Фото ${who}: ${esc(clipBody(photoRow.body, 180))}`,
+    );
+    return;
   }
   if (data.startsWith("MSR|")) {
     const msgRow = await getMessage(sb, data.slice(4));
@@ -6523,6 +6859,8 @@ async function processDispatchThread(url: URL) {
       answered_at: m.answered_at,
       answered_by: m.answered_by,
       created_at: m.created_at,
+      media_type: m.media_type ?? null,
+      has_photo: !!m.telegram_file_id,
     })),
   };
 }
