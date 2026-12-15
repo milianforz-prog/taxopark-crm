@@ -196,6 +196,28 @@ import {
   importActiveFleetShifts,
   type ImportResult,
 } from "./import_shifts.ts";
+import {
+  acceptTypedInviteCode,
+  clearInviteChoice,
+  createDriverReferral,
+  DRIVER_REFERRAL_FLEET_AMOUNT,
+  driverInviteScreen,
+  driverReferralPayoutsEnabled,
+  ensureDriverInviteCode,
+  inviteShareText,
+  inviteStepView,
+  keepLinkedInviteCode,
+  keptInviteFields,
+  markDriverReferralApproved,
+  processDriverReferralCron,
+  rejectDriverReferralForApplication,
+  retireReplacedDriverReferrals,
+  settleDriverReferralsForInvitee,
+  staffDecideDriverInvite,
+  staffDriverInviteCard,
+  staffDriverInvitesPage,
+} from "./driver_referral.ts";
+import { normalizeInviteCode } from "./driver_referral_rules.ts";
 
 const FLEET = "https://fleet-api.taxi.yandex.net";
 const MIN_DAYS = 6;
@@ -325,10 +347,18 @@ async function resolveReferralCode(codeRaw: string): Promise<{
   return { staff_id: String(data.id), code: String(data.referral_code) };
 }
 
-/** Парсит /start payload: ref_<code> */
+/** Парсит /start payload: inv_<код водителя> или ref_<код сотрудника>. */
 async function referralFromStartArg(startArg: string): Promise<Record<string, unknown>> {
   const raw = String(startArg || "").trim();
   if (!raw) return {};
+  const inv = raw.match(/^inv[_-]([a-zA-Z0-9]{6})$/i);
+  if (inv) {
+    return {
+      start_payload: raw,
+      invite_from_link: true,
+      invite_code_prefill: normalizeInviteCode(inv[1]),
+    };
+  }
   const m = raw.match(/^ref[_-]?([a-zA-Z0-9]{2,32})$/i);
   if (!m) return { start_payload: raw };
   const hit = await resolveReferralCode(m[1]);
@@ -554,6 +584,19 @@ async function refresh(p: Park, d: Driver): Promise<Driver> {
         await settleReferralPayoutsForDriver(d.id, fresh.balance);
       } catch (e) {
         console.error("referral settle on refresh:", e);
+      }
+      try {
+        await settleDriverReferralsForInvitee(
+          sb,
+          d.id,
+          fresh.balance,
+          fresh.work_status,
+          notifyDriverReferral,
+          (args) => creditDriverReferralFleet(p, args),
+          (id) => fleetDriverLicense(p, id),
+        );
+      } catch (e) {
+        console.error("driver referral settle on refresh:", e);
       }
     }
     return fresh;
@@ -1260,6 +1303,15 @@ async function cabinet(p: Park, d: Driver, link: Link): Promise<[string, Btn[][]
     kb.push([btn("📄 Трудовой договор", "C")]);
   }
   kb.push([btn("💬 Связаться с диспетчером", "MSG")]);
+  try {
+    const inviteCode = await ensureDriverInviteCode(sb, d.id, link.telegram_id);
+    if (inviteCode) {
+      lines.push("", `🎁 Ваш код приглашения: <code>${esc(inviteCode)}</code>`);
+      kb.push([btn("🎁 Пригласить водителя", "DINV")]);
+    }
+  } catch (e) {
+    console.error("driver invite code:", e);
+  }
   kb.push([btn("🔄 Обновить", "R")]);
   kb.push([btn("↩️ Сменить режим (новый / уже работаю)", "P")]);
   return [lines.join("\n"), kb];
@@ -1410,6 +1462,46 @@ async function chargeDriver(p: Park, d: Driver, amount: number, description: str
     category_id: "partner_service_manual",
     description,
   }, { "X-Idempotency-Token": fleetIdempotencyToken(idempotency) });
+}
+
+/** Зачисление 1000 ₽ пригласившему. Только положительная сумма и только при включённом флаге. */
+async function creditDriverReferralFleet(
+  p: Park,
+  args: { driverId: string; amount: string; description: string; idempotencyKey: string },
+): Promise<{ txId: string | null }> {
+  if (args.amount !== DRIVER_REFERRAL_FLEET_AMOUNT || Number(args.amount) <= 0) {
+    throw new Error("driver referral amount locked");
+  }
+  if (!args.description.startsWith("Реферальный бонус 1000")) {
+    throw new Error("driver referral description locked");
+  }
+  if (!await driverReferralPayoutsEnabled(sb)) {
+    throw new Error("driver referral payouts disabled");
+  }
+  const body = await fleet(p, "/v2/parks/driver-profiles/transactions", {
+    park_id: p.fleet_park_id,
+    driver_profile_id: args.driverId,
+    amount: args.amount,
+    category_id: "partner_service_manual",
+    description: args.description,
+  }, { "X-Idempotency-Token": fleetIdempotencyToken(args.idempotencyKey) });
+  const tx = body?.id || body?.transaction_id || null;
+  return { txId: tx ? String(tx) : null };
+}
+
+async function fleetDriverLicense(p: Park, driverId: string): Promise<string | null> {
+  const resp = await fleet(p, "/v1/parks/driver-profiles/list", {
+    query: { park: { id: p.fleet_park_id, driver_profile: { id: [driverId] } } },
+    fields: { driver_profile: ["id", "driver_license"] },
+    limit: 1,
+  });
+  const dp = resp.driver_profiles?.[0]?.driver_profile;
+  const lic = dp?.driver_license?.normalized_number || dp?.driver_license?.number || "";
+  return lic ? String(lic) : null;
+}
+
+async function notifyDriverReferral(telegramId: number, text: string) {
+  await send(telegramId, text);
 }
 
 /**
@@ -3420,6 +3512,7 @@ async function beginNewDriver(chat: number, tgId: number) {
     ...(keep.referrer_staff_id ? { referrer_staff_id: keep.referrer_staff_id } : {}),
     ...(keep.referral_code_used ? { referral_code_used: keep.referral_code_used } : {}),
     ...(keep.start_payload ? { start_payload: keep.start_payload } : {}),
+    ...keptInviteFields(prev?.payload),
   });
   const refHint = keep.referral_code_used
     ? `\n🎁 Приглашение: код <code>${esc(keep.referral_code_used)}</code>\n`
@@ -3676,6 +3769,26 @@ async function completeYandexPhoneAfterOtp(
   const already = await findInParkByPhone(sb, phone);
   if (already) {
     const d = { ...already, balance: Number(already.balance) } as Driver;
+    const inviteFields = payload as Record<string, unknown>;
+    if (inviteFields.invite_code && d.work_status !== "fired") {
+      try {
+        await createDriverReferral(sb, {
+          inviteeTelegramId: tgId,
+          inviteeName: String(inviteFields.full_name || d.first_name || "водитель"),
+          inviteePhone: phone,
+          inviteeLicense: inviteFields.license_number ? String(inviteFields.license_number) : null,
+          inviteeDriverId: String(d.id),
+          applicationId: null,
+          code: String(inviteFields.invite_code),
+          source: inviteFields.invite_code_source === "link" ? "link" : "manual",
+          staffReferrer: !!inviteFields.referrer_staff_id,
+          alreadyInPark: true,
+          lookupLicense: (id) => fleetDriverLicense(p, id),
+        }, notifyDriverReferral);
+      } catch (e) {
+        console.error("driver referral already in park:", e);
+      }
+    }
     await sb.from("i2_telegram").upsert({
       telegram_id: tgId, driver_id: d.id, phone,
       is_existing: false, path: "new", linked_at: new Date().toISOString(),
@@ -3972,7 +4085,10 @@ async function onMessage(msg: any) {
       await send(chat, text, { inline_keyboard: kb });
       return;
     }
-    if (refPayload.referral_code_used) {
+    if (refPayload.invite_from_link) {
+      await send(chat,
+        "🎁 Вы пришли по приглашению водителя парка «Интерсити 2». Код подставится при регистрации, его можно изменить.");
+    } else if (refPayload.referral_code_used) {
       await send(chat,
         `🎁 Вы открыли бота по приглашению (<code>${esc(String(refPayload.referral_code_used))}</code>).` +
         `\nПосле регистрации и подтверждения сотрудником с баланса спишется <b>${CONNECT_FEE} ₽</b> за подключение.`);
@@ -4000,7 +4116,18 @@ async function onMessage(msg: any) {
       if (payload.full_name.split(/\s+/).length < 2) {
         return send(chat, "Нужны минимум фамилия и имя. Введите ФИО полностью:");
       }
-      await setDialog(tgId, "new_city", payload);
+      await setDialog(tgId, "new_invite_code", payload);
+      const view = inviteStepView(payload);
+      return send(chat, view.text, { inline_keyboard: view.keyboard });
+    }
+    if (dialog.step === "new_invite_code") {
+      const accepted = await acceptTypedInviteCode(sb, tgId, String(msg.text), payload);
+      if (!accepted.ok) {
+        await setDialog(tgId, "new_invite_code", accepted.payload);
+        return send(chat, accepted.message, { inline_keyboard: accepted.keyboard });
+      }
+      await setDialog(tgId, "new_city", accepted.payload);
+      await send(chat, accepted.message);
       return askCity(chat);
     }
     if (dialog.step === "new_self_phone") {
@@ -4078,6 +4205,11 @@ async function onMessage(msg: any) {
       const emp = String(payload.employment_type || "park_employee") as EmploymentType;
       const yandexPhone = String(payload.yandex_phone || "");
       // одна активная заявка на telegram
+      try {
+        await retireReplacedDriverReferrals(sb, tgId);
+      } catch (e) {
+        console.error("driver referral replace:", e);
+      }
       await sb.from("i2_park_applications")
         .update({ status: "rejected", reject_reason: "заменена новой заявкой", reviewed_at: new Date().toISOString() })
         .eq("telegram_id", tgId).eq("status", "pending");
@@ -4113,12 +4245,33 @@ async function onMessage(msg: any) {
         referrer_staff_id: ref.referrer_staff_id,
         referral_code_used: ref.referral_code_used,
         start_payload: ref.start_payload,
+        referrer_driver_id: payload.invite_driver_id ? String(payload.invite_driver_id) : null,
+        invite_code_used: payload.invite_code ? String(payload.invite_code) : null,
         payload,
       }).select("id").single();
       if (error || !app) {
         console.error("app insert:", error);
         await setDialog(tgId, "new_vu_expiry", payload);
         return send(chat, "❌ Не удалось сохранить заявку. Попробуйте ещё раз или /start.");
+      }
+      if (payload.invite_code) {
+        try {
+          await createDriverReferral(sb, {
+            inviteeTelegramId: tgId,
+            inviteeName: String(payload.full_name || ""),
+            inviteePhone: yandexPhone,
+            inviteeLicense: String(payload.license_number || ""),
+            inviteeDriverId: null,
+            applicationId: String(app.id),
+            code: String(payload.invite_code),
+            source: payload.invite_code_source === "link" ? "link" : "manual",
+            staffReferrer: !!ref.referrer_staff_id,
+            alreadyInPark: false,
+            lookupLicense: (id) => fleetDriverLicense(p, id),
+          }, notifyDriverReferral);
+        } catch (e) {
+          console.error("driver referral create:", e);
+        }
       }
       await clearDialog(tgId);
       await notifyStaffNewApplication(
@@ -4140,6 +4293,10 @@ async function onMessage(msg: any) {
   if (!linked && !staff) {
     if (dialog?.step?.startsWith("new_") || dialog?.step?.startsWith("exist_")) {
       if (dialog.step === "new_fio") return beginNewDriver(chat, tgId);
+      if (dialog.step === "new_invite_code") {
+        const view = inviteStepView(dialog.payload || {});
+        return send(chat, view.text, { inline_keyboard: view.keyboard });
+      }
       if (dialog.step === "exist_yandex_phone" || dialog.step === "exist_wait_phone") {
         return beginExistingDriver(chat, tgId);
       }
@@ -4698,6 +4855,7 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
       };
       let driverId = "";
       let linkNote = "";
+      let linkedExistingNotFired = false;
       try {
         ({ driverId } = await createDriverInPark(sb, p, createInput));
       } catch (createErr) {
@@ -4728,6 +4886,7 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
             carClass: createInput.carClass || null,
           });
           linkNote = " (уже был в Fleet → привязали)";
+          linkedExistingNotFired = existing.workStatus !== "fired";
           console.warn("approve link existing by license:", driverId, existing.workStatus);
         } else {
           throw createErr;
@@ -4771,6 +4930,23 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
         } else {
           feeLine = `\n⚠️ Плата ${CONNECT_FEE} ₽ не списалась: ${esc((fee.error || "?").slice(0, 160))}`;
         }
+        try {
+          const { data: dAfter } = await sb.from("drivers")
+            .select("balance, work_status")
+            .eq("id", driverId)
+            .maybeSingle();
+          await markDriverReferralApproved(sb, {
+            applicationId: appId,
+            driverId,
+            balance: Number(dAfter?.balance ?? 0),
+            workStatus: dAfter?.work_status ? String(dAfter.work_status) : null,
+            feeCharged: fee.charged,
+            linkedExistingNotFired,
+            lookupLicense: (id) => fleetDriverLicense(p, id),
+          }, notifyDriverReferral, (args) => creditDriverReferralFleet(p, args));
+        } catch (e) {
+          console.error("driver referral approve:", e);
+        }
       }
 
       // finishParkAdd sends to driver chat; also confirm to staff
@@ -4794,6 +4970,11 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
       reviewed_at: new Date().toISOString(),
       reject_reason: "отклонено сотрудником",
     }).eq("id", appId);
+    try {
+      await rejectDriverReferralForApplication(sb, appId, notifyDriverReferral);
+    } catch (e) {
+      console.error("driver referral reject app:", e);
+    }
     await answer(cq.id, "Отклонено");
     try {
       await send(Number(app.telegram_id),
@@ -4925,6 +5106,36 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
     const username = await getBotUsername();
     const [text, kb] = await staffReferralPage(sb, staff, username);
     return edit(chat, msgId, text, kb);
+  }
+  if (data.startsWith("SDRV|") || data.startsWith("SDRI|") || data.startsWith("SDRP|") || data.startsWith("SDRX|")) {
+    await answer(cq.id);
+    try {
+      if (data.startsWith("SDRI|")) {
+        const [text, kb] = await staffDriverInviteCard(sb, data.slice(5));
+        return edit(chat, msgId, text, kb);
+      }
+      if (data.startsWith("SDRP|") || data.startsWith("SDRX|")) {
+        const id = data.slice(5);
+        const decision = await staffDecideDriverInvite(
+          sb,
+          id,
+          Number(cq.from.id),
+          data.startsWith("SDRP|"),
+          notifyDriverReferral,
+          (args) => creditDriverReferralFleet(p, args),
+        );
+        const [text, kb] = await staffDriverInviteCard(sb, id);
+        return edit(chat, msgId, `${decision.ok ? "✅" : "⚠️"} ${esc(decision.text)}\n\n${text}`, kb);
+      }
+      const parts = data.split("|");
+      const filter = parts[1] === "h" ? "h" : "a";
+      const page = Number(parts[2] || 0);
+      const [text, kb] = await staffDriverInvitesPage(sb, filter, page);
+      return edit(chat, msgId, text, kb);
+    } catch (e) {
+      console.error("driver invites staff:", e);
+      return send(chat, `❌ Приглашения водителей: ${esc(String(e).slice(0, 200))}`);
+    }
   }
   if (data === "SX") {
     await answer(cq.id);
@@ -5801,6 +6012,36 @@ async function onCallback(cq: any) {
     return beginExistingDriver(chat, cq.from.id);
   }
 
+  if (data === "DIC|k" || data === "DIC|c" || data === "DIC|s") {
+    const dialog = await getDialog(cq.from.id);
+    if (!dialog || dialog.step !== "new_invite_code") {
+      return answer(cq.id, "Начните с /start", true);
+    }
+    await answer(cq.id);
+    if (data === "DIC|s") {
+      const payload = clearInviteChoice({ ...dialog.payload });
+      delete payload.invite_from_link;
+      delete payload.invite_code_prefill;
+      delete payload.invite_enter_other;
+      await setDialog(cq.from.id, "new_city", payload);
+      return askCity(chat);
+    }
+    if (data === "DIC|c") {
+      const payload = { ...dialog.payload, invite_enter_other: true };
+      await setDialog(cq.from.id, "new_invite_code", payload);
+      const view = inviteStepView(payload);
+      return send(chat, view.text, { inline_keyboard: view.keyboard });
+    }
+    const accepted = await keepLinkedInviteCode(sb, cq.from.id, dialog.payload);
+    if (!accepted.ok) {
+      await setDialog(cq.from.id, "new_invite_code", accepted.payload);
+      return send(chat, accepted.message, { inline_keyboard: accepted.keyboard });
+    }
+    await setDialog(cq.from.id, "new_city", accepted.payload);
+    await send(chat, accepted.message);
+    return askCity(chat);
+  }
+
   if (!linked) {
     if (staff) {
       await answer(cq.id);
@@ -5825,6 +6066,23 @@ async function onCallback(cq: any) {
     d = await refresh(p, d);
     const [text, kb] = await cabinet(p, d, link);
     return edit(chat, msgId, text, kb);
+  }
+
+  if (data === "DINV" || data === "DINV|r" || data === "DINV|t") {
+    await answer(cq.id);
+    try {
+      if (data === "DINV|t") {
+        const code = await ensureDriverInviteCode(sb, d.id, link.telegram_id);
+        if (!code) return send(chat, "Код приглашения сейчас недоступен.");
+        return send(chat, inviteShareText(code));
+      }
+      const username = await getBotUsername();
+      const [text, kb] = await driverInviteScreen(sb, d.id, link.telegram_id, username);
+      return edit(chat, msgId, text, kb);
+    } catch (e) {
+      console.error("driver invite screen:", e);
+      return send(chat, "Не удалось открыть приглашение. Попробуйте ещё раз.");
+    }
   }
 
   if (data === "C") {
@@ -7058,6 +7316,7 @@ Deno.serve(async (req) => {
     task === "vpn_billing" || task === "vpn_ip_guard" || task === "vpn_repair" ||
     task === "vpn_issue" || task === "shift_report" || task === "shift_billing" ||
     task === "import_active_shifts" || task === "referral_settle" ||
+    task === "driver_referral_settle" ||
     task === "dispatch_inbox" || task === "dispatch_thread" ||
     task === "dispatch_reply" || task === "dispatch_mark" ||
     task === "dispatch_stale_ack"
@@ -7151,6 +7410,24 @@ Deno.serve(async (req) => {
         const p = await park();
         if (!p) return new Response("no park", { status: 500 });
         const result = await processReferralSettle(p);
+        return new Response(JSON.stringify({ ok: true, ...result }), {
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (task === "driver_referral_settle") {
+        const p = await park();
+        if (!p) return new Response("no park", { status: 500 });
+        const result = await processDriverReferralCron(sb, {
+          refresh: async (driverId) => {
+            const { data: d0 } = await sb.from("drivers").select("*").eq("id", driverId).maybeSingle();
+            if (!d0) return null;
+            const fresh = await refresh(p, { ...(d0 as Driver), balance: Number(d0.balance || 0) });
+            return { balance: fresh.balance, workStatus: fresh.work_status ?? null };
+          },
+          notify: notifyDriverReferral,
+          credit: (args) => creditDriverReferralFleet(p, args),
+          lookupLicense: (id) => fleetDriverLicense(p, id),
+        });
         return new Response(JSON.stringify({ ok: true, ...result }), {
           headers: { "Content-Type": "application/json" },
         });
