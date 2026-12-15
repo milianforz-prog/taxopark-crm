@@ -502,9 +502,17 @@ export async function staffSection(
       bonus = "Рефералка и отчёты, цены смен, разовое списание.";
     }
     const text = ["💰 <b>Финансы</b>", bonus].join("\n");
+    let driverInvites = "🎁 Приглашения водителей";
+    const { count: heldInvites, error: heldInvErr } = await sb.from("i2_driver_referrals")
+      .select("id", { count: "exact", head: true })
+      .eq("status", "held");
+    if (!heldInvErr && heldInvites) {
+      driverInvites = `🎁 Приглашения водителей (${heldInvites})`;
+    }
     const kb: Btn[][] = [
       [btn("📊 Отчёты (xlsx)", "SX")],
       [btn("🎁 Рефералка", "SREF")],
+      [btn(driverInvites, "SDRV|a|0")],
       [btn("💰 Цены смен", "SP")],
       [btn("💸 Разовое списание по %", "SB")],
       [backHome],
@@ -1501,6 +1509,8 @@ export type ParkApplication = {
   referrer_staff_id?: string | null;
   referral_code_used?: string | null;
   start_payload?: string | null;
+  referrer_driver_id?: string | null;
+  invite_code_used?: string | null;
   driver_id?: string | null;
 };
 
@@ -1572,6 +1582,9 @@ export async function staffAppCard(
       ? `🎁 Реферал: код <code>${esc(row.referral_code_used || "—")}</code>` +
         (row.referrer_staff_id ? ` · staff <code>${esc(String(row.referrer_staff_id).slice(0, 8))}</code>` : "")
       : "🎁 Реферал: нет (зашли без ссылки)",
+    row.invite_code_used
+      ? `🎁 Код водителя: <code>${esc(row.invite_code_used)}</code>`
+      : "",
     `Telegram id: <code>${row.telegram_id}</code>`,
     `Создана: ${fmt(row.created_at)}`,
   ].filter(Boolean).join("\n");
