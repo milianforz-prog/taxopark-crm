@@ -1804,6 +1804,11 @@ function shiftBillingIdempotency(shiftId: string, when = new Date()): string {
   return fleetIdempotencyToken(`s${shiftBillingDayKey(when)}${shiftId}`);
 }
 
+/** 429/5xx Fleet — повтор, смену не снимаем. */
+function fleetChargeRetryable(e: unknown): boolean {
+  return /Fleet HTTP (429|502|503|504)|timeout|network|fetch failed/i.test(String(e));
+}
+
 /**
  * Live «на линии»: только online-статусы Fleet, без выгрузки всего парка.
  * `in_order` в фильтр не кладём — API его больше не принимает.
@@ -6367,39 +6372,71 @@ async function processShiftBilling(
     }
 
     const idem = shiftBillingIdempotency(String(row.id), now);
+    const chargeOnce = () => chargeDriver(
+      p, d, price,
+      `Смена Маша Босс (ежедневно), день ${dayNum}, ${fmt(nowIso)}`,
+      idem,
+    );
     try {
       try {
         await ensureShiftBalanceLimit(p, d.id);
       } catch (e) {
         console.error("shift billing balance_limit:", d.id, e);
       }
-      await chargeDriver(
-        p, d, price,
-        `Смена Маша Босс (ежедневно), день ${dayNum}, ${fmt(nowIso)}`,
-        idem,
-      );
+      await chargeOnce();
     } catch (e) {
       console.error("shift billing charge:", row.id, e);
-      await endShift(
-        "ошибка списания",
-        `🕐 Смена отключена: не удалось списать ${money(price)} (день ${dayNum}). ` +
-          `Условия: <b>${SHIFT_OFF_PARK_PERCENT}%</b>. Обратитесь к диспетчеру.`,
-      );
-      try {
-        await setDriverWorkPercent(sb, p, d.id, SHIFT_OFF_PARK_PERCENT, { preferShift: false });
-      } catch (e2) {
-        console.error("shift billing charge-fail work rule:", d.id, e2);
+      if (fleetChargeRetryable(e)) {
+        await new Promise((r) => setTimeout(r, 800));
+        try {
+          await chargeOnce();
+        } catch (e2) {
+          console.error("shift billing charge retry:", row.id, e2);
+          // shift_billing retry 429: временный отказ Fleet не снимает смену.
+          // +90с снаружи окна left, следующий cron добирает тем же ключом суток.
+          const again = new Date(Date.now() + 90_000).toISOString();
+          await sb.from("shifts").update({ next_charge_at: again })
+            .eq("id", row.id)
+            .eq("status", "active");
+          skipped++;
+          return;
+        }
+      } else {
+        await endShift(
+          "ошибка списания",
+          `🕐 Смена отключена: не удалось списать ${money(price)} (день ${dayNum}). ` +
+            `Условия: <b>${SHIFT_OFF_PARK_PERCENT}%</b>. Обратитесь к диспетчеру.`,
+        );
+        try {
+          await setDriverWorkPercent(sb, p, d.id, SHIFT_OFF_PARK_PERCENT, { preferShift: false });
+        } catch (e2) {
+          console.error("shift billing charge-fail work rule:", d.id, e2);
+        }
+        return;
       }
-      return;
     }
 
     const newCount = count + 1;
     const next = nextShiftBillingAt(now).toISOString();
+    const reopened = String(row.ended_reason || "") === "ошибка списания";
     await sb.from("shifts").update({
+      status: "active",
       charge_count: newCount,
       last_charged_at: nowIso,
       next_charge_at: next,
+      ended_at: null,
+      ended_reason: null,
+      error: null,
     }).eq("id", row.id);
+    if (Number(d.park_percent) === SHIFT_OFF_PARK_PERCENT) {
+      try {
+        await setDriverWorkPercent(
+          sb, p, d.id, parkPercentForCity(d.city), { preferShift: true },
+        );
+      } catch (e) {
+        console.error("shift billing restore percent:", d.id, e);
+      }
+    }
     await sb.from("drivers").update({ balance: d.balance - price }).eq("id", d.id);
     charged++;
 
@@ -6413,6 +6450,7 @@ async function processShiftBilling(
           tgId,
           `💳 Списание смены: <b>${money(price)}</b> (день ${newCount}).` +
             `\nСледующее: ${fmt(next)}.` +
+            (reopened ? "\nСмена снова включена." : "") +
             canEnd,
         );
       } catch (e) {
