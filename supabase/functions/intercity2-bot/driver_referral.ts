@@ -9,7 +9,6 @@ import {
   decideReferralSettle,
   DRIVER_REFERRAL_AMOUNT,
   DRIVER_REFERRAL_FLEET_AMOUNT,
-  DRIVER_REFERRAL_FLAG,
   DRIVER_REFERRAL_MONTH_LIMIT,
   driverReferralIdempotencyKey,
   expiresAtIso,
@@ -110,20 +109,15 @@ function reasonLabel(code: string | null | undefined): string {
 }
 
 export async function driverReferralPayoutsEnabled(sb: SupabaseClient): Promise<boolean> {
+  // service role cannot read schema private ("Invalid schema: private").
   try {
-    const { data, error } = await sb.schema("private").from("settings")
-      .select("value")
-      .eq("key", DRIVER_REFERRAL_FLAG)
-      .maybeSingle();
-    if (error) {
-      console.error("driver referral flag:", error.message);
-      return false;
-    }
-    return referralFlagOn(data?.value);
+    const { data, error } = await sb.rpc("i2_driver_referral_enabled");
+    if (!error) return referralFlagOn(typeof data === "string" ? data : null);
+    console.error("driver referral flag rpc:", error.message);
   } catch (e) {
-    console.error("driver referral flag:", e);
-    return false;
+    console.error("driver referral flag rpc:", e);
   }
+  return false;
 }
 
 type ResolvedCode = {
