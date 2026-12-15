@@ -3,6 +3,7 @@ import type { SupabaseClient } from "jsr:@supabase/supabase-js@2";
 import type { Btn } from "./staff.ts";
 import {
   clipBody,
+  DAY6_FREE_CLAIM_RULE,
   loadDispatchWebhookConfig,
   type MessageRow,
 } from "./messages.ts";
@@ -562,7 +563,10 @@ export async function notifyApprovalConfirmedWebhook(
       `tg=${approval.driver_telegram_id}; text=${clipBody(body, 400).replace(/\s+/g, " ")}. ` +
       `execute_allowed=true ТОЛЬКО для этого driver_telegram_id / message_id. ` +
       `shift_off Edge мог уже выполнить; pricing/класс/возврат — твоя зона MAIN. ` +
-      `Потом dispatch_reply с фактом. Чужие водители / парки / неоднозначные деньги — не трогай.`,
+      `Потом dispatch_reply с фактом. Чужие водители / парки / неоднозначные деньги — не трогай. ` +
+      DAY6_FREE_CLAIM_RULE +
+      `Если текст водителя про бесплатный 6-й день — возврат не делать даже при execute_allowed, ` +
+      `водителю только фраза из правила.`,
   };
   try {
     const headers: Record<string, string> = {

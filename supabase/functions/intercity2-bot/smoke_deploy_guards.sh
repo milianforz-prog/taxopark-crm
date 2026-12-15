@@ -63,7 +63,10 @@ need messages.ts \
   "DISPATCH_FIRST_ACK_TEXT" \
   "loadDispatchAutoAckConfig" \
   "listStaleUnansweredNeedingAck" \
-  "reply_required"
+  "reply_required" \
+  "DAY6_FREE_CLAIM_REPLY" \
+  "driverClaimsFreeSixthDay" \
+  "Вы включили смену раньше 00:00, оставшееся время вам идет на последний день, это и имеется ввиду бесплатный день, не сутки."
 
 need index.ts \
   "dispatch_inbox" \
@@ -85,7 +88,10 @@ need index.ts \
   "textClaimsPrematureOps" \
   "APPROVAL_PENDING_SAFE_REPLY" \
   "rewritten_for_approval_gate" \
-  "driver_telegram_id mismatch"
+  "driver_telegram_id mismatch" \
+  "DAY6_FREE_CLAIM_REPLY" \
+  "driverClaimsFreeSixthDay" \
+  "rewritten_for_day6_reply"
 
 need approvals.ts \
   "classifyDriverRequest" \

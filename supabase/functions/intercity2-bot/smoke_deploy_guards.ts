@@ -93,6 +93,9 @@ mustInclude("index.ts", index, [
   "APPROVAL_PENDING_SAFE_REPLY",
   "rewritten_for_approval_gate",
   "driver_telegram_id mismatch",
+  "DAY6_FREE_CLAIM_REPLY",
+  "driverClaimsFreeSixthDay",
+  "rewritten_for_day6_reply",
 ]);
 
 mustInclude("messages.ts", messages, [
@@ -113,6 +116,9 @@ mustInclude("messages.ts", messages, [
   "reply_required",
   "approval_required",
   "execute_allowed",
+  "DAY6_FREE_CLAIM_REPLY",
+  "driverClaimsFreeSixthDay",
+  "Вы включили смену раньше 00:00, оставшееся время вам идет на последний день, это и имеется ввиду бесплатный день, не сутки.",
 ]);
 
 const approvals = await read("approvals.ts");
