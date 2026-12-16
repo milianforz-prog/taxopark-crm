@@ -281,6 +281,7 @@ mustInclude("index.ts", index, [
   "shiftBillingDueBefore",
   "nextShiftChargeAt",
   "processShiftBillingRun",
+  "alignActiveBotShiftPrice",
   "enqueue_shift_billing",
   "continueShiftBillingIfLeft",
   "leaseUntil",

@@ -196,6 +196,7 @@ need index.ts \
   "shiftBillingDueBefore" \
   "nextShiftChargeAt" \
   "processShiftBillingRun" \
+  "alignActiveBotShiftPrice" \
   "enqueue_shift_billing" \
   "continueShiftBillingIfLeft" \
   "leaseUntil" \

@@ -1031,6 +1031,26 @@ async function persistCatalogClass(
   if (patch.carNumber != null) row.car_number = patch.carNumber;
   const { error } = await sb.from("drivers").update(row).eq("id", driverId);
   if (error) console.error("persistCatalogClass:", error.message);
+  else await alignActiveBotShiftPrice(driverId, patch.carClass);
+}
+
+/** Цена активной bot-смены = тариф класса из i2_shift_class_prices. */
+async function alignActiveBotShiftPrice(driverId: string, carClass: CarClass): Promise<void> {
+  const catalog = await classShiftPrice(carClass);
+  if (!(catalog != null && catalog > 0)) return;
+  const { data: shift } = await sb.from("shifts")
+    .select("id, price")
+    .eq("driver_id", driverId)
+    .eq("status", "active")
+    .eq("source", "bot")
+    .maybeSingle();
+  if (!shift) return;
+  if (Math.abs(Number(shift.price) - catalog) <= 0.01) return;
+  const { error } = await sb.from("shifts").update({ price: catalog })
+    .eq("id", shift.id)
+    .eq("status", "active")
+    .eq("source", "bot");
+  if (error) console.error("align shift price:", driverId, error.message);
 }
 
 /**
@@ -6614,13 +6634,12 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
     return answer(cq.id, "Сначала выберите авто", true);
   }
   const carId = String(dialog.payload.car_id || "");
-  const carClass = dialog.payload.car_class as CarClass | undefined;
-  const price = Number(dialog.payload.price);
+  let carClass = dialog.payload.car_class as CarClass | undefined;
+  let price = Number(dialog.payload.price);
   if (!carId || !carClass || !CAR_CLASSES.includes(carClass) || !(price > 0)) {
     await clearDialog(cq.from.id);
     return answer(cq.id, "Данные устарели — выберите авто снова", true);
   }
-  const label = CAR_CLASS_LABEL[carClass];
 
   if (await activeShift(d.id)) {
     await clearDialog(cq.from.id);
@@ -6629,6 +6648,18 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
     return edit(chat, msgId, text, kb);
   }
   d = await refresh(p, d);
+  if (isCatalogLocked(d)) {
+    const catalog = await classShiftPrice(d.car_class);
+    if (catalog != null && catalog > 0) {
+      carClass = d.car_class;
+      price = catalog;
+    }
+  }
+  if (!carClass || !CAR_CLASSES.includes(carClass)) {
+    await clearDialog(cq.from.id);
+    return answer(cq.id, "Данные устарели — выберите авто снова", true);
+  }
+  const label = CAR_CLASS_LABEL[carClass];
   if (!canAffordShiftCharge(d.balance, price)) {
     if (isBelowShiftBalanceFloor(d.balance)) {
       try {
@@ -6929,11 +6960,7 @@ async function processShiftBilling(
       skipped++;
       continue;
     }
-    const price = Number(row.price);
-    if (!(price > 0)) {
-      skipped++;
-      continue;
-    }
+    let price = Number(row.price);
     const count = Number(row.charge_count || 0);
 
     const { data: d0 } = await sb.from("drivers").select("*").eq("id", row.driver_id).maybeSingle();
@@ -6943,6 +6970,21 @@ async function processShiftBilling(
     }
     let d = { ...d0, balance: Number(d0.balance) } as Driver;
     d = await refresh(p, d);
+    if (isCatalogLocked(d)) {
+      const catalog = await classShiftPrice(d.car_class);
+      if (catalog != null && catalog > 0) price = catalog;
+    }
+    if (!(price > 0)) {
+      skipped++;
+      continue;
+    }
+    if (Math.abs(price - Number(row.price)) > 0.01) {
+      await sb.from("shifts").update({ price })
+        .eq("id", row.id)
+        .eq("status", "active")
+        .eq("park_id", p.id)
+        .eq("source", "bot");
+    }
 
     const dayNum = count + 1;
     const endShift = async (reason: string, notify: string) => {
