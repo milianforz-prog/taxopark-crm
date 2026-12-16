@@ -6381,8 +6381,8 @@ async function processShiftBilling(
       skipped++;
       return;
     }
-    const price = Number(row.price);
-    if (!(price > 0)) {
+    const storedPrice = Number(row.price);
+    if (!(storedPrice > 0)) {
       await sb.from("shifts").update({ next_charge_at: null }).eq("id", row.id);
       skipped++;
       return;
@@ -6397,6 +6397,28 @@ async function processShiftBilling(
     }
     let d = { ...d0, balance: Number(d0.balance) } as Driver;
     d = await refresh(p, d);
+
+    // shift charge uses class price: карточка, не застрявшая цена смены.
+    let price = storedPrice;
+    const cardClass = d.car_class && CAR_CLASSES.includes(d.car_class as CarClass)
+      ? d.car_class as CarClass
+      : null;
+    if (cardClass) {
+      try {
+        const classPrice = await classShiftPrice(cardClass);
+        if (classPrice != null && classPrice > 0) {
+          price = classPrice;
+          if (Math.abs(storedPrice - classPrice) > 0.01) {
+            await sb.from("shifts").update({ price: classPrice })
+              .eq("id", row.id)
+              .eq("status", "active")
+              .eq("park_id", p.id);
+          }
+        }
+      } catch (e) {
+        console.error("shift billing class price:", row.id, e);
+      }
+    }
 
     const dayNum = count + 1;
     const endShift = async (reason: string, notify: string) => {
