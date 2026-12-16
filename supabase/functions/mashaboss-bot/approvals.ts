@@ -58,6 +58,16 @@ export const APPROVAL_CONFIRM_GENERIC_TEXT =
 export const APPROVAL_PENDING_SAFE_REPLY =
   "Передали ваш запрос на согласование сотруднику. Как только подтвердят — выполним и напишем сюда.";
 
+/** Сразу, без списания и без ✅: проблема с выводом. */
+export const WITHDRAWAL_MINUTE_REPLY =
+  "Если не получается вывести, попробуйте в 12-ю минуту каждого часа.";
+
+/** Вывод / не выводит / payout. Не деньги на возврат и не смена класса. */
+export function textAsksWithdrawalRetry(text: string): boolean {
+  const t = text.toLowerCase().replace(/ё/g, "е");
+  return /вывод|вывест|выводит|payout/i.test(t);
+}
+
 const esc = (s: unknown) =>
   String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const fmt = (iso: string) =>
