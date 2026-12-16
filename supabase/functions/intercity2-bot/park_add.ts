@@ -702,7 +702,11 @@ export async function createDriverInPark(
     (input.taxSystem === "USN" || input.taxSystem === "USNP") &&
     typeof input.valueAddedTax === "boolean"
   ) {
-    person.value_added_tax = input.valueAddedTax;
+    // Fleet принимает строку со ставкой. Из ответа «да» нельзя выбрать 5, 7 или 22%.
+    if (input.valueAddedTax) {
+      throw new Error("Для ИП с НДС нужно уточнить ставку: 5%, 7% или 22%.");
+    }
+    person.value_added_tax = "0";
   }
 
   const body = {
