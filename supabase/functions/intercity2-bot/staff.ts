@@ -2239,8 +2239,11 @@ export async function notifyDriverSigned(
 ) {
   const { data } = await sb.from("i2_contracts").select("telegram_id, full_name").eq("driver_id", driverId).maybeSingle();
   if (data?.telegram_id) {
-    await sendFn(Number(data.telegram_id),
-      `✅ Договор <b>${esc(data.full_name || "")}</b> подписан администратором.\n` +
-      "Ниже — файл, загруженный в бота. Смена и VPN доступны в кабинете.");
+    const { translatorFor } = await import("./i18n/index.ts");
+    const telegramId = Number(data.telegram_id);
+    const t = await translatorFor(sb, telegramId);
+    await sendFn(telegramId,
+      t("✅ Договор <b>{0}</b> подписан администратором.\nНиже — файл, загруженный в бота. Смена и VPN доступны в кабинете.",
+        esc(data.full_name || "")));
   }
 }

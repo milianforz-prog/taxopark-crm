@@ -1,6 +1,7 @@
 /** SMS.ru OTP: 4-digit codes, hashed at rest, rate-limited. */
 import type { SupabaseClient } from "jsr:@supabase/supabase-js@2";
 import { phoneKey, toFleetPhone } from "./park_add.ts";
+import { t } from "./i18n/index.ts";
 
 export type OtpPurpose = "new_yandex" | "exist_yandex";
 
@@ -141,9 +142,9 @@ export async function issueOtp(
   purpose: OtpPurpose,
 ): Promise<IssueOtpResult> {
   const phone = normalizePhone(rawPhone);
-  if (!phone) return { ok: false, error: "Не понял номер. Пример: <code>+79991234567</code>" };
+  if (!phone) return { ok: false, error: t("Не понял номер. Пример: <code>+79991234567</code>") };
   if (!smsConfigured()) {
-    return { ok: false, error: "SMS-авторизация не настроена (нет SMS_RU_API_ID). Обратитесь к администратору." };
+    return { ok: false, error: t("SMS-авторизация не настроена (нет SMS_RU_API_ID). Обратитесь к администратору.") };
   }
 
   const key = phoneKey(phone);
@@ -156,7 +157,7 @@ export async function issueOtp(
     .gte("created_at", hourAgo);
 
   if ((hourCount ?? 0) >= MAX_SENDS_PER_HOUR) {
-    return { ok: false, error: "Слишком много SMS за час. Попробуйте позже." };
+    return { ok: false, error: t("Слишком много SMS за час. Попробуйте позже.") };
   }
 
   const { data: recent } = await sb
@@ -176,7 +177,7 @@ export async function issueOtp(
       const wait = Math.ceil((RESEND_COOLDOWN_MS - elapsed) / 1000);
       return {
         ok: false,
-        error: `Подождите ${wait} сек. перед повторной отправкой кода.`,
+        error: t("Подождите {0} сек. перед повторной отправкой кода.", wait),
         cooldownSec: wait,
       };
     }
@@ -213,14 +214,15 @@ export async function issueOtp(
 
   if (error || !row) {
     console.error("i2_sms_otp insert:", error);
-    return { ok: false, error: "Не удалось сохранить код. Попробуйте ещё раз." };
+    return { ok: false, error: t("Не удалось сохранить код. Попробуйте ещё раз.") };
   }
 
-  const msg = `Интерсити 2: код ${code}`;
+  const msg = t("Интерсити 2: код {0}", code);
   const sent = await sendSmsRu(phone, msg);
   if (!sent.ok) {
+    console.error("sms.ru send failed:", sent.error);
     await sb.from("i2_sms_otp").update({ consumed_at: now }).eq("id", row.id);
-    return { ok: false, error: `Не отправили SMS: ${sent.error}` };
+    return { ok: false, error: t("Не отправили SMS. Попробуйте ещё раз или обратитесь к диспетчеру.") };
   }
 
   return { ok: true, otpId: row.id as string, phone, resent: !!recent };
@@ -238,7 +240,7 @@ export async function verifyOtp(
 ): Promise<VerifyOtpResult> {
   const code = String(rawCode || "").replace(/\D/g, "");
   if (!/^\d{4}$/.test(code)) {
-    return { ok: false, error: "Введите <b>4 цифры</b> из SMS." };
+    return { ok: false, error: t("Введите <b>4 цифры</b> из SMS.") };
   }
 
   const { data: row } = await sb
@@ -252,17 +254,17 @@ export async function verifyOtp(
     .maybeSingle();
 
   if (!row) {
-    return { ok: false, error: "Нет активного кода. Запросите SMS заново." };
+    return { ok: false, error: t("Нет активного кода. Запросите SMS заново.") };
   }
 
   if (new Date(row.expires_at).getTime() < Date.now()) {
     await sb.from("i2_sms_otp").update({ consumed_at: new Date().toISOString() }).eq("id", row.id);
-    return { ok: false, error: "Код истёк. Запросите новый." };
+    return { ok: false, error: t("Код истёк. Запросите новый.") };
   }
 
   if (row.attempts >= row.max_attempts) {
     await sb.from("i2_sms_otp").update({ consumed_at: new Date().toISOString() }).eq("id", row.id);
-    return { ok: false, error: "Слишком много попыток. Запросите новый код.", locked: true };
+    return { ok: false, error: t("Слишком много попыток. Запросите новый код."), locked: true };
   }
 
   const expected = String(row.code_hash);
@@ -275,9 +277,9 @@ export async function verifyOtp(
     const left = Math.max(0, Number(row.max_attempts) - attempts);
     if (left <= 0) {
       await sb.from("i2_sms_otp").update({ consumed_at: new Date().toISOString() }).eq("id", row.id);
-      return { ok: false, error: "Неверный код. Попытки закончились — запросите новый.", locked: true };
+      return { ok: false, error: t("Неверный код. Попытки закончились — запросите новый."), locked: true };
     }
-    return { ok: false, error: `Неверный код. Осталось попыток: <b>${left}</b>.` };
+    return { ok: false, error: t("Неверный код. Осталось попыток: <b>{0}</b>.", left) };
   }
 
   await sb.from("i2_sms_otp").update({

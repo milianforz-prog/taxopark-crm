@@ -1,5 +1,6 @@
 /** Переписка водитель ↔ диспетчер (Интерсити 2). */
 import type { SupabaseClient } from "jsr:@supabase/supabase-js@2";
+import { readLanguage, t } from "./i18n/index.ts";
 import type { Btn, Staff } from "./staff.ts";
 
 const PAGE = 8;
@@ -430,12 +431,8 @@ export function composePromptStaff(targetLabel: string): string {
 }
 
 export function composePromptDriver(): string {
-  return (
-    "💬 <b>Связаться с диспетчером</b>\n\n" +
-    "Напишите вопрос или комментарий одним сообщением.\n" +
-    "Можно прислать фото, с подписью или без.\n" +
-    "Ответ придёт в этот же чат.\n" +
-    "Отмена: /cancel"
+  return t(
+    "💬 <b>Связаться с диспетчером</b>\n\nНапишите вопрос или комментарий одним сообщением.\nМожно прислать фото, с подписью или без.\nОтвет придёт в этот же чат.\nОтмена: /cancel",
   );
 }
 
@@ -638,6 +635,8 @@ export type AgentNotifyPayload = {
   approval_id?: string | null;
   approval_kinds?: string[];
   execute_allowed?: boolean;
+  /** Saved driver language. The dispatcher writes in it; fixed phrases are translated in the bot. */
+  driver_language?: "ru" | "uz" | "tg" | "ky";
 };
 
 /** Точная фраза Алексея. Водителю по теме «бесплатный 6-й день» — только она. */
@@ -680,8 +679,10 @@ export function buildAgentNotifyPayload(
     approvalId?: string | null;
     approvalKinds?: string[];
     contextSuffix?: string;
+    driverLanguage?: "ru" | "uz" | "tg" | "ky";
   },
 ): AgentNotifyPayload {
+  const driverLanguage = opts?.driverLanguage || "ru";
   const preview = clipBody(row.body, 500).replace(/\s+/g, " ");
   const approvalRequired = !!opts?.approvalRequired;
   const day6Claim = driverClaimsFreeSixthDay(row.body);
@@ -698,6 +699,9 @@ export function buildAgentNotifyPayload(
     `header x-i2-secret. URL=private.settings.intercity2_bot_fn_url ` +
     `(или env INTERCITY2_BOT_FN_URL); secret=intercity2_billing_secret ` +
     `(или INTERCITY2_BILLING_SECRET / webhook secret). ` +
+    `driver_language=${driverLanguage}. Правило 6-го дня — text строго русская фраза выше, бот сам переведёт. ` +
+    `Иначе пиши text сразу на языке водителя (ru русский, uz узбекская латиница, tg таджикский, ky кыргызский). ` +
+    `Внешний переводчик не вызывать. ` +
     `Edge мог уже отправить first-ack — на обычном чате дай полный ответ. ` +
     `Если сработало жёсткое правило про 6-й день — полный ответ запрещён, только заданная фраза. `;
   context +=
@@ -736,6 +740,7 @@ export function buildAgentNotifyPayload(
     approval_id: opts?.approvalId ?? undefined,
     approval_kinds: opts?.approvalKinds?.length ? opts.approvalKinds : undefined,
     execute_allowed: approvalRequired ? false : true,
+    driver_language: driverLanguage,
     context,
   };
 }
@@ -757,7 +762,8 @@ export async function notifyAgentWebhook(
 ): Promise<{ ok: boolean; skipped?: boolean; status?: number; error?: string }> {
   const cfg = await loadDispatchWebhookConfig(sb);
   if (!cfg.enabled) return { ok: true, skipped: true };
-  const payload = buildAgentNotifyPayload(row, who, opts);
+  const driverLanguage = await readLanguage(sb, row.driver_telegram_id) ?? "ru";
+  const payload = buildAgentNotifyPayload(row, who, { ...opts, driverLanguage });
   try {
     const headers: Record<string, string> = {
       "Content-Type": "application/json",

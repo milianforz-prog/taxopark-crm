@@ -5,6 +5,7 @@
  * Не использует i2_staff.referral_code, i2_referral_payouts и staffReferralPage.
  */
 import type { SupabaseClient } from "jsr:@supabase/supabase-js@2";
+import { t, translatorFor } from "./i18n/index.ts";
 import {
   decideReferralSettle,
   DRIVER_REFERRAL_AMOUNT,
@@ -179,7 +180,7 @@ export type CodeAccept =
   | { ok: false; message: string; payload: Record<string, unknown>; keyboard: Btn[][] };
 
 function skipKb(): Btn[][] {
-  return [[btn("Пропустить", "DIC|s")]];
+  return [[btn(t("Пропустить"), "DIC|s")]];
 }
 
 function failAttempt(
@@ -191,7 +192,7 @@ function failAttempt(
   if (attempts >= INVITE_CODE_ATTEMPTS) {
     return {
       ok: false,
-      message: `${message}\nСлишком много попыток. Нажмите «Пропустить».`,
+      message: `${message}\n${t("Слишком много попыток. Нажмите «Пропустить».")}`,
       payload: next,
       keyboard: skipKb(),
     };
@@ -203,7 +204,7 @@ export function inviteStepView(payload: Record<string, unknown>): { text: string
   const attempts = Number(payload.invite_bad_attempts || 0);
   if (attempts >= INVITE_CODE_ATTEMPTS) {
     return {
-      text: "🎁 Слишком много неверных кодов. Нажмите «Пропустить».",
+      text: t("🎁 Слишком много неверных кодов. Нажмите «Пропустить»."),
       keyboard: skipKb(),
     };
   }
@@ -212,19 +213,15 @@ export function inviteStepView(payload: Record<string, unknown>): { text: string
     : "";
   if (prefill) {
     return {
-      text:
-        `🎁 Код приглашения из ссылки: <code>${esc(prefill)}</code>\n` +
-        "Оставить этот код или ввести другой?",
+      text: t("🎁 Код приглашения из ссылки: <code>{0}</code>\nОставить этот код или ввести другой?", esc(prefill)),
       keyboard: [
-        [btn("Оставить", "DIC|k")],
-        [btn("Ввести другой", "DIC|c"), btn("Пропустить", "DIC|s")],
+        [btn(t("Оставить"), "DIC|k")],
+        [btn(t("Ввести другой"), "DIC|c"), btn(t("Пропустить"), "DIC|s")],
       ],
     };
   }
   return {
-    text:
-      "🎁 Если вас пригласил водитель парка, введите его код.\n" +
-      "Если кода нет — нажмите «Пропустить».",
+    text: t("🎁 Если вас пригласил водитель парка, введите его код.\nЕсли кода нет — нажмите «Пропустить»."),
     keyboard: skipKb(),
   };
 }
@@ -269,7 +266,7 @@ async function judgeCode(
 function acceptOk(payload: Record<string, unknown>, row: ResolvedCode, source: "manual" | "link"): CodeAccept {
   return {
     ok: true,
-    message: "✅ Код принят. Продолжаем регистрацию.",
+    message: t("✅ Код принят. Продолжаем регистрацию."),
     payload: {
       ...payload,
       invite_code: row.code,
@@ -290,7 +287,7 @@ export async function acceptTypedInviteCode(
   if (Number(payload.invite_bad_attempts || 0) >= INVITE_CODE_ATTEMPTS) {
     return {
       ok: false,
-      message: "Нажмите «Пропустить».",
+      message: t("Нажмите «Пропустить»."),
       payload,
       keyboard: skipKb(),
     };
@@ -299,32 +296,32 @@ export async function acceptTypedInviteCode(
   if (!isWellFormedInviteCode(code) && !await isStaffCode(sb, code)) {
     return failAttempt(
       payload,
-      "Код не найден. Проверьте код и введите ещё раз или нажмите «Пропустить».",
+      t("Код не найден. Проверьте код и введите ещё раз или нажмите «Пропустить»."),
     );
   }
   const judged = await judgeCode(sb, code, inviteeTelegramId);
   if (judged.kind === "staff") {
     return failAttempt(
       payload,
-      "Это код сотрудника, а не водителя. Введите код водителя или нажмите «Пропустить».",
+      t("Это код сотрудника, а не водителя. Введите код водителя или нажмите «Пропустить»."),
     );
   }
   if (judged.kind === "self") {
     return failAttempt(
       payload,
-      "Этот код принадлежит вам. Введите код другого водителя или нажмите «Пропустить».",
+      t("Этот код принадлежит вам. Введите код другого водителя или нажмите «Пропустить»."),
     );
   }
   if (judged.kind === "inactive") {
     return failAttempt(
       payload,
-      "Код сейчас не действует. Введите другой код или нажмите «Пропустить».",
+      t("Код сейчас не действует. Введите другой код или нажмите «Пропустить»."),
     );
   }
   if (judged.kind === "missing" || judged.kind !== "ok") {
     return failAttempt(
       payload,
-      "Код не найден. Проверьте код и введите ещё раз или нажмите «Пропустить».",
+      t("Код не найден. Проверьте код и введите ещё раз или нажмите «Пропустить»."),
     );
   }
   return acceptOk(payload, judged.row, "manual");
@@ -416,43 +413,40 @@ export async function driverInviteScreen(
 ): Promise<[string, Btn[][]]> {
   const code = await ensureDriverInviteCode(sb, driverId, telegramId);
   if (!code) {
-    return ["🎁 Код приглашения сейчас недоступен. Нажмите «Обновить» позже.", [
-      [btn("⬅️ В кабинет", "R")],
+    return [t("🎁 Код приглашения сейчас недоступен. Нажмите «Обновить» позже."), [
+      [btn(t("⬅️ В кабинет"), "R")],
     ]];
   }
   const user = botUsername || "intersity2_bot";
   const stats = await referralStats(sb, driverId);
   const text = [
-    "🎁 <b>Пригласить водителя</b>",
+    t("🎁 <b>Пригласить водителя</b>"),
     "",
-    `Ваш код: <code>${esc(code)}</code>`,
+    t("Ваш код: <code>{0}</code>", esc(code)),
     "",
-    "Передайте код знакомому водителю. При регистрации",
-    "«🆕 Новый водитель» он введёт этот код.",
+    t("Передайте код знакомому водителю. При регистрации\n«🆕 Новый водитель» он введёт этот код."),
     "",
-    "Ссылка, если удобнее:",
+    t("Ссылка, если удобнее:"),
     `https://t.me/${user}?start=inv_${code}`,
     "",
-    "Вы получите 1000 ₽ на баланс Яндекс Про, когда приглашённый",
-    "будет принят в парк и закроет минус на балансе после",
-    "списания 3000 ₽ за подключение.",
+    t("Вы получите 1000 ₽ на баланс Яндекс Про, когда приглашённый\nбудет принят в парк и закроет минус на балансе после\nсписания 3000 ₽ за подключение."),
     "",
-    `Приглашено: ${stats.invited}`,
-    `Ждут закрытия минуса: ${stats.waiting}`,
-    `Начислено: ${stats.paidN} · ${stats.paidSum} ₽`,
-    `В этом месяце: ${stats.monthPaid} из ${DRIVER_REFERRAL_MONTH_LIMIT}`,
+    t("Приглашено: {0}", stats.invited),
+    t("Ждут закрытия минуса: {0}", stats.waiting),
+    t("Начислено: {0} · {1} ₽", stats.paidN, stats.paidSum),
+    t("В этом месяце: {0} из {1}", stats.monthPaid, DRIVER_REFERRAL_MONTH_LIMIT),
   ].join("\n");
   const kb: Btn[][] = [
-    [btn("📤 Текст для друга", "DINV|t")],
-    [btn("🔄 Обновить", "DINV|r"), btn("⬅️ В кабинет", "R")],
+    [btn(t("📤 Текст для друга"), "DINV|t")],
+    [btn(t("🔄 Обновить"), "DINV|r"), btn(t("⬅️ В кабинет"), "R")],
   ];
   return [text, kb];
 }
 
 export function inviteShareText(code: string): string {
-  return (
-    "Приглашаю в таксопарк «Интерсити 2». Открой @intersity2_bot,\n" +
-    `нажми «🆕 Новый водитель» и при регистрации введи код: ${code}`
+  return t(
+    "Приглашаю в таксопарк «Интерсити 2». Открой @intersity2_bot,\nнажми «🆕 Новый водитель» и при регистрации введи код: {0}",
+    esc(code),
   );
 }
 
@@ -517,16 +511,17 @@ async function notifyInviter(
     .maybeSingle();
   const chat = Number(link?.telegram_id || row.inviter_telegram_id);
   if (!Number.isFinite(chat) || chat <= 0) return;
-  const fio = esc(inviteeName || "водитель");
-  const text = {
-    applied: `🎁 По вашему коду подана заявка: ${fio}.`,
-    approved: `🎁 ${fio} принят в парк. Бонус 1000 ₽ придёт, когда он закроет минус на балансе.`,
-    paid: `✅ На ваш баланс зачислено 1000 ₽ — реферальный бонус за ${fio}.`,
-    rejected: `🎁 Приглашение ${fio} не засчитано: условия программы не выполнены. Вопросы — диспетчеру.`,
-    held: `🎁 Бонус 1000 ₽ за ${fio} передан на проверку сотруднику парка.`,
-    expired: `🎁 Приглашение ${fio} закрыто: баланс не вышел из минуса за 30 дней.`,
-  }[kind];
   try {
+    const t = await translatorFor(sb, chat);
+    const fio = inviteeName && inviteeName !== "водитель" ? esc(inviteeName) : t("водитель");
+    const text = {
+      applied: t("🎁 По вашему коду подана заявка: {0}.", fio),
+      approved: t("🎁 {0} принят в парк. Бонус 1000 ₽ придёт, когда он закроет минус на балансе.", fio),
+      paid: t("✅ На ваш баланс зачислено 1000 ₽ — реферальный бонус за {0}.", fio),
+      rejected: t("🎁 Приглашение {0} не засчитано: условия программы не выполнены. Вопросы — диспетчеру.", fio),
+      held: t("🎁 Бонус 1000 ₽ за {0} передан на проверку сотруднику парка.", fio),
+      expired: t("🎁 Приглашение {0} закрыто: баланс не вышел из минуса за 30 дней.", fio),
+    }[kind];
     await notify(chat, text);
   } catch (e) {
     console.error("driver referral notify:", e);

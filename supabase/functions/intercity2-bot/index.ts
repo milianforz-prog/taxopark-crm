@@ -2,6 +2,11 @@
 // Смена · регистрация с трудовым договором · VPN 249 ₽/мес.
 // Деплой/setWebhook не входят в эту задачу — только код.
 import { createClient } from "jsr:@supabase/supabase-js@2";
+import {
+  BTN_LANGUAGE, isLanguage, languageButton, languageKeyboard, languagePrompt,
+  localizeOutgoing, needsLanguageChoice, readLanguage, replyAliases, saveLanguage, t,
+  type Translator, translator, translatorFor, withLanguage,
+} from "./i18n/index.ts";
 import { defaultContractDates, type ContractFields } from "./contract/employer.ts";
 import { generateContractFiles } from "./contract/generate.ts";
 import {
@@ -147,6 +152,7 @@ import {
   markCashlessDriver,
   NEW_DRIVER_PARK_PERCENT,
   parkPercentForCity,
+  resolveWorkRuleByPercent,
   restoreCashlessBalanceLimitIfNeeded,
   setDriverCarClass,
   setDriverWorkPercent,
@@ -258,6 +264,10 @@ type Driver = {
 };
 
 type CityCode = "spb" | "msk" | "other";
+
+const driverT = (telegramId: number) => translatorFor(sb, telegramId);
+const cityLabel = (code: CityCode, tr: Translator = t) => tr(CITY_LABEL[code]);
+const classLabel = (code: CarClass, tr: Translator = t) => tr(CAR_CLASS_LABEL[code]);
 
 function parseCityCode(raw: string | null | undefined): CityCode {
   return raw === "msk" || raw === "other" || raw === "spb" ? raw : "spb";
@@ -422,46 +432,77 @@ const BTN_CONTRACT = "📄 Трудовой договор";
 const BTN_VPN = "🔐 Получить VPN";
 const BTN_DISPATCH = "💬 Связаться с диспетчером";
 const BTN_LOGOUT = "🚪 Выйти";
+const BTN_SHOW_VPN = "🔐 Показать ключ VPN";
+const menuAliases = replyAliases([
+  BTN_CABINET, BTN_CONTRACT, BTN_VPN, BTN_SHOW_VPN, BTN_DISPATCH, BTN_LOGOUT, BTN_LANGUAGE,
+]);
 
 /** Reply-кнопки кабинета: при открытом чате диспетчера выполнять действие, не слать текст. */
 function isDriverMenuButton(text: string): boolean {
-  const t = text.trim();
-  return t === BTN_CABINET || t === BTN_CONTRACT || t === BTN_VPN || t === BTN_DISPATCH ||
-    t === BTN_LOGOUT || t === BTN_ADMIN || t === BTN_DRIVER || t === BTN_STAFF_HOME ||
-    t === BTN_STAFF_TEAM || t === "🔐 Показать ключ VPN";
+  const key = text.trim();
+  return menuAliases.has(key) || [BTN_ADMIN, BTN_DRIVER, BTN_STAFF_HOME, BTN_STAFF_TEAM].includes(key);
 }
-const MAIN_KB = {
-  keyboard: [
-    [{ text: BTN_CABINET }, { text: BTN_CONTRACT }],
-    [{ text: BTN_VPN }, { text: BTN_DISPATCH }],
-    [{ text: BTN_LOGOUT }],
-  ],
-  resize_keyboard: true,
-  is_persistent: true,
-};
-const MAIN_KB_WITH_ADMIN = {
-  keyboard: [
-    [{ text: BTN_CABINET }, { text: BTN_CONTRACT }],
-    [{ text: BTN_VPN }, { text: BTN_DISPATCH }],
-    [{ text: BTN_ADMIN }, { text: BTN_LOGOUT }],
-  ],
-  resize_keyboard: true,
-  is_persistent: true,
-};
 
-function driverKb(isStaffMember: boolean) {
-  return isStaffMember ? MAIN_KB_WITH_ADMIN : MAIN_KB;
+function canonicalMenu(text: string): string {
+  const raw = String(text || "").trim();
+  return menuAliases.get(raw) || raw;
+}
+
+async function driverDispatchText(telegramId: number, body: string): Promise<string> {
+  const language = await readLanguage(sb, telegramId) ?? "ru";
+  const tr = translator(language);
+  return `${tr("💬 <b>Сообщение от диспетчера</b>")}\n\n${esc(localizeOutgoing(language, body))}`;
+}
+
+async function offerLanguage(
+  chat: number,
+  tgId: number,
+  payload: Record<string, unknown>,
+  resumeStep: string,
+) {
+  const kept = { ...payload };
+  delete kept.resume_step;
+  await setDialog(tgId, "await_language", { ...kept, resume_step: resumeStep });
+  await send(chat, languagePrompt, languageKeyboard());
+}
+
+async function showUnlinkedEntry(chat: number, refPayload: Record<string, unknown>) {
+  if (refPayload.invite_from_link) {
+    await send(chat, t(
+      "🎁 Вы пришли по приглашению водителя парка «Интерсити 2». Код подставится при регистрации, его можно изменить.",
+    ));
+  } else if (refPayload.referral_code_used) {
+    await send(chat, t(
+      "🎁 Вы открыли бота по приглашению (<code>{0}</code>).\nПосле регистрации и подтверждения сотрудником с баланса спишется <b>{1} ₽</b> за подключение.",
+      esc(String(refPayload.referral_code_used)),
+      CONNECT_FEE,
+    ));
+  }
+  return askPhone(chat);
+}
+
+function driverKb(isStaffMember: boolean, tr: Translator = t) {
+  return {
+    keyboard: [
+      [{ text: tr(BTN_CABINET) }, { text: tr(BTN_CONTRACT) }],
+      [{ text: tr(BTN_VPN) }, { text: tr(BTN_DISPATCH) }],
+      [{ text: tr(BTN_LANGUAGE) }, { text: tr(BTN_LOGOUT) }],
+      ...(isStaffMember ? [[{ text: BTN_ADMIN }]] : []),
+    ],
+    resize_keyboard: true,
+    is_persistent: true,
+  };
 }
 /** Контакт TG — только для whitelist сотрудников / «Мой налог», не для Яндекс Про. */
-const PHONE_KB = {
-  keyboard: [[{ text: "📱 Отправить номер телефона", request_contact: true }]],
+const PHONE_KB = () => ({
+  keyboard: [[{ text: t("📱 Отправить номер телефона"), request_contact: true }]],
   resize_keyboard: true,
   one_time_keyboard: true,
-};
+});
 
 function otpResendKb(purpose: OtpPurpose): { inline_keyboard: Btn[][] } {
   return {
-    inline_keyboard: [[btn("🔄 Отправить код ещё раз", `OTP|${purpose}`)]],
+    inline_keyboard: [[btn(t("🔄 Отправить код ещё раз"), `OTP|${purpose}`)]],
   };
 }
 
@@ -731,19 +772,19 @@ async function persistDriverCarFromFleet(
 }
 
 function plateSearchPrompt(): string {
-  return (
-    "🚗 Введите <b>госномер</b> авто (как в Яндекс Про), например <code>А123ВС777</code> " +
-    "или фрагмент <code>А123ВС</code>.\n\n" +
-    "Если авто уже в парке — привяжем и назначим класс из каталога Яндекс Про (СПб).\n" +
-    "Если нет — заведём новое: марка/модель, год, цвет, VIN, СТС, КПП, топливо."
-  );
+  return [
+    t("🚗 Введите <b>госномер</b> авто (как в Яндекс Про), например <code>А123ВС777</code> или фрагмент <code>А123ВС</code>."),
+    "",
+    t("Если авто уже в парке — привяжем и назначим класс из каталога Яндекс Про (СПб)."),
+    t("Если нет — заведём новое: марка/модель, год, цвет, VIN, СТС, КПП, топливо."),
+  ].join("\n");
 }
 
 function plateNotFoundKb(plate: string, purpose: "add" | "shift"): Btn[][] {
   return [
-    [btn("🆕 Завести новое авто", `CCN|${purpose}`)],
-    [btn("🔍 Другой номер", purpose === "add" ? "CA" : "BS")],
-    [btn("⬅️ Назад", purpose === "add" ? "R" : "B")],
+    [btn(t("🆕 Завести новое авто"), `CCN|${purpose}`)],
+    [btn(t("🔍 Другой номер"), purpose === "add" ? "CA" : "BS")],
+    [btn(t("⬅️ Назад"), purpose === "add" ? "R" : "B")],
   ];
 }
 
@@ -758,12 +799,12 @@ async function plateSearchResultsKb(
     const offerClass = resolveClassFromCar(
       c.brand, c.model, undefined, undefined, carLabel(c),
     ).carClass;
-    const label = offerClass ? CAR_CLASS_LABEL[offerClass] : "?";
+    const label = offerClass ? classLabel(offerClass) : "?";
     return [btn(`${carLabel(c).slice(0, 48)} · ${label}`, `${selectPrefix}|${c.id}`)];
   });
-  kb.push([btn("🔍 Другой номер", againData)], [btn("⬅️ Назад", backData)]);
+  kb.push([btn(t("🔍 Другой номер"), againData)], [btn(t("⬅️ Назад"), backData)]);
   return [
-    `🔍 Найдено по «${esc(plate)}» — выберите авто:`,
+    t("🔍 Найдено по «{0}» — выберите авто:", esc(plate)),
     kb,
   ];
 }
@@ -778,34 +819,35 @@ async function addCarConfirmScreen(car: FleetCar): Promise<[string, Btn[][]] | {
   );
   if (!resolved.carClass) {
     return {
-      error:
-        "Марка/модель найдены в парке, но класс по каталогу СПб не определён. " +
-        "Спросите диспетчера или выберите другую машину.",
+      error: t("Марка/модель найдены в парке, но класс по каталогу СПб не определён. Спросите диспетчера или выберите другую машину."),
     };
   }
-  const text =
-    `🚗 <b>Добавить это авто?</b>\n\n` +
-    `Номер: <b>${esc(car.number || "—")}</b>\n` +
-    `Марка/модель: <b>${esc([car.brand, car.model].filter(Boolean).join(" ") || "—")}</b>\n` +
-    `Класс (каталог Яндекс Про): <b>${esc(CAR_CLASS_LABEL[resolved.carClass])}</b>\n\n` +
-    `Авто будет привязано к вашему профилю в Яндекс Про и сохранено в кабинете.`;
-  return [text, [[btn("✅ Добавить", "ACY"), btn("❌ Отмена", "R")]]];
+  const text = [
+    t("🚗 <b>Добавить это авто?</b>"),
+    "",
+    t("Номер: <b>{0}</b>", esc(car.number || "—")),
+    t("Марка/модель: <b>{0}</b>", esc([car.brand, car.model].filter(Boolean).join(" ") || "—")),
+    t("Класс (каталог Яндекс Про): <b>{0}</b>", esc(classLabel(resolved.carClass))),
+    "",
+    t("Авто будет привязано к вашему профилю в Яндекс Про и сохранено в кабинете."),
+  ].join("\n");
+  return [text, [[btn(t("✅ Добавить"), "ACY"), btn(t("❌ Отмена"), "R")]]];
 }
 
 /** Мастер создания авто в Fleet: буква марки. */
 async function askCreateCarLetter(chat: number, plate: string) {
   const letters = catalogBrandLetters();
   const lines = [
-    `🆕 Авто <b>${esc(plate)}</b> ещё нет в парке — заведём в Яндекс Про.`,
+    t("🆕 Авто <b>{0}</b> ещё нет в парке — заведём в Яндекс Про.", esc(plate)),
     "",
-    "Выберите <b>марку</b> из классификатора Яндекс Про (СПб).",
-    "Сначала буква марки:",
+    t("Выберите <b>марку</b> из классификатора Яндекс Про (СПб)."),
+    t("Сначала буква марки:"),
   ];
   const kb: Btn[][] = [];
   for (let i = 0; i < letters.length; i += 6) {
     kb.push(letters.slice(i, i + 6).map((L) => btn(L, `CCLT|${L}`)));
   }
-  kb.push([btn("❌ Отмена", "R")]);
+  kb.push([btn(t("❌ Отмена"), "R")]);
   await send(chat, lines.join("\n"), { inline_keyboard: kb });
 }
 
@@ -822,9 +864,9 @@ async function askCreateCarBrand(chat: number, letter: string, page = 0) {
   if (page > 0) nav.push(btn("⬅️", `CCBL|${letter}|${page - 1}`));
   if (from + BRAND_PAGE < brands.length) nav.push(btn("➡️", `CCBL|${letter}|${page + 1}`));
   if (nav.length) kb.push(nav);
-  kb.push([btn("↩️ К буквам", "CCBR")], [btn("❌ Отмена", "R")]);
+  kb.push([btn(t("↩️ К буквам"), "CCBR")], [btn(t("❌ Отмена"), "R")]);
   await send(chat,
-    `🚗 Марки на «<b>${esc(letter)}</b>» · стр. ${page + 1}/${totalPages}`,
+    t("🚗 Марки на «<b>{0}</b>» · стр. {1}/{2}", esc(letter), page + 1, totalPages),
     { inline_keyboard: kb });
 }
 
@@ -835,62 +877,62 @@ async function askCreateCarModel(chat: number, brand: string, page = 0) {
   const totalPages = Math.max(1, Math.ceil(models.length / MODEL_PAGE) || 1);
   const kb: Btn[][] = [];
   slice.forEach((m, i) => {
-    const label = `${m.model} · ${formatCatalogClass(m.default_class)}`;
+    const label = `${m.model} · ${classLabel(m.default_class)}`;
     kb.push([btn(label.slice(0, 64), `CCM|${from + i}`)]);
   });
   const nav: Btn[] = [];
   if (page > 0) nav.push(btn("⬅️", `CCML|${page - 1}`));
   if (from + MODEL_PAGE < models.length) nav.push(btn("➡️", `CCML|${page + 1}`));
   if (nav.length) kb.push(nav);
-  kb.push([btn("↩️ К маркам", "CCBR")], [btn("❌ Отмена", "R")]);
+  kb.push([btn(t("↩️ К маркам"), "CCBR")], [btn(t("❌ Отмена"), "R")]);
   await send(chat,
-    `🚗 Марка: <b>${esc(brand)}</b> · стр. ${page + 1}/${totalPages}\nВыберите модель:`,
+    t("🚗 Марка: <b>{0}</b> · стр. {1}/{2}\nВыберите модель:", esc(brand), page + 1, totalPages),
     { inline_keyboard: kb });
 }
 
 async function askCreateCarColor(chat: number) {
   const kb: Btn[][] = [];
   for (let i = 0; i < CAR_COLORS.length; i += 2) {
-    const row: Btn[] = [btn(CAR_COLORS[i], `CCCOL|${i}`)];
-    if (CAR_COLORS[i + 1]) row.push(btn(CAR_COLORS[i + 1], `CCCOL|${i + 1}`));
+    const row: Btn[] = [btn(t(CAR_COLORS[i]), `CCCOL|${i}`)];
+    if (CAR_COLORS[i + 1]) row.push(btn(t(CAR_COLORS[i + 1]), `CCCOL|${i + 1}`));
     kb.push(row);
   }
-  kb.push([btn("❌ Отмена", "R")]);
-  await send(chat, "🎨 Выберите <b>цвет</b> авто (как в СТС / справочнике Яндекс):", {
+  kb.push([btn(t("❌ Отмена"), "R")]);
+  await send(chat, t("🎨 Выберите <b>цвет</b> авто (как в СТС / справочнике Яндекс):"), {
     inline_keyboard: kb,
   });
 }
 
 async function askCreateCarTransmission(chat: number) {
-  const kb: Btn[][] = TRANSMISSIONS.map((t) => [btn(t.label, `CCTR|${t.code}`)]);
-  kb.push([btn("❌ Отмена", "R")]);
-  await send(chat, "⚙️ Выберите <b>коробку передач</b>:", { inline_keyboard: kb });
+  const kb: Btn[][] = TRANSMISSIONS.map(({ label, code }) => [btn(t(label), `CCTR|${code}`)]);
+  kb.push([btn(t("❌ Отмена"), "R")]);
+  await send(chat, t("⚙️ Выберите <b>коробку передач</b>:"), { inline_keyboard: kb });
 }
 
 async function askCreateCarFuel(chat: number) {
-  const kb: Btn[][] = FUEL_TYPES.map((t) => [btn(t.label, `CCFU|${t.code}`)]);
-  kb.push([btn("❌ Отмена", "R")]);
-  await send(chat, "⛽ Выберите <b>тип топлива</b>:", { inline_keyboard: kb });
+  const kb: Btn[][] = FUEL_TYPES.map(({ label, code }) => [btn(t(label), `CCFU|${code}`)]);
+  kb.push([btn(t("❌ Отмена"), "R")]);
+  await send(chat, t("⛽ Выберите <b>тип топлива</b>:"), { inline_keyboard: kb });
 }
 
 function createCarSummary(payload: Record<string, unknown>): string {
   const cls = payload.car_class && CAR_CLASSES.includes(payload.car_class as CarClass)
-    ? CAR_CLASS_LABEL[payload.car_class as CarClass]
+    ? classLabel(payload.car_class as CarClass)
     : "—";
   return [
-    "🆕 <b>Создать авто в Яндекс Про?</b>",
+    t("🆕 <b>Создать авто в Яндекс Про?</b>"),
     "",
-    `Номер: <b>${esc(String(payload.plate || ""))}</b>`,
-    `Марка/модель: <b>${esc(String(payload.car_brand || ""))} ${esc(String(payload.car_model || ""))}</b>`,
-    `Класс: <b>${esc(cls)}</b>`,
-    `Год: <b>${esc(String(payload.year || ""))}</b>`,
-    `Цвет: <b>${esc(String(payload.color || ""))}</b>`,
+    t("Номер: <b>{0}</b>", esc(String(payload.plate || ""))),
+    t("Марка/модель: <b>{0}</b>", esc(`${payload.car_brand || ""} ${payload.car_model || ""}`)),
+    t("Класс: <b>{0}</b>", esc(cls)),
+    t("Год: <b>{0}</b>", esc(String(payload.year || ""))),
+    t("Цвет: <b>{0}</b>", esc(t(String(payload.color || "")))),
     `VIN: <b>${esc(String(payload.vin || ""))}</b>`,
-    `СТС: <b>${esc(String(payload.sts || ""))}</b>`,
-    `КПП: <b>${esc(transmissionLabel(String(payload.transmission || "")))}</b>`,
-    `Топливо: <b>${esc(fuelLabel(String(payload.fuel_type || "")))}</b>`,
+    t("СТС: <b>{0}</b>", esc(String(payload.sts || ""))),
+    t("КПП: <b>{0}</b>", esc(t(transmissionLabel(String(payload.transmission || ""))))),
+    t("Топливо: <b>{0}</b>", esc(t(fuelLabel(String(payload.fuel_type || ""))))),
     "",
-    "После создания авто привяжется к вашему профилю.",
+    t("После создания авто привяжется к вашему профилю."),
   ].join("\n");
 }
 
@@ -1123,26 +1165,24 @@ async function resolveDriverDisplayClass(
 async function shiftCarPickScreen(p: Park, d: Driver): Promise<[string, Btn[][]]> {
   const bound = await driverBoundCar(p, d.id);
   const lines = [
-    "🛒 <b>Включить смену</b>",
-    "Выберите авто — цена по классу из каталога (зафиксирован при регистрации).",
+    t("🛒 <b>Включить смену</b>"),
+    t("Выберите авто — цена по классу из каталога (зафиксирован при регистрации)."),
     "",
   ];
   const kb: Btn[][] = [];
   if (bound) {
     const offer = await resolveShiftOfferForCar(bound, d);
-    const pricePart = offer.price
-      ? ` · ${offer.label} · ${money(offer.price)}`
-      : offer.carClass
-      ? ` · ${offer.label} · цена не задана`
-      : " · класс не определён";
-    lines.push(`Сейчас привязано: <b>${esc(carLabel(bound))}</b>${pricePart}`);
+    const pricePart = offer.carClass
+      ? `${esc(classLabel(offer.carClass))} · ${offer.price ? money(offer.price) : t("цена не задана")}`
+      : t("класс не определён");
+    lines.push(t("Сейчас привязано: <b>{0}</b>", esc(carLabel(bound))) + ` · ${pricePart}`);
     kb.push([btn(`✅ ${carLabel(bound).slice(0, 40)}`, `BC|${bound.id}`)]);
   } else {
-    lines.push("Авто не привязано в Яндекс Про — найдите по госномеру.");
+    lines.push(t("Авто не привязано в Яндекс Про — найдите по госномеру."));
   }
-  lines.push("", "Или найдите другое авто по госномеру.");
-  kb.push([btn("🔍 Найти авто по номеру", "BS")]);
-  kb.push([btn("⬅️ Назад", "R")]);
+  lines.push("", t("Или найдите другое авто по госномеру."));
+  kb.push([btn(t("🔍 Найти авто по номеру"), "BS")]);
+  kb.push([btn(t("⬅️ Назад"), "R")]);
   return [lines.join("\n"), kb];
 }
 
@@ -1153,34 +1193,34 @@ async function shiftConfirmScreen(
 ): Promise<[string, Btn[][]] | { error: string }> {
   const offer = await resolveShiftOfferForCar(car, d);
   if (!offer.carClass) {
-    return { error: "Класс авто не определён — спросите диспетчера" };
+    return { error: t("Класс авто не определён — спросите диспетчера") };
   }
+  const label = classLabel(offer.carClass);
   if (!offer.price) {
-    return { error: `Цена для класса «${offer.label}» не задана — спросите диспетчера` };
+    return { error: t("Цена для класса «{0}» не задана — спросите диспетчера", label) };
   }
   d = await refresh(p, d);
   const city = parseCityCode(d.city);
   const shiftPct = parkPercentForCity(city);
-  const cityLabel = CITY_LABEL[city];
   const until = new Date(Date.now() + MIN_DAYS * 86400_000).toISOString();
   const after = d.balance - offer.price;
   const floorHint = after < 0
-    ? `\n📉 Допустимый минус на смене: до <b>${money(SHIFT_BALANCE_FLOOR)}</b>`
+    ? "\n" + t("📉 Допустимый минус на смене: до <b>{0}</b>", money(SHIFT_BALANCE_FLOOR))
     : "";
   const text =
-    `🛒 <b>Включить смену?</b>\n\n` +
+    t("🛒 <b>Включить смену?</b>") + "\n\n" +
     `🚗 ${esc(carLabel(car))}\n` +
-    `🏷 Класс: <b>${esc(offer.label)}</b>\n` +
-    `🏙 Город: <b>${esc(cityLabel)}</b>\n` +
-    `💳 Сегодня к оплате: <b>${money(offer.price)}</b> (1 из ${MIN_DAYS})\n` +
-    `📅 Далее: каждый день с <b>23:58 МСК</b> ещё ${MIN_DAYS - 1} дней — цена смены\n` +
-    `💰 Баланс: ${money(d.balance)} → ${money(after)}\n` +
-    `📊 Условия: <b>${shiftPct}%</b> на время смены` +
-    floorHint + `\n` +
-    `🔒 Отключить не раньше чем через <b>${MIN_DAYS} дней</b> — с ${fmt(until)}.`;
+    t("🏷 Класс: <b>{0}</b>", esc(label)) + "\n" +
+    t("🏙 Город: <b>{0}</b>", esc(cityLabel(city))) + "\n" +
+    t("💳 Сегодня к оплате: <b>{0}</b> (1 из {1})", money(offer.price), MIN_DAYS) + "\n" +
+    t("📅 Далее: каждый день с <b>23:58 МСК</b> ещё {0} дней — цена смены", MIN_DAYS - 1) + "\n" +
+    t("💰 Баланс: {0} → {1}", money(d.balance), money(after)) + "\n" +
+    t("📊 Условия: <b>{0}%</b> на время смены", shiftPct) +
+    floorHint + "\n" +
+    t("🔒 Отключить не раньше чем через <b>{0} дней</b> — с {1}.", MIN_DAYS, fmt(until));
   return [text, [
-    [btn("✅ Оплатить и включить", "Y"), btn("❌ Отмена", "R")],
-    [btn("🏙 Сменить город", "B")],
+    [btn(t("✅ Оплатить и включить"), "Y"), btn(t("❌ Отмена"), "R")],
+    [btn(t("🏙 Сменить город"), "B")],
   ]];
 }
 
@@ -1192,22 +1232,23 @@ function unlocked(_link: Link, _contract: Contract | null): boolean {
 function pathChoiceText(name: string): [string, Btn[][]] {
   const skipSms = smsAuthDisabled();
   const text = [
-    `🚕 <b>Интерсити 2</b>`,
-    `👤 ${esc(name)}`,
+    t("🚕 <b>Интерсити 2</b>"),
+    `👤 ${esc(name === "Водитель" ? t("Водитель") : name)}`,
     "",
-    "Выберите, как продолжить:",
+    t("Выберите, как продолжить:"),
     "",
     skipSms
-      ? "• <b>Новый водитель</b> — анкета → телефон Яндекс Про → заявка → в парк после подтверждения."
-      : "• <b>Новый водитель</b> — анкета → SMS-код на телефон Яндекс Про → заявка → в парк после подтверждения.",
+      ? t("• <b>Новый водитель</b> — анкета → телефон Яндекс Про → заявка → в парк после подтверждения.")
+      : t("• <b>Новый водитель</b> — анкета → SMS-код на телефон Яндекс Про → заявка → в парк после подтверждения."),
     skipSms
-      ? "• <b>Уже работаю</b> — телефон Яндекс Про текстом → кабинет смены и VPN"
-      : "• <b>Уже работаю</b> — телефон Яндекс Про текстом → SMS-код → кабинет смены и VPN",
+      ? t("• <b>Уже работаю</b> — телефон Яндекс Про текстом → кабинет смены и VPN")
+      : t("• <b>Уже работаю</b> — телефон Яндекс Про текстом → SMS-код → кабинет смены и VPN"),
   ].join("\n");
   const kb: Btn[][] = [
-    [btn("🆕 Новый водитель", "P|new")],
-    [btn("✅ Уже работаю", "P|existing")],
-    [btn("💬 Связаться с диспетчером", "MSG")],
+    [btn(t("🆕 Новый водитель"), "P|new")],
+    [btn(t("✅ Уже работаю"), "P|existing")],
+    [btn(t("💬 Связаться с диспетчером"), "MSG")],
+    [languageButton()],
   ];
   return [text, kb];
 }
@@ -1236,6 +1277,18 @@ async function getDialog(tgId: number): Promise<{ step: string; payload: Record<
 
 // ---------- экраны ----------
 
+// disabled_reason хранится по-русски для диспетчера. В кабинет выводим только известные причины.
+function cabinetVpnReason(reason: string | null): string {
+  if (!reason || reason === "недостаточно средств") return t("недостаточно средств");
+  if (reason === "списание не прошло") return t("списание не прошло");
+  if (reason === "ошибка списания") return t("ошибка списания");
+  const funds = reason.match(/^недостаточно средств на балансе \(([−\d\s]+ ₽)\), нужно ([−\d\s]+ ₽)$/);
+  if (funds) return t("недостаточно средств на балансе ({0}), нужно {1}", funds[1], funds[2]);
+  const devices = reason.match(/^ключ на (\d+)\+ устройствах \(IP\), источник: (vpn_sub|vpn_ip_guard)$/);
+  if (devices) return t("ключ на {0}+ устройствах (IP), источник: {1}", devices[1], devices[2]);
+  return t("обратитесь к диспетчеру");
+}
+
 async function cabinet(p: Park, d: Driver, link: Link): Promise<[string, Btn[][]]> {
   const [shift, display, contract, vpn] = await Promise.all([
     activeShift(d.id), resolveDriverDisplayClass(p, d), getContract(d.id), getVpn(d.id),
@@ -1255,22 +1308,22 @@ async function cabinet(p: Park, d: Driver, link: Link): Promise<[string, Btn[][]
     ? carLabel(display.car)
     : [[d.car_brand, d.car_model].filter(Boolean).join(" ") || d.car, d.car_number]
       .filter(Boolean).join(" · ") || "—";
+  const name = d.last_name || d.first_name || d.middle_name ? fullName(d) : t("Водитель");
+  const contractStatus = contract?.status === "issued" ? t("на подписи у админа") :
+    contract ? t(CONTRACT_STATUS[contract.status]) : t("не оформлен");
   const lines = [
-    `🚕 <b>Интерсити 2</b>`,
-    `👤 <b>${esc(fullName(d))}</b>`,
+    t("🚕 <b>Интерсити 2</b>"),
+    `👤 <b>${esc(name)}</b>`,
     "",
-    `${d.balance < 0 ? "🔴" : "🟢"} Баланс: <b>${money(d.balance)}</b>`,
+    `${d.balance < 0 ? "🔴" : "🟢"} ` + t("Баланс: <b>{0}</b>", money(d.balance)),
     `🚗 ${esc(carTitle)}`,
     display.carClass
-      ? `🏷 Класс: <b>${esc(display.label)}</b>`
-      : "🏷 Класс авто: не определён",
-    `📍 Сейчас: ${STATUS[d.current_status || "offline"] || STATUS.offline}`,
+      ? t("🏷 Класс: <b>{0}</b>", esc(classLabel(display.carClass)))
+      : t("🏷 Класс авто: не определён"),
+    t("📍 Сейчас: {0}", t(STATUS[d.current_status || "offline"] || STATUS.offline)),
     "",
-    `📄 Договор: <b>${
-      contract?.status === "issued" ? "на подписи у админа" :
-      contract ? CONTRACT_STATUS[contract.status] : "не оформлен"
-    }</b>` +
-    (contract?.status === "signed" ? "" : " (можно оформить позже)"),
+    t("📄 Договор: <b>{0}</b>", contractStatus) +
+      (contract?.status === "signed" ? "" : " " + t("(можно оформить позже)")),
     "",
   ];
   const kb: Btn[][] = [];
@@ -1279,78 +1332,80 @@ async function cabinet(p: Park, d: Driver, link: Link): Promise<[string, Btn[][]
   if (shift) {
     // День смены = число списаний (1 при включении, далее cron с 23:58 МСК), не «полные сутки».
     const charged = Math.min(MIN_DAYS, Math.max(0, shift.charge_count || 0));
-    lines.push(`🕐 <b>Смена активна</b> · ${money(shift.price)}/день`);
+    lines.push(t("🕐 <b>Смена активна</b> · {0}/день", money(shift.price)));
     lines.push(
-      `📅 С ${fmt(shift.started_at)} · оплачено <b>${charged}/${MIN_DAYS}</b>` +
-        (charged > 0 ? ` (день ${charged})` : ""),
+      t("📅 С {0} · оплачено <b>{1}/{2}</b>", fmt(shift.started_at), charged, MIN_DAYS) +
+        (charged > 0 ? " " + t("(день {0})", charged) : ""),
     );
     if (shift.next_charge_at && charged < MIN_DAYS) {
-      lines.push(`💳 Следующее списание: <b>${fmt(shift.next_charge_at)}</b> (с 23:58 МСК)`);
+      lines.push(t("💳 Следующее списание: <b>{0}</b> (с 23:58 МСК)", fmt(shift.next_charge_at)));
     } else if (charged >= MIN_DAYS) {
-      lines.push("✅ Ежедневные списания за 6 дней завершены");
+      lines.push(t("✅ Ежедневные списания за 6 дней завершены"));
     }
     lines.push(Date.now() >= Date.parse(shift.min_end_at)
-      ? "✅ Смену можно отключить"
-      : `🔒 Отключить можно с <b>${fmt(shift.min_end_at)}</b>`);
-    kb.push([btn("⛔ Отключить смену", "X")]);
+      ? t("✅ Смену можно отключить")
+      : t("🔒 Отключить можно с <b>{0}</b>", fmt(shift.min_end_at)));
+    kb.push([btn(t("⛔ Отключить смену"), "X")]);
   } else {
-    lines.push("🕐 Смена не подключена");
-    if (offer.car && offer.price) {
-      lines.push(`💳 Смена · ${esc(carLabel(offer.car))} · ${esc(offer.label)}: <b>${money(offer.price)}</b>`);
+    lines.push(t("🕐 Смена не подключена"));
+    if (offer.car && offer.price && offer.carClass) {
+      lines.push(t("💳 Смена · {0} · {1}: <b>{2}</b>",
+        esc(carLabel(offer.car)), esc(classLabel(offer.carClass)), money(offer.price)));
     } else if (offer.car && offer.carClass && !offer.price) {
-      lines.push(`💳 Цена для класса «${esc(offer.label)}» не задана — спросите диспетчера`);
+      lines.push("💳 " + t("Цена для класса «{0}» не задана — спросите диспетчера", esc(classLabel(offer.carClass))));
     } else if (offer.car && !offer.carClass) {
-      lines.push("💳 Класс авто не определён — спросите диспетчера");
+      lines.push("💳 " + t("Класс авто не определён — спросите диспетчера"));
     } else {
-      lines.push("💳 Чтобы включить смену — выберите авто");
+      lines.push(t("💳 Чтобы включить смену — выберите авто"));
     }
-    kb.push([btn("🛒 Включить смену", "B")]);
+    kb.push([btn(t("🛒 Включить смену"), "B")]);
   }
-  kb.push([btn(display.car ? "🚗 Сменить авто по номеру" : "🚗 Добавить авто по номеру", "CA")]);
+  kb.push([btn(display.car ? t("🚗 Сменить авто по номеру") : t("🚗 Добавить авто по номеру"), "CA")]);
   lines.push("");
   if (vpn?.status === "active") {
-    lines.push(`🔐 VPN активен · ${money(vpn.price)}/мес`);
-    if (vpn.next_charge_at) lines.push(`📅 Следующее списание: ${fmt(vpn.next_charge_at)}`);
-    kb.push([btn("🔐 Показать ключ VPN", "VSHOW")]);
+    lines.push(t("🔐 VPN активен · {0}/мес", money(vpn.price)));
+    if (vpn.next_charge_at) lines.push(t("📅 Следующее списание: {0}", fmt(vpn.next_charge_at)));
+    kb.push([btn(t("🔐 Показать ключ VPN"), "VSHOW")]);
   } else if (vpn?.status === "disabled") {
-    lines.push(`🔐 VPN отключён: ${esc(vpn.disabled_reason || "недостаточно средств")}`);
-    kb.push([btn("🔐 Получить VPN", "V")]);
+    lines.push(t("🔐 VPN отключён: {0}", esc(cabinetVpnReason(vpn.disabled_reason))));
+    kb.push([btn(t("🔐 Получить VPN"), "V")]);
   } else {
-    lines.push(`🔐 VPN не подключён · ${money(VPN_PRICE)}/мес`);
-    kb.push([btn("🔐 Получить VPN", "V")]);
+    lines.push(t("🔐 VPN не подключён · {0}/мес", money(VPN_PRICE)));
+    kb.push([btn(t("🔐 Получить VPN"), "V")]);
   }
   if (!contract || contract.status !== "signed") {
-    kb.push([btn("📄 Трудовой договор", "C")]);
+    kb.push([btn(t("📄 Трудовой договор"), "C")]);
   }
-  kb.push([btn("💬 Связаться с диспетчером", "MSG")]);
+  kb.push([btn(t("💬 Связаться с диспетчером"), "MSG")]);
   try {
     const inviteCode = await ensureDriverInviteCode(sb, d.id, link.telegram_id);
     if (inviteCode) {
-      lines.push("", `🎁 Ваш код приглашения: <code>${esc(inviteCode)}</code>`);
-      kb.push([btn("🎁 Пригласить водителя", "DINV")]);
+      lines.push("", t("🎁 Ваш код приглашения: <code>{0}</code>", esc(inviteCode)));
+      kb.push([btn(t("🎁 Пригласить водителя"), "DINV")]);
     }
   } catch (e) {
     console.error("driver invite code:", e);
   }
-  kb.push([btn("🔄 Обновить", "R")]);
-  kb.push([btn("↩️ Сменить режим (новый / уже работаю)", "P")]);
+  kb.push([btn(t("🔄 Обновить"), "R")]);
+  kb.push([languageButton()]);
+  kb.push([btn(t("↩️ Сменить режим (новый / уже работаю)"), "P")]);
   return [lines.join("\n"), kb];
 }
 
 // ---------- регистрация / договор ----------
 
-const FIELD_STEPS: { key: keyof ContractFields; prompt: string }[] = [
-  { key: "full_name", prompt: "Введите <b>ФИО</b> полностью:" },
-  { key: "citizenship", prompt: "Укажите <b>гражданство</b> (например, КИРГИЗИЯ / РФ):" },
-  { key: "birth_date", prompt: "Дата рождения в формате <b>ДД.ММ.ГГГГ</b>:" },
-  { key: "passport_number", prompt: "Серия и номер <b>паспорта</b>:" },
-  { key: "passport_issued_at", prompt: "Дата выдачи паспорта <b>ДД.ММ.ГГГГ</b>:" },
-  { key: "passport_expires_at", prompt: "Срок действия паспорта <b>ДД.ММ.ГГГГ</b>:" },
-  { key: "passport_issuer", prompt: "Кем выдан паспорт:" },
-  { key: "birth_place", prompt: "Место рождения:" },
-  { key: "inn", prompt: "<b>ИНН</b>:" },
-  { key: "snils", prompt: "<b>СНИЛС</b>:" },
-  { key: "address", prompt: "Адрес учёта / проживания:" },
+const FIELD_STEPS: { key: keyof ContractFields; prompt: () => string }[] = [
+  { key: "full_name", prompt: () => t("Введите <b>ФИО</b> полностью:") },
+  { key: "citizenship", prompt: () => t("Укажите <b>гражданство</b> (например, КИРГИЗИЯ / РФ):") },
+  { key: "birth_date", prompt: () => t("Дата рождения в формате <b>ДД.ММ.ГГГГ</b>:") },
+  { key: "passport_number", prompt: () => t("Серия и номер <b>паспорта</b>:") },
+  { key: "passport_issued_at", prompt: () => t("Дата выдачи паспорта <b>ДД.ММ.ГГГГ</b>:") },
+  { key: "passport_expires_at", prompt: () => t("Срок действия паспорта <b>ДД.ММ.ГГГГ</b>:") },
+  { key: "passport_issuer", prompt: () => t("Кем выдан паспорт:") },
+  { key: "birth_place", prompt: () => t("Место рождения:") },
+  { key: "inn", prompt: () => t("<b>ИНН</b>:") },
+  { key: "snils", prompt: () => t("<b>СНИЛС</b>:") },
+  { key: "address", prompt: () => t("Адрес учёта / проживания:") },
 ];
 
 function parseRuDate(text: string): string | null {
@@ -1364,13 +1419,11 @@ function parseRuDate(text: string): string | null {
 async function startContract(chat: number, tgId: number, d: Driver) {
   const existing = await getContract(d.id);
   if (existing?.status === "signed") {
-    return send(chat, `✅ Договор уже <b>подписан</b> (${esc(existing.full_name || "")}).`, driverKb(false));
+    return send(chat, t("✅ Договор уже <b>подписан</b> ({0}).", esc(existing.full_name || "")), driverKb(false));
   }
   if (existing?.status === "issued") {
     return send(chat,
-      `📄 Договор на подписи у администрации.\n` +
-      `Черновик уже у сотрудников. Вы получите <b>подписанный файл</b> в боте только после того, ` +
-      `как админ загрузит его обратно.`,
+      t("📄 Договор на подписи у администрации.\nЧерновик уже у сотрудников. Вы получите <b>подписанный файл</b> в боте только после того, как админ загрузит его обратно."),
       driverKb(false));
   }
   const dates = defaultContractDates();
@@ -1386,10 +1439,8 @@ async function startContract(chat: number, tgId: number, d: Driver) {
   }, { onConflict: "driver_id" });
   await setDialog(tgId, "f0", { ...dates });
   await send(chat,
-    "📄 <b>Трудовой договор</b>\n\n" +
-    "Работодатель: <b>ООО «АВТОСИЛА»</b>\n" +
-    "Должность: водитель такси · оклад <b>40 000 ₽</b> · срок <b>1 год</b>\n\n" +
-    "Заполните данные по шагам. " + FIELD_STEPS[0].prompt,
+    t("📄 <b>Трудовой договор</b>\n\nРаботодатель: <b>ООО «АВТОСИЛА»</b>\nДолжность: водитель такси · оклад <b>40 000 ₽</b> · срок <b>1 год</b>\n\nЗаполните данные по шагам. {0}",
+      FIELD_STEPS[0].prompt()),
     { remove_keyboard: true });
 }
 
@@ -1410,14 +1461,14 @@ async function finishContract(chat: number, tgId: number, d: Driver, payload: Re
     contract_start: String(payload.contract_start || dates.contract_start),
     contract_end: String(payload.contract_end || dates.contract_end),
   };
-  await send(chat, "⏳ Формирую договор (PDF и Word)…");
+  await send(chat, t("⏳ Формирую договор (PDF и Word)…"));
   let files;
   try {
     files = await generateContractFiles(fields);
   } catch (e) {
     console.error("generateContractFiles:", e);
     return send(chat,
-      `❌ Не удалось сформировать PDF: ${esc(String(e).slice(0, 200))}\nПопробуйте ещё раз или напишите диспетчеру.`,
+      t("❌ Не удалось сформировать PDF.\nПопробуйте ещё раз или напишите диспетчеру."),
       driverKb(false));
   }
   const now = new Date().toISOString();
@@ -1466,9 +1517,7 @@ async function finishContract(chat: number, tgId: number, d: Driver, payload: Re
   }
 
   await send(chat,
-    "✅ Анкета принята. Черновик договора <b>отправлен сотрудникам на подпись</b>.\n\n" +
-    "Вам придёт <b>подписанный файл</b> в этот чат только после того, как админ загрузит его в бота.\n" +
-    "Смена уже доступна; статус «подписан» появится после загрузки файла админом.",
+    t("✅ Анкета принята. Черновик договора <b>отправлен сотрудникам на подпись</b>.\n\nВам придёт <b>подписанный файл</b> в этот чат только после того, как админ загрузит его в бота.\nСмена уже доступна; статус «подписан» появится после загрузки файла админом."),
     driverKb(false));
 }
 
@@ -2119,7 +2168,7 @@ async function bulkChargeParkDrivers(
 async function askVpnPaymentConfirm(chat: number, p: Park, d: Driver, link: Link) {
   const contract = await getContract(d.id);
   if (!unlocked(link, contract)) {
-    return send(chat, "🔒 VPN для новых водителей доступен после статуса договора «подписан».", driverKb(false));
+    return send(chat, t("🔒 VPN для новых водителей доступен после статуса договора «подписан»."), driverKb(false));
   }
   const vpn = await getVpn(d.id);
   if (vpn?.status === "active" && vpn.access_uri) {
@@ -2129,20 +2178,16 @@ async function askVpnPaymentConfirm(chat: number, p: Park, d: Driver, link: Link
   d = await refresh(p, d);
   if (d.balance < VPN_PRICE) {
     return send(chat,
-      `❌ Недостаточно средств для VPN: нужно ${money(VPN_PRICE)}, на балансе ${money(d.balance)}.`,
+      t("❌ Недостаточно средств для VPN: нужно {0}, на балансе {1}.", money(VPN_PRICE), money(d.balance)),
       driverKb(false));
   }
 
   return send(chat,
-    `🔐 <b>Подтверждение платежа VPN</b>\n\n` +
-    `С баланса Яндекс Про будет списано <b>${money(VPN_PRICE)}</b> за первый месяц.\n` +
-    `На балансе сейчас: <b>${money(d.balance)}</b>\n` +
-    `После списания: <b>${money(d.balance - VPN_PRICE)}</b>\n\n` +
-    `Далее — автопродление раз в ~30 дней. При нехватке средств доступ отключится.\n\n` +
-    `Подтверждаете оплату?`,
+    t("🔐 <b>Подтверждение платежа VPN</b>\n\nС баланса Яндекс Про будет списано <b>{0}</b> за первый месяц.\nНа балансе сейчас: <b>{1}</b>\nПосле списания: <b>{2}</b>\n\nДалее — автопродление раз в ~30 дней. При нехватке средств доступ отключится.\n\nПодтверждаете оплату?",
+      money(VPN_PRICE), money(d.balance), money(d.balance - VPN_PRICE)),
     {
       inline_keyboard: [
-        [btn(`✅ Оплатить ${money(VPN_PRICE)}`, "VOK"), btn("❌ Отмена", "R")],
+        [btn(t("✅ Оплатить {0}", money(VPN_PRICE)), "VOK"), btn(t("❌ Отмена"), "R")],
       ],
     });
 }
@@ -2247,11 +2292,10 @@ async function enforceVpnIpBan(
   try {
     await ensureBotSettings();
     if (vpn.telegram_id) {
+      const t = await driverT(Number(vpn.telegram_id));
       await send(
         Number(vpn.telegram_id),
-        "⛔️ <b>VPN отключён</b>: ключ использовали на <b>втором устройстве</b> (другой IP).\n\n" +
-          "Ключ больше не действует. Напишите диспетчеру, если это ошибка, " +
-          "или нажмите «Получить VPN» после разрешения — будет новый ключ.",
+        t("⛔️ <b>VPN отключён</b>: ключ использовали на <b>втором устройстве</b> (другой IP).\n\nКлюч больше не действует. Напишите диспетчеру, если это ошибка, или нажмите «Получить VPN» после разрешения — будет новый ключ."),
       );
     }
   } catch (e) {
@@ -2312,7 +2356,7 @@ async function wrapStoredVpnUri(vpn: VpnRow): Promise<VpnRow> {
 async function issueVpn(chat: number, tgId: number, p: Park, d: Driver, link: Link) {
   const contract = await getContract(d.id);
   if (!unlocked(link, contract)) {
-    return send(chat, "🔒 VPN для новых водителей доступен после статуса договора «подписан».", driverKb(false));
+    return send(chat, t("🔒 VPN для новых водителей доступен после статуса договора «подписан»."), driverKb(false));
   }
   let vpn = await getVpn(d.id);
   if (vpn?.status === "active" && vpn.access_uri) {
@@ -2333,13 +2377,13 @@ async function issueVpn(chat: number, tgId: number, p: Park, d: Driver, link: Li
   d = await refresh(p, d);
   if (!alreadyPaid && d.balance < VPN_PRICE) {
     return send(chat,
-      `❌ Недостаточно средств для VPN: нужно ${money(VPN_PRICE)}, на балансе ${money(d.balance)}.`,
+      t("❌ Недостаточно средств для VPN: нужно {0}, на балансе {1}.", money(VPN_PRICE), money(d.balance)),
       driverKb(false));
   }
 
   await send(chat, alreadyPaid
-    ? "⏳ Выдаю VPN-ключ (месяц уже оплачен)…"
-    : "⏳ Выдаю VPN-ключ и списываю первый месяц…");
+    ? t("⏳ Выдаю VPN-ключ (месяц уже оплачен)…")
+    : t("⏳ Выдаю VPN-ключ и списываю первый месяц…"));
   let creds;
   try {
     creds = await vpnIssuer.createUser({
@@ -2349,7 +2393,7 @@ async function issueVpn(chat: number, tgId: number, p: Park, d: Driver, link: Li
     });
   } catch (e) {
     console.error("vpn create:", e);
-    return send(chat, "❌ Не удалось создать VPN-ключ. Попробуйте позже или обратитесь к диспетчеру.", driverKb(false));
+    return send(chat, t("❌ Не удалось создать VPN-ключ. Попробуйте позже или обратитесь к диспетчеру."), driverKb(false));
   }
 
   const wrapped = await toDriverAccessUri(creds.accessUri, creds.providerUserId);
@@ -2367,7 +2411,7 @@ async function issueVpn(chat: number, tgId: number, p: Park, d: Driver, link: Li
     ip_ban_ips: null,
   }, { onConflict: "driver_id" }).select().single();
   if (error || !row) {
-    return send(chat, "❌ Ошибка записи VPN. Попробуйте позже.", driverKb(false));
+    return send(chat, t("❌ Ошибка записи VPN. Попробуйте позже."), driverKb(false));
   }
   await sb.from("i2_vpn_ip_sightings").delete().eq("vpn_id", row.id);
 
@@ -2385,7 +2429,7 @@ async function issueVpn(chat: number, tgId: number, p: Park, d: Driver, link: Li
       await sb.from("i2_vpn").update({
         status: "disabled", disabled_reason: "списание не прошло",
       }).eq("id", row.id);
-      return send(chat, "❌ Не удалось списать оплату VPN. Ключ не активирован.", driverKb(false));
+      return send(chat, t("❌ Не удалось списать оплату VPN. Ключ не активирован."), driverKb(false));
     }
   }
 
@@ -2404,47 +2448,37 @@ async function issueVpn(chat: number, tgId: number, p: Park, d: Driver, link: Li
   }
 
   const stubNote = creds.provider === "stub"
-    ? "\n\n⚠️ Сейчас включена заглушка VPN (нет панели в env). Ключ тестовый, в клиент не подключайте."
+    ? "\n\n" + t("⚠️ Ключ тестовый, в клиент не подключайте.")
     : "";
 
   if (!alreadyPaid) {
     await send(chat,
-      `💳 <b>Платёж подтверждён</b>\n\n` +
-      `Услуга: VPN Интерсити 2 (1 месяц)\n` +
-      `Списано: <b>${money(VPN_PRICE)}</b>\n` +
-      `Баланс после оплаты: <b>${money(balAfter)}</b>\n` +
-      `Следующее списание: ${fmt(next.toISOString())}`,
+      t("💳 <b>Платёж подтверждён</b>\n\nУслуга: VPN Интерсити 2 (1 месяц)\nСписано: <b>{0}</b>\nБаланс после оплаты: <b>{1}</b>\nСледующее списание: {2}",
+        money(VPN_PRICE), money(balAfter), fmt(next.toISOString())),
       driverKb(false));
   }
 
-  await send(chat,
-    `✅ VPN подключён.` +
-    stubNote);
+  await send(chat, t("✅ VPN подключён.") + stubNote);
   await sendVpnKey(chat, wrapped.accessUri);
 }
 
 async function sendVpnKey(
   chat: number,
   uri: string,
-  opts: { repaired?: boolean } = {},
+  opts: { repaired?: boolean; translate?: typeof t } = {},
 ) {
+  const tr = opts.translate ?? t;
   const brand = vpnProfileTitle();
   const link = withVpnProfileFragment(uri, brand);
   const refreshHint = opts.repaired
-    ? "\n\nВ INCY нажмите <b>обновить подписку</b> (или удалите профиль и импортируйте ссылку заново)."
-    : "\n\nПосле импорта в INCY нажмите <b>обновить подписку</b>.";
+    ? tr("В INCY нажмите <b>обновить подписку</b> (или удалите профиль и импортируйте ссылку заново).")
+    : tr("После импорта в INCY нажмите <b>обновить подписку</b>.");
   await send(chat,
     `🔐 <b>${esc(brand)}</b>\n\n` +
-    "Как подключить в <b>INCY</b>:\n" +
-    "1. Откройте INCY → добавить подписку / по ссылке\n" +
-    "2. Вставьте ссылку ниже (нажмите, чтобы скопировать)\n" +
-    "3. Обновите подписку в INCY — появятся серверы\n\n" +
+    tr("Как подключить в <b>INCY</b>:\n1. Откройте INCY → добавить подписку / по ссылке\n2. Вставьте ссылку ниже (нажмите, чтобы скопировать)\n3. Обновите подписку в INCY — появятся серверы") + "\n\n" +
     `<code>${esc(link)}</code>\n\n` +
-    "В списке серверов выберите <b>🇷🇺 Whitelist · Россия</b>, если нужен домашний IP.\n" +
-    "⚠️ Ключ <b>только на одно устройство</b> — не передавайте второму телефону.\n" +
-    "При обновлении подписки со 2-го IP ключ <b>отключится автоматически</b>.\n" +
-    "Подойдут также Happ, Hiddify, v2rayNG." +
-    refreshHint);
+    tr("В списке серверов выберите <b>🇷🇺 Whitelist · Россия</b>, если нужен домашний IP.\n⚠️ Ключ <b>только на одно устройство</b> — не передавайте второму телефону.\nПри обновлении подписки со 2-го IP ключ <b>отключится автоматически</b>.\nПодойдут также Happ, Hiddify, v2rayNG.") +
+    "\n\n" + refreshHint);
 }
 
 /**
@@ -2597,6 +2631,7 @@ async function issueVpnToDriver(driverId: string): Promise<Record<string, unknow
   if (!linkRow?.telegram_id) throw new Error("telegram_id not linked");
   const tgId = Number(linkRow.telegram_id);
   const chat = tgId;
+  const t = await driverT(tgId);
   let d = { ...d0, balance: Number(d0.balance) } as Driver;
   const link = linkRow as Link;
 
@@ -2608,8 +2643,8 @@ async function issueVpnToDriver(driverId: string): Promise<Record<string, unknow
       }
       vpn = await wrapStoredVpnUri(vpn);
     }
-    await send(chat, "🔐 Ключ VPN отправлен повторно. Повторного списания нет.");
-    await sendVpnKey(chat, vpn.access_uri!, { repaired: true });
+    await send(chat, t("🔐 Ключ VPN отправлен повторно. Повторного списания нет."));
+    await sendVpnKey(chat, vpn.access_uri!, { repaired: true, translate: t });
     return {
       ok: true,
       action: "resent",
@@ -2625,8 +2660,8 @@ async function issueVpnToDriver(driverId: string): Promise<Record<string, unknow
   d = await refresh(p, d);
   if (!alreadyPaid && d.balance < VPN_PRICE) {
     await send(chat,
-      `❌ Недостаточно средств для VPN: нужно ${money(VPN_PRICE)}, на балансе ${money(d.balance)}.`,
-      driverKb(false));
+      t("❌ Недостаточно средств для VPN: нужно {0}, на балансе {1}.", money(VPN_PRICE), money(d.balance)),
+      driverKb(false, t));
     return { ok: false, error: "insufficient_balance", balance: d.balance, telegram_id: tgId };
   }
 
@@ -2690,12 +2725,11 @@ async function issueVpnToDriver(driverId: string): Promise<Record<string, unknow
 
   await send(chat,
     charged
-      ? `✅ VPN подключён. Списано <b>${money(VPN_PRICE)}</b> за месяц.\n` +
-        `Баланс после оплаты: <b>${money(balAfter)}</b>.\n` +
-        `Следующее списание: ${fmt(next.toISOString())}.`
-      : "✅ VPN подключён. Месяц уже был оплачен, повторного списания нет.",
-    driverKb(false));
-  await sendVpnKey(chat, wrapped.accessUri);
+      ? t("✅ VPN подключён. Списано <b>{0}</b> за месяц.\nБаланс после оплаты: <b>{1}</b>.\nСледующее списание: {2}.",
+        money(VPN_PRICE), money(balAfter), fmt(next.toISOString()))
+      : t("✅ VPN подключён. Месяц уже был оплачен, повторного списания нет."),
+    driverKb(false, t));
+  await sendVpnKey(chat, wrapped.accessUri, { translate: t });
 
   let panel: Record<string, unknown> | null = null;
   try {
@@ -2745,8 +2779,9 @@ async function processVpnBilling(p: Park) {
         disabled_reason: `недостаточно средств на балансе (${money(d.balance)}), нужно ${money(price)}`,
       }).eq("id", row.id);
       if (row.telegram_id) {
+        const t = await driverT(Number(row.telegram_id));
         await send(Number(row.telegram_id),
-          `🔐 VPN отключён: на балансе ${money(d.balance)}, нужно ${money(price)} для продления.`);
+          t("🔐 VPN отключён: на балансе {0}, нужно {1} для продления.", money(d.balance), money(price)));
       }
       continue;
     }
@@ -3089,9 +3124,7 @@ async function sendStaffDecisionToDriver(opts: {
     const n = Number(opts.driverTgMessageId);
     if (Number.isFinite(n)) replyTgMsg = n;
   }
-  const driverText =
-    `💬 <b>Сообщение от диспетчера</b>\n\n` +
-    esc(opts.text);
+  const driverText = await driverDispatchText(targetTg, opts.text);
   const res = await send(targetTg, driverText, undefined, replyTgMsg);
   const mid = Number(res?.result?.message_id);
   if (Number.isFinite(mid)) {
@@ -3193,9 +3226,7 @@ async function sendDispatchFirstAck(row: {
     staff_telegram_id: null,
     reply_to_id: row.id,
   });
-  const driverText =
-    `💬 <b>Сообщение от диспетчера</b>\n\n` +
-    esc(DISPATCH_FIRST_ACK_TEXT);
+  const driverText = await driverDispatchText(targetTg, DISPATCH_FIRST_ACK_TEXT);
   let replyTgMsg: number | undefined;
   if (row.driver_tg_message_id) {
     const n = Number(row.driver_tg_message_id);
@@ -3279,7 +3310,7 @@ async function acceptDriverDispatchPhoto(
 ) {
   const media = dispatchMediaFromMessage(msg);
   if (!media) {
-    await send(chat, "Пришлите фото или текст. Отмена: /cancel.");
+    await send(chat, t("Пришлите фото или текст. Отмена: /cancel."));
     return;
   }
   const body = dispatchPhotoBody(msg?.caption ? String(msg.caption) : "");
@@ -3304,14 +3335,14 @@ async function acceptDriverDispatchPhoto(
   await setDialog(tgId, "dispatch_compose", { album_until: Date.now() + DISPATCH_ALBUM_MS });
   await notifyStaffDriverMessage(row);
   await send(chat,
-    "✅ Фото отправлено диспетчеру. Ответ придёт в этот чат.",
+    t("✅ Фото отправлено диспетчеру. Ответ придёт в этот чат."),
     driverKb(!!(await loadStaff(sb, tgId))));
 }
 
 async function acceptDriverDispatchText(chat: number, tgId: number, raw: string, linkedDriverId?: string | null) {
   const body = clipBody(raw);
   if (body.length < 2) {
-    await send(chat, "Слишком коротко. Напишите текст или /cancel.");
+    await send(chat, t("Слишком коротко. Напишите текст или /cancel."));
     return;
   }
   // если есть pending-заявка этого TG — привяжем к ней
@@ -3340,7 +3371,7 @@ async function acceptDriverDispatchText(chat: number, tgId: number, raw: string,
   await clearDialog(tgId);
   await notifyStaffDriverMessage(row);
   await send(chat,
-    "✅ Сообщение отправлено диспетчеру. Ответ придёт в этот чат.",
+    t("✅ Сообщение отправлено диспетчеру. Ответ придёт в этот чат."),
     driverKb(!!(await loadStaff(sb, tgId))));
 }
 
@@ -3353,7 +3384,7 @@ async function acceptStaffComposePhoto(
 ) {
   const media = dispatchMediaFromMessage(msg);
   if (!media) {
-    await send(chat, "Пришлите фото или текст. Отмена: /cancel.");
+    await send(chat, t("Пришлите фото или текст. Отмена: /cancel."));
     return;
   }
   const body = dispatchPhotoBody(msg?.caption ? String(msg.caption) : "");
@@ -3391,8 +3422,10 @@ async function acceptStaffComposePhoto(
     telegram_file_id: media.fileId,
     telegram_file_unique_id: media.uniqueId,
   });
-  const captionBody = body === "📷 Фото" ? "📷 Фото" : esc(clipBody(body, 900));
-  const driverCaption = `💬 <b>Сообщение от диспетчера</b>\n\n${captionBody}`;
+  const driverCaption = await driverDispatchText(
+    targetTg,
+    body === "📷 Фото" ? "📷 Фото" : clipBody(body, 900),
+  );
   const res = await sendDispatchMediaToChat(
     targetTg,
     media.fileId,
@@ -3480,9 +3513,7 @@ async function acceptStaffComposeText(
     staff_telegram_id: staff.telegram_id,
     reply_to_id: replyToId,
   });
-  const driverText =
-    `💬 <b>Сообщение от диспетчера</b>\n\n` +
-    esc(body);
+  const driverText = await driverDispatchText(targetTg, body);
   const res = await send(
     targetTg,
     driverText,
@@ -3518,8 +3549,7 @@ async function acceptStaffComposeText(
 
 async function askPhone(chat: number) {
   await send(chat,
-    "👋 <b>Бот парка «Интерсити 2»</b>\n\n" +
-    "Выберите режим. Сотрудникам из whitelist достаточно /start (или отправить контакт).",
+    t("👋 <b>Бот парка «Интерсити 2»</b>\n\nВыберите режим. Сотрудникам из whitelist достаточно /start (или отправить контакт)."),
     { remove_keyboard: true });
   const [text, kb] = pathChoiceText("Водитель");
   await send(chat, text, { inline_keyboard: kb });
@@ -3535,27 +3565,26 @@ async function beginNewDriver(chat: number, tgId: number) {
     ...keptInviteFields(prev?.payload),
   });
   const refHint = keep.referral_code_used
-    ? `\n🎁 Приглашение: код <code>${esc(keep.referral_code_used)}</code>\n`
+    ? "\n" + t("🎁 Приглашение: код <code>{0}</code>", esc(keep.referral_code_used)) + "\n"
     : "";
   await send(chat,
-    "🆕 <b>Новый водитель</b>\n\n" +
-    "Заполните анкету → заявка уйдёт сотрудникам парка.\n" +
-    "В парк добавим <b>только после подтверждения</b> админом или сотрудником.\n" +
-    "После добавления спишется <b>3000 ₽</b> — плата за подключение.\n" +
-    "Трудовой договор — по желанию позже." +
-    refHint + "\n" +
-    "Введите <b>ФИО</b> как в водительском удостоверении (Фамилия Имя Отчество):",
+    t("🆕 <b>Новый водитель</b>") + "\n\n" +
+    t("Заполните анкету → заявка уйдёт сотрудникам парка.") + "\n" +
+    t("В парк добавим <b>только после подтверждения</b> админом или сотрудником.") + "\n" +
+    t("После добавления спишется <b>3000 ₽</b> — плата за подключение.") + "\n" +
+    t("Трудовой договор — по желанию позже.") + refHint + "\n" +
+    t("Введите <b>ФИО</b> как в водительском удостоверении (Фамилия Имя Отчество):"),
     { remove_keyboard: true });
 }
 
 async function askCity(chat: number) {
   await send(chat,
-    "Выберите <b>город</b> работы.",
+    t("Выберите <b>город</b> работы."),
     {
       inline_keyboard: [
-        [btn("🏙 Санкт-Петербург", "NCY|spb")],
-        [btn("🏙 Москва", "NCY|msk")],
-        [btn("Другой город → СПб", "NCY|other")],
+        [btn(`🏙 ${cityLabel("spb")}`, "NCY|spb")],
+        [btn(`🏙 ${cityLabel("msk")}`, "NCY|msk")],
+        [btn(cityLabel("other"), "NCY|other")],
       ],
     });
 }
@@ -3563,10 +3592,10 @@ async function askCity(chat: number) {
 /** Город при «Включить смену»: СПб/другой → 6%, Москва → 8% (после оплаты). */
 function shiftCityKeyboard(): Btn[][] {
   return [
-    [btn("🏙 Санкт-Петербург", "SCY|spb")],
-    [btn("🏙 Москва", "SCY|msk")],
-    [btn("Другой город → СПб", "SCY|other")],
-    [btn("⬅️ Назад", "R")],
+    [btn(`🏙 ${cityLabel("spb")}`, "SCY|spb")],
+    [btn(`🏙 ${cityLabel("msk")}`, "SCY|msk")],
+    [btn(cityLabel("other"), "SCY|other")],
+    [btn(t("⬅️ Назад"), "R")],
   ];
 }
 
@@ -3575,9 +3604,9 @@ async function askShiftCity(
   msgId?: number,
 ): Promise<void> {
   const text =
-    "🛒 <b>Включить смену</b>\n\n" +
-    "Выберите <b>город</b> работы.\n" +
-    "Если вы в другом городе — выбирайте Санкт-Петербург.";
+    t("🛒 <b>Включить смену</b>") + "\n\n" +
+    t("Выберите <b>город</b> работы.") + "\n" +
+    t("Если вы в другом городе — выбирайте Санкт-Петербург.");
   const kb = shiftCityKeyboard();
   if (msgId != null) {
     await edit(chat, msgId, text, kb);
@@ -3627,13 +3656,12 @@ async function notifyStaffNewApplication(
 async function beginExistingDriver(chat: number, tgId: number) {
   await setDialog(tgId, "exist_yandex_phone", {});
   const smsHint = smsAuthDisabled()
-    ? "SMS-подтверждение временно отключено — после номера откроется кабинет."
-    : "На этот номер придёт SMS с кодом подтверждения.";
+    ? t("SMS-подтверждение временно отключено — после номера откроется кабинет.")
+    : t("На этот номер придёт SMS с кодом подтверждения.");
   await send(chat,
-    "✅ <b>Уже работаю</b>\n\n" +
-    "Введите <b>номер телефона из Яндекс Про</b> текстом (+7… / 8…).\n" +
-    "Telegram может быть на другом номере — это нормально.\n" +
-    smsHint,
+    t("✅ <b>Уже работаю</b>") + "\n\n" +
+    t("Введите <b>номер телефона из Яндекс Про</b> текстом (+7… / 8…).") + "\n" +
+    t("Telegram может быть на другом номере — это нормально.") + "\n" + smsHint,
     { remove_keyboard: true });
 }
 
@@ -3657,9 +3685,9 @@ async function finishParkAddAndOpenCabinet(
   const { data: d0 } = await sb.from("drivers").select("*").eq("id", driverId).maybeSingle();
   const d = { ...(d0 as Driver), balance: Number(d0?.balance || 0) };
   const staffMember = await loadStaff(sb, tgId);
+  const t = await driverT(tgId);
   await send(chat,
-    "✅ <b>Вы в парке «Интерсити 2»</b>. Можно включать смену.\n" +
-    "Трудовой договор — кнопкой «📄 Трудовой договор», когда будете готовы.",
+    t("✅ <b>Вы в парке «Интерсити 2»</b>. Можно включать смену.\nТрудовой договор — кнопкой «📄 Трудовой договор», когда будете готовы."),
     driverKb(!!staffMember));
   const link: Link = {
     telegram_id: tgId, driver_id: driverId, phone: fleetPhone, is_existing: false, path: "new",
@@ -3670,34 +3698,32 @@ async function finishParkAddAndOpenCabinet(
 
 async function askYandexPhone(chat: number) {
   const smsHint = smsAuthDisabled()
-    ? "SMS-подтверждение временно отключено."
-    : "На этот номер придёт SMS с кодом подтверждения.";
+    ? t("SMS-подтверждение временно отключено.")
+    : t("На этот номер придёт SMS с кодом подтверждения.");
   await send(chat,
-    "Введите <b>номер телефона из Яндекс Про</b> текстом (+7… / 8…).\n" +
-    "Если Telegram на другом номере — это нормально.\n" +
-    smsHint,
+    t("Введите <b>номер телефона из Яндекс Про</b> текстом (+7… / 8…).") + "\n" +
+    t("Если Telegram на другом номере — это нормально.") + "\n" + smsHint,
     { remove_keyboard: true });
 }
 
 async function askOtpCode(chat: number, phone: string, purpose: OtpPurpose) {
   const masked = phone.length >= 4 ? `***${phone.slice(-4)}` : phone;
   await send(chat,
-    `📨 На номер <b>${esc(masked)}</b> отправили SMS с <b>4-значным</b> кодом.\n` +
-    "Введите код из сообщения:",
+    t("📨 На номер <b>{0}</b> отправили SMS с <b>4-значным</b> кодом.\nВведите код из сообщения:", esc(masked)),
     otpResendKb(purpose));
 }
 
 async function askEmploymentType(chat: number) {
   await send(chat,
-    "Выберите <b>тип занятости</b> (как в Яндекс Диспетчерской):\n\n" +
-    "• <b>Штатный</b> — нет ИП и нет самозанятости (обычный водитель парка)\n" +
-    "• <b>Самозанятый</b> — стоит на учёте «Мой налог»\n" +
-    "• <b>ИП</b> — индивидуальный предприниматель",
+    t("Выберите <b>тип занятости</b> (как в Яндекс Диспетчерской):") + "\n\n" +
+    t("• <b>Штатный</b> — нет ИП и нет самозанятости (обычный водитель парка)") + "\n" +
+    t("• <b>Самозанятый</b> — стоит на учёте «Мой налог»") + "\n" +
+    t("• <b>ИП</b> — индивидуальный предприниматель"),
     {
       inline_keyboard: [
-        [btn("👔 Штатный (без ИП/СМЗ)", "NET|park_employee")],
-        [btn("🧾 Самозанятый", "NET|selfemployed")],
-        [btn("🏢 ИП", "NET|individual_entrepreneur")],
+        [btn(t("👔 Штатный (без ИП/СМЗ)"), "NET|park_employee")],
+        [btn(t("🧾 Самозанятый"), "NET|selfemployed")],
+        [btn(t("🏢 ИП"), "NET|individual_entrepreneur")],
       ],
     });
 }
@@ -3712,10 +3738,10 @@ async function handleYandexPhoneInput(
   staffByPhone: Staff | null,
   p: Park | null,
 ) {
-  if (!p) return send(chat, "Парк «Интерсити 2» не настроен.");
+  if (!p) return send(chat, t("Парк «Интерсити 2» не настроен."));
   const phone = toFleetPhone(rawPhone);
   if (!phone) {
-    return send(chat, "Не понял номер. Введите ещё раз, например <code>+79991234567</code>.");
+    return send(chat, t("Не понял номер. Введите ещё раз, например <code>+79991234567</code>."));
   }
 
   if (smsAuthDisabled()) {
@@ -3724,9 +3750,7 @@ async function handleYandexPhoneInput(
   }
 
   if (!smsConfigured()) {
-    return send(chat,
-      "⚠️ SMS-подтверждение не настроено (нет <code>SMS_RU_API_ID</code>).\n" +
-      "Администратору: добавьте secret в Edge Function и передеплойте.");
+    return send(chat, "⚠️ " + t("SMS-подтверждение недоступно. Обратитесь к администратору."));
   }
 
   const purpose: OtpPurpose = existingPath ? "exist_yandex" : "new_yandex";
@@ -3753,7 +3777,7 @@ async function completeYandexPhoneAfterOtp(
   staffByPhone: Staff | null,
   p: Park | null,
 ) {
-  if (!p) return send(chat, "Парк «Интерсити 2» не настроен.");
+  if (!p) return send(chat, t("Парк «Интерсити 2» не настроен."));
 
   if (existingPath) {
     const existing = await findInParkByPhone(sb, phone);
@@ -3765,7 +3789,7 @@ async function completeYandexPhoneAfterOtp(
       });
       await clearDialog(tgId);
       const st = staffByPhone || await loadStaff(sb, tgId);
-      await send(chat, `✅ Привязали, <b>${esc(d.first_name || fullName(d))}</b>.`, driverKb(!!st));
+      await send(chat, t("✅ Привязали, <b>{0}</b>.", esc(d.first_name || fullName(d))), driverKb(!!st));
       const link: Link = {
         telegram_id: tgId, driver_id: d.id, phone, is_existing: true, path: "existing",
       };
@@ -3780,8 +3804,7 @@ async function completeYandexPhoneAfterOtp(
     }
     await setDialog(tgId, "exist_yandex_phone", {});
     return send(chat,
-      `😔 Номер <b>${esc(phone)}</b> не найден в «Интерсити 2».\n` +
-      "Проверьте номер в Яндекс Про или /start → «🆕 Новый водитель».");
+      t("😔 Номер <b>{0}</b> не найден в «Интерсити 2».\nПроверьте номер в Яндекс Про или /start → «🆕 Новый водитель».", esc(phone)));
   }
 
   const dialog = await getDialog(tgId);
@@ -3816,7 +3839,7 @@ async function completeYandexPhoneAfterOtp(
     await clearDialog(tgId);
     const st = staffByPhone || await loadStaff(sb, tgId);
     await send(chat,
-      `✅ Этот номер уже в парке, <b>${esc(d.first_name || fullName(d))}</b>. Открываю кабинет.`,
+      t("✅ Этот номер уже в парке, <b>{0}</b>. Открываю кабинет.", esc(d.first_name || fullName(d))),
       driverKb(!!st));
     const link: Link = {
       telegram_id: tgId, driver_id: d.id, phone, is_existing: false, path: "new",
@@ -3834,13 +3857,13 @@ async function askCarLetter(chat: number) {
   const meta = catalogMeta();
   const letters = catalogBrandLetters();
   const lines = [
-    "✅ Телефон Яндекс Про подтверждён.",
+    t("✅ Телефон Яндекс Про подтверждён."),
     "",
-    "🚗 Выберите <b>марку</b> из классификатора Яндекс Про (СПб).",
-    `Каталог: <b>${meta.brands}</b> марок · <b>${meta.models}</b> моделей` +
-      (meta.pageUpdated ? ` · обновлён ${esc(meta.pageUpdated)}` : "") + ".",
+    t("🚗 Выберите <b>марку</b> из классификатора Яндекс Про (СПб)."),
+    t("Каталог: <b>{0}</b> марок · <b>{1}</b> моделей", meta.brands, meta.models) +
+      (meta.pageUpdated ? " · " + t("обновлён {0}", esc(meta.pageUpdated)) : "") + ".",
     "",
-    "Сначала буква марки:",
+    t("Сначала буква марки:"),
   ];
   const kb: Btn[][] = [];
   for (let i = 0; i < letters.length; i += 6) {
@@ -3856,8 +3879,8 @@ async function askCarBrand(chat: number, letter: string, page = 0) {
   const slice = brands.slice(from, from + BRAND_PAGE);
   const totalPages = Math.max(1, Math.ceil(brands.length / BRAND_PAGE) || 1);
   const lines = [
-    `🚗 Марки на «<b>${esc(letter)}</b>» · стр. ${page + 1}/${totalPages} · ${brands.length} шт.`,
-    "Выберите марку кнопкой (текст не нужен):",
+    t("🚗 Марки на «<b>{0}</b>» · стр. {1}/{2} · {3} шт.", esc(letter), page + 1, totalPages, brands.length),
+    t("Выберите марку кнопкой (текст не нужен):"),
   ];
   const kb: Btn[][] = [];
   for (let i = 0; i < slice.length; i++) {
@@ -3867,7 +3890,7 @@ async function askCarBrand(chat: number, letter: string, page = 0) {
   if (page > 0) nav.push(btn("⬅️", `NCBL|${letter}|${page - 1}`));
   if (from + BRAND_PAGE < brands.length) nav.push(btn("➡️", `NCBL|${letter}|${page + 1}`));
   if (nav.length) kb.push(nav);
-  kb.push([btn("↩️ К буквам", "NCBR")]);
+  kb.push([btn(t("↩️ К буквам"), "NCBR")]);
   await send(chat, lines.join("\n"), { inline_keyboard: kb });
 }
 
@@ -3878,30 +3901,29 @@ async function askCarModel(chat: number, brand: string, page = 0) {
   const slice = models.slice(from, from + MODEL_PAGE);
   const totalPages = Math.max(1, Math.ceil(models.length / MODEL_PAGE));
   const lines = [
-    `🚗 Марка: <b>${esc(brand)}</b> · стр. ${page + 1}/${totalPages} · ${models.length} моделей`,
-    "Выберите <b>модель</b> кнопкой (класс из классификатора):",
+    t("🚗 Марка: <b>{0}</b> · стр. {1}/{2} · {3} моделей", esc(brand), page + 1, totalPages, models.length),
+    t("Выберите <b>модель</b> кнопкой (класс из классификатора):"),
   ];
   const kb: Btn[][] = [];
   slice.forEach((m, i) => {
     const idx = from + i;
-    const label = `${m.model} · ${formatCatalogClass(m.default_class)}`;
+    const label = `${m.model} · ${classLabel(m.default_class)}`;
     kb.push([btn(label.slice(0, 64), `NCM|${idx}`)]);
   });
   const nav: Btn[] = [];
   if (page > 0) nav.push(btn("⬅️", `NCML|${page - 1}`));
   if (from + MODEL_PAGE < models.length) nav.push(btn("➡️", `NCML|${page + 1}`));
   if (nav.length) kb.push(nav);
-  kb.push([btn("↩️ К маркам", "NCBR")]);
+  kb.push([btn(t("↩️ К маркам"), "NCBR")]);
   await send(chat, lines.join("\n"), { inline_keyboard: kb });
 }
 
 async function beginVuAfterCar(chat: number, tgId: number, payload: Record<string, unknown>) {
   await setDialog(tgId, "new_vu", payload);
-  const cls = payload.car_class ? formatCatalogClass(payload.car_class as CarClass) : "—";
+  const cls = payload.car_class ? classLabel(payload.car_class as CarClass) : "—";
   await send(chat,
-    `✅ Авто: <b>${esc(String(payload.car_brand || ""))} ${esc(String(payload.car_model || ""))}</b>\n` +
-    `Класс/тариф: <b>${esc(cls)}</b>\n\n` +
-    "Введите <b>номер водительского удостоверения</b>:",
+    t("✅ Авто: <b>{0} {1}</b>\nКласс/тариф: <b>{2}</b>\n\nВведите <b>номер водительского удостоверения</b>:",
+      esc(String(payload.car_brand || "")), esc(String(payload.car_model || "")), esc(cls)),
     { remove_keyboard: true });
 }
 
@@ -3921,7 +3943,7 @@ async function handleOtpCodeInput(
     const phone = stored || asPhone;
     if (!phone) {
       return send(chat,
-        "SMS временно отключено. Введите <b>номер телефона Яндекс Про</b> текстом (+7…).",
+        t("SMS временно отключено. Введите <b>номер телефона Яндекс Про</b> текстом (+7…)."),
         { remove_keyboard: true });
     }
     console.warn("otp step: SMS_AUTH_DISABLED on — completing without verify");
@@ -3977,10 +3999,11 @@ async function onMessage(msg: any) {
       if (result.telegramId) {
         try {
           await notifyDriverSigned(send, sb, driverId);
+          const t = await driverT(result.telegramId);
           await tg("sendDocument", {
             chat_id: result.telegramId,
             document: fileId,
-            caption: `📄 Подписанный трудовой договор — ${result.name || ""}`,
+            caption: t("📄 Подписанный трудовой договор — {0}", result.name || ""),
           });
         } catch (e) {
           console.error("send signed to driver:", e);
@@ -3997,7 +4020,7 @@ async function onMessage(msg: any) {
 
   if (msg.contact) {
     if (msg.contact.user_id !== tgId) {
-      await send(chat, "⛔ Отправьте <b>свой</b> номер кнопкой «📱 Отправить номер телефона».", PHONE_KB);
+      await send(chat, t("⛔ Отправьте <b>свой</b> номер кнопкой «📱 Отправить номер телефона»."), PHONE_KB());
       return;
     }
     const phone = String(msg.contact.phone_number || "");
@@ -4012,12 +4035,12 @@ async function onMessage(msg: any) {
       step === "new_otp_code" || step === "exist_otp_code"
     ) {
       return send(chat,
-        "Номер Яндекс Про введите <b>текстом</b> (не кнопкой контакта) — на него придёт SMS-код.",
+        t("Номер Яндекс Про введите <b>текстом</b> (не кнопкой контакта) — на него придёт SMS-код."),
         { remove_keyboard: true });
     }
     if (step === "new_self_phone") {
       const fleet = toFleetPhone(phone);
-      if (!fleet) return send(chat, "Не понял номер. Введите ещё раз или кнопкой контакта.");
+      if (!fleet) return send(chat, t("Не понял номер. Введите ещё раз или кнопкой контакта."));
       await setDialog(tgId, "new_yandex_phone", { ...dialog!.payload, selfemployed_phone: fleet });
       return askYandexPhone(chat);
     }
@@ -4027,10 +4050,14 @@ async function onMessage(msg: any) {
       await send(chat, "✅ Вход сотрудника по телефону из whitelist.", staffKeyboard(false));
       return openStaffHome(chat, staffByPhone, false);
     }
+    if (needsLanguageChoice(await readLanguage(sb, tgId), !!(await linkedDriver(tgId)), false)) {
+      await offerLanguage(chat, tgId, { ...(dialog?.payload || {}) }, dialog?.step || "start");
+      return;
+    }
     await send(chat,
-      "Сначала выберите режим на экране /start:\n«🆕 Новый водитель» или «✅ Уже работаю».",
+      t("Сначала выберите режим на экране /start:\n«🆕 Новый водитель» или «✅ Уже работаю»."),
       { remove_keyboard: true });
-    const [text, kb] = pathChoiceText("Водитель");
+    const [text, kb] = pathChoiceText(t("Водитель"));
     await send(chat, text, { inline_keyboard: kb });
     return;
   }
@@ -4049,24 +4076,41 @@ async function onMessage(msg: any) {
     dialog = null;
   }
 
+  const menuText = canonicalMenu(String(msg.text || ""));
+  const isStart = msg.text === "/start" || String(msg.text || "").startsWith("/start ");
+  // Language change is one tap and must not drop the open dialog, including dispatch compose.
+  if (menuText === BTN_LANGUAGE) {
+    await send(chat, languagePrompt, languageKeyboard());
+    return;
+  }
+  if (!isStart && needsLanguageChoice(await readLanguage(sb, tgId), !!linked, !!(staff && !linked))) {
+    const payload = { ...(dialog?.payload || {}) };
+    const resume = dialog?.step && dialog.step !== "await_language"
+      ? dialog.step
+      : String(payload.resume_step || "start");
+    if (dialog?.step !== "await_language") await offerLanguage(chat, tgId, payload, resume);
+    else await send(chat, languagePrompt, languageKeyboard());
+    return;
+  }
+
   // --- переписка: cancel / compose / кнопка ---
   if (msg.text === "/cancel" && dialog?.step && (
     dialog.step === "dispatch_compose" || dialog.step === "staff_msg_compose"
   )) {
     await clearDialog(tgId);
-    return send(chat, "Ок, отменил.", linked ? driverKb(!!staff) : (staff ? staffKeyboard(false) : undefined));
+    return send(chat, t("Ок, отменил."), linked ? driverKb(!!staff) : (staff ? staffKeyboard(false) : undefined));
   }
   if (dialog?.step === "dispatch_compose" && dispatchMediaFromMessage(msg)) {
     return acceptDriverDispatchPhoto(chat, tgId, msg, linked?.driver.id || null);
   }
   if (dialog?.step === "dispatch_compose" && unsupportedDispatchMedia(msg)) {
-    return send(chat, "В чат диспетчера можно отправить текст или фото. Отмена: /cancel.");
+    return send(chat, t("В чат диспетчера можно отправить текст или фото. Отмена: /cancel."));
   }
   if (dialog?.step === "dispatch_compose" && msg.text && !msg.text.startsWith("/")) {
     // Кнопки меню не должны уходить диспетчеру, пока открыт чат.
-    if (isDriverMenuButton(String(msg.text))) {
+    if (isDriverMenuButton(String(msg.text)) && menuText !== BTN_LANGUAGE) {
       await clearDialog(tgId);
-    } else {
+    } else if (menuText !== BTN_LANGUAGE) {
       return acceptDriverDispatchText(chat, tgId, String(msg.text), linked?.driver.id || null);
     }
   }
@@ -4079,41 +4123,38 @@ async function onMessage(msg: any) {
   if (staff && dialog?.step === "staff_msg_compose" && msg.text && !msg.text.startsWith("/")) {
     return acceptStaffComposeText(chat, tgId, staff, dialog.payload || {}, String(msg.text));
   }
-  if (msg.text === BTN_DISPATCH || msg.text === "/dispatch") {
+  if (menuText === BTN_DISPATCH || msg.text === "/dispatch") {
     return beginDriverDispatchCompose(chat, tgId);
   }
 
-  if (msg.text === "/start" || String(msg.text || "").startsWith("/start ")) {
+  if (isStart) {
     const startArg = String(msg.text || "").replace(/^\/start(?:@\w+)?\s*/i, "").trim();
     const refPayload = startArg ? await referralFromStartArg(startArg) : {};
+    if (staff && !linked) {
+      await clearDialog(tgId);
+      return openStaffHome(chat, staff, false);
+    }
+    if (needsLanguageChoice(await readLanguage(sb, tgId), !!linked, false)) {
+      await offerLanguage(chat, tgId, refPayload, "start");
+      return;
+    }
     await clearDialog(tgId);
     if (Object.keys(refPayload).length) {
       await setDialog(tgId, "path_choice", refPayload);
     }
-    if (staff && !linked) {
-      return openStaffHome(chat, staff, false);
-    }
     if (linked) {
       const p = await park();
-      if (!p) return send(chat, "Парк временно недоступен.", driverKb(!!staff));
+      if (!p) return send(chat, t("Парк временно недоступен."), driverKb(!!staff));
       const d = await refresh(p, linked.driver);
       const greet = staff
-        ? "Главное меню 👇\nДоступны кабинет водителя и кнопка <b>🛠 Админ</b>."
-        : "Главное меню бота «Интерсити 2» 👇";
+        ? t("Главное меню 👇\nДоступны кабинет водителя и кнопка <b>🛠 Админ</b>.")
+        : t("Главное меню бота «Интерсити 2» 👇");
       await send(chat, greet, driverKb(!!staff));
       const [text, kb] = await cabinet(p, d, linked.link);
       await send(chat, text, { inline_keyboard: kb });
       return;
     }
-    if (refPayload.invite_from_link) {
-      await send(chat,
-        "🎁 Вы пришли по приглашению водителя парка «Интерсити 2». Код подставится при регистрации, его можно изменить.");
-    } else if (refPayload.referral_code_used) {
-      await send(chat,
-        `🎁 Вы открыли бота по приглашению (<code>${esc(String(refPayload.referral_code_used))}</code>).` +
-        `\nПосле регистрации и подтверждения сотрудником с баланса спишется <b>${CONNECT_FEE} ₽</b> за подключение.`);
-    }
-    return askPhone(chat);
+    return showUnlinkedEntry(chat, refPayload);
   }
 
   // --- уже работаю: телефон Яндекс Про текстом + OTP ---
@@ -4129,12 +4170,12 @@ async function onMessage(msg: any) {
   // --- онбординг нового водителя ---
   if (dialog?.step?.startsWith("new_") && msg.text && !msg.text.startsWith("/")) {
     const p = await park();
-    if (!p) return send(chat, "Парк недоступен.");
+    if (!p) return send(chat, t("Парк недоступен."));
     const payload = { ...dialog.payload };
     if (dialog.step === "new_fio") {
       payload.full_name = String(msg.text).trim();
       if (payload.full_name.split(/\s+/).length < 2) {
-        return send(chat, "Нужны минимум фамилия и имя. Введите ФИО полностью:");
+        return send(chat, t("Нужны минимум фамилия и имя. Введите ФИО полностью:"));
       }
       await setDialog(tgId, "new_invite_code", payload);
       const view = inviteStepView(payload);
@@ -4152,19 +4193,19 @@ async function onMessage(msg: any) {
     }
     if (dialog.step === "new_self_phone") {
       const fleet = toFleetPhone(String(msg.text));
-      if (!fleet) return send(chat, "Введите телефон для «Мой налог», например <code>+79991234567</code>.");
+      if (!fleet) return send(chat, t("Введите телефон для «Мой налог», например <code>+79991234567</code>."));
       payload.selfemployed_phone = fleet;
       await setDialog(tgId, "new_yandex_phone", payload);
       return askYandexPhone(chat);
     }
     if (dialog.step === "new_ie_address") {
       payload.id_doc_address = String(msg.text).trim();
-      if (payload.id_doc_address.length < 5) return send(chat, "Укажите адрес регистрации ИП полностью:");
+      if (payload.id_doc_address.length < 5) return send(chat, t("Укажите адрес регистрации ИП полностью:"));
       const tax = String(payload.tax_system || "");
       if (tax === "USN" || tax === "USNP") {
         await setDialog(tgId, "new_ie_vat", payload);
-        return send(chat, "Работаете с НДС?", {
-          inline_keyboard: [[btn("Да, с НДС", "NVAT|1"), btn("Без НДС", "NVAT|0")]],
+        return send(chat, t("Работаете с НДС?"), {
+          inline_keyboard: [[btn(t("Да, с НДС"), "NVAT|1"), btn(t("Без НДС"), "NVAT|0")]],
         });
       }
       await setDialog(tgId, "new_yandex_phone", payload);
@@ -4177,13 +4218,13 @@ async function onMessage(msg: any) {
       return handleOtpCodeInput(chat, tgId, String(msg.text), false, staff, p);
     }
     if (dialog.step === "new_car_letter") {
-      await send(chat, "Выберите букву марки <b>кнопкой</b> ниже (ввод текстом отключён).");
+      await send(chat, t("Выберите букву марки <b>кнопкой</b> ниже (ввод текстом отключён)."));
       await setDialog(tgId, "new_car_letter", payload);
       return askCarLetter(chat);
     }
     if (dialog.step === "new_car_brand") {
       const letter = String(payload.car_letter || "A");
-      await send(chat, "Выберите марку <b>кнопкой</b> из списка (текст не принимается).");
+      await send(chat, t("Выберите марку <b>кнопкой</b> из списка (текст не принимается)."));
       await setDialog(tgId, "new_car_brand", payload);
       return askCarBrand(chat, letter, Number(payload.brand_page) || 0);
     }
@@ -4193,17 +4234,17 @@ async function onMessage(msg: any) {
         await setDialog(tgId, "new_car_letter", payload);
         return askCarLetter(chat);
       }
-      await send(chat, "Выберите модель <b>кнопкой</b> из списка (текст не принимается).");
+      await send(chat, t("Выберите модель <b>кнопкой</b> из списка (текст не принимается)."));
       await setDialog(tgId, "new_car_model", payload);
       return askCarModel(chat, brand, Number(payload.model_page) || 0);
     }
     if (dialog.step === "new_vu") {
       payload.license_number = String(msg.text).trim();
       if (String(payload.license_number).replace(/\s/g, "").length < 5) {
-        return send(chat, "Слишком короткий номер ВУ. Введите ещё раз:");
+        return send(chat, t("Слишком короткий номер ВУ. Введите ещё раз:"));
       }
       await setDialog(tgId, "new_vu_country", payload);
-      return send(chat, "Страна выдачи ВУ:", {
+      return send(chat, t("Страна выдачи ВУ:"), {
         inline_keyboard: [[
           btn("🇰🇬 KGZ", "NVC|kgz"),
           btn("🇷🇺 RUS", "NVC|rus"),
@@ -4213,14 +4254,14 @@ async function onMessage(msg: any) {
     }
     if (dialog.step === "new_vu_issue") {
       const iso = parseRuDate(String(msg.text));
-      if (!iso) return send(chat, "Дата выдачи ВУ в формате <b>ДД.ММ.ГГГГ</b>:");
+      if (!iso) return send(chat, t("Дата выдачи ВУ в формате <b>ДД.ММ.ГГГГ</b>:"));
       payload.license_issue = iso;
       await setDialog(tgId, "new_vu_expiry", payload);
-      return send(chat, "Срок действия ВУ <b>ДД.ММ.ГГГГ</b>:");
+      return send(chat, t("Срок действия ВУ <b>ДД.ММ.ГГГГ</b>:"));
     }
     if (dialog.step === "new_vu_expiry") {
       const iso = parseRuDate(String(msg.text));
-      if (!iso) return send(chat, "Срок действия ВУ в формате <b>ДД.ММ.ГГГГ</b>:");
+      if (!iso) return send(chat, t("Срок действия ВУ в формате <b>ДД.ММ.ГГГГ</b>:"));
       payload.license_expiry = iso;
       const emp = String(payload.employment_type || "park_employee") as EmploymentType;
       const yandexPhone = String(payload.yandex_phone || "");
@@ -4272,7 +4313,7 @@ async function onMessage(msg: any) {
       if (error || !app) {
         console.error("app insert:", error);
         await setDialog(tgId, "new_vu_expiry", payload);
-        return send(chat, "❌ Не удалось сохранить заявку. Попробуйте ещё раз или /start.");
+        return send(chat, t("❌ Не удалось сохранить заявку. Попробуйте ещё раз или /start."));
       }
       if (payload.invite_code) {
         try {
@@ -4299,13 +4340,13 @@ async function onMessage(msg: any) {
         carBrand, carModel, carClass,
       );
       const carLine = carBrand || carModel
-        ? `\nАвто: <b>${esc([carBrand, carModel].filter(Boolean).join(" "))}</b>` +
+        ? "\n" + t("Авто: <b>{0}</b>", esc([carBrand, carModel].filter(Boolean).join(" "))) +
           (carClass ? ` · ${esc(formatCatalogClass(carClass as CarClass))}` : "")
         : "";
       return send(chat,
-        "✅ <b>Заявка отправлена</b> сотрудникам парка." + carLine + "\n\n" +
-        "Когда админ или сотрудник подтвердит — вас добавят в «Интерсити 2» и откроется кабинет.\n" +
-        "Пока ждёте, можно написать /start.",
+        t("✅ <b>Заявка отправлена</b> сотрудникам парка.") + carLine + "\n\n" +
+        t("Когда админ или сотрудник подтвердит — вас добавят в «Интерсити 2» и откроется кабинет.") + "\n" +
+        t("Пока ждёте, можно написать /start."),
         { remove_keyboard: true });
     }
   }
@@ -4321,10 +4362,10 @@ async function onMessage(msg: any) {
         return beginExistingDriver(chat, tgId);
       }
       if (dialog.step === "exist_otp_code" || dialog.step === "new_otp_code") {
-        return send(chat, "Введите 4-значный код из SMS или нажмите «Отправить код ещё раз».",
+        return send(chat, t("Введите 4-значный код из SMS или нажмите «Отправить код ещё раз»."),
           otpResendKb(dialog.step.startsWith("exist") ? "exist_yandex" : "new_yandex"));
       }
-      return send(chat, "Продолжите ввод или нажмите /start.");
+      return send(chat, t("Продолжите ввод или нажмите /start."));
     }
     return askPhone(chat);
   }
@@ -4410,13 +4451,13 @@ async function onMessage(msg: any) {
     const pOk = await park();
     if (!pOk) {
       await clearDialog(tgId);
-      return send(chat, "Парк недоступен.", driverKb(!!staff));
+      return send(chat, t("Парк недоступен."), driverKb(!!staff));
     }
     const plate = normalizePlate(String(msg.text).trim());
     const forAdd = dialog!.step === "add_car_plate";
     const purpose: "add" | "shift" = forAdd ? "add" : "shift";
     if (plate.length < 3) {
-      return send(chat, "Госномер слишком короткий. Пример: <code>А123ВС777</code>", driverKb(!!staff));
+      return send(chat, t("Госномер слишком короткий. Пример: <code>А123ВС777</code>"), driverKb(!!staff));
     }
     try {
       const cars = await findCarsByPlate(pOk, plate);
@@ -4429,9 +4470,8 @@ async function onMessage(msg: any) {
             : {}),
         });
         return send(chat,
-          `По «${esc(plate)}» в парке ничего не найдено.\n\n` +
-          "Можно <b>завести новое авто</b> в Яндекс Про — бот спросит марку, год, цвет, VIN, СТС, КПП и топливо, " +
-          "создаст машину, привяжет к вам и назначит класс из каталога.",
+          t("По «{0}» в парке ничего не найдено.", esc(plate)) + "\n\n" +
+          t("Можно <b>завести новое авто</b> в Яндекс Про — бот спросит марку, год, цвет, VIN, СТС, КПП и топливо, создаст машину, привяжет к вам и назначит класс из каталога."),
           { inline_keyboard: plateNotFoundKb(plate, purpose) });
       }
       await clearDialog(tgId);
@@ -4445,7 +4485,7 @@ async function onMessage(msg: any) {
       return send(chat, text, { inline_keyboard: kb });
     } catch (e) {
       console.error("car search:", e);
-      return send(chat, `❌ Поиск не удался: ${esc(String(e).slice(0, 200))}`, driverKb(!!staff));
+      return send(chat, t("❌ Поиск не удался. Попробуйте ещё раз."), driverKb(!!staff));
     }
   }
   if (
@@ -4457,7 +4497,7 @@ async function onMessage(msg: any) {
     if (dialog!.step === "add_car_year") {
       const year = parseCarYear(String(msg.text));
       if (!year) {
-        return send(chat, "Введите <b>год выпуска</b> числом, например <code>2018</code> (1985–текущий+1):");
+        return send(chat, t("Введите <b>год выпуска</b> числом, например <code>2018</code> (1985–текущий+1):"));
       }
       payload.year = year;
       // класс с учётом года из каталога
@@ -4475,17 +4515,17 @@ async function onMessage(msg: any) {
       const vin = normalizeVin(String(msg.text));
       if (!isValidVin(vin)) {
         return send(chat,
-          "VIN: 11–17 символов (латиница/цифры, без I/O/Q). Пример: <code>XW8ZZZ61ZHG012345</code>");
+          t("VIN: 11–17 символов (латиница/цифры, без I/O/Q). Пример: <code>XW8ZZZ61ZHG012345</code>"));
       }
       payload.vin = vin;
       await setDialog(tgId, "add_car_sts", payload);
       return send(chat,
-        "📄 Введите номер <b>СТС</b> (свидетельство о регистрации, без пробелов), например <code>77АА123456</code>:");
+        t("📄 Введите номер <b>СТС</b> (свидетельство о регистрации, без пробелов), например <code>77АА123456</code>:"));
     }
     // add_car_sts
     const sts = normalizeSts(String(msg.text));
     if (!isValidSts(sts)) {
-      return send(chat, "СТС: 8–15 символов (серия и номер без пробелов). Попробуйте ещё раз:");
+      return send(chat, t("СТС: 8–15 символов (серия и номер без пробелов). Попробуйте ещё раз:"));
     }
     payload.sts = sts;
     await setDialog(tgId, "add_car_transmission", payload);
@@ -4517,7 +4557,7 @@ async function onMessage(msg: any) {
 
   if (!linked) {
     // сотрудник без водительского профиля
-    if (msg.text === BTN_LOGOUT) {
+    if (menuText === BTN_LOGOUT) {
       await clearDialog(tgId);
       await send(chat, "👋 Вы вышли из меню сотрудника. Напишите /start, чтобы снова войти.", { remove_keyboard: true });
       return;
@@ -4527,7 +4567,7 @@ async function onMessage(msg: any) {
 
   const { link, driver: d0 } = linked;
   const p = await park();
-  if (!p) return send(chat, "Парк временно недоступен.");
+  if (!p) return send(chat, t("Парк временно недоступен."));
   const parkOk = p;
   let d = d0;
   staff = staff || await loadStaff(sb, tgId);
@@ -4537,13 +4577,13 @@ async function onMessage(msg: any) {
     const step = FIELD_STEPS[idx];
     if (!step) {
       await clearDialog(tgId);
-      return send(chat, "Сессия регистрации сброшена. Нажмите «📄 Трудовой договор».", driverKb(!!staff));
+      return send(chat, t("Сессия регистрации сброшена. Нажмите «{0}».", t(BTN_CONTRACT)), driverKb(!!staff));
     }
     let value = String(msg.text).trim();
     if (step.key.endsWith("_date") || step.key.includes("issued") || step.key.includes("expires") || step.key === "birth_date") {
       const iso = parseRuDate(value);
       if (!iso) {
-        await send(chat, "Не понял дату. Введите в формате <b>ДД.ММ.ГГГГ</b>.");
+        await send(chat, t("Не понял дату. Введите в формате <b>ДД.ММ.ГГГГ</b>."));
         return;
       }
       value = iso;
@@ -4552,50 +4592,45 @@ async function onMessage(msg: any) {
     const next = idx + 1;
     if (next < FIELD_STEPS.length) {
       await setDialog(tgId, `f${next}`, payload);
-      await send(chat, `✅ Сохранил.\n\n${FIELD_STEPS[next].prompt}`);
+      await send(chat, t("✅ Сохранил.\n\n{0}", FIELD_STEPS[next].prompt()));
       return;
     }
     await setDialog(tgId, "confirm", payload);
     const dates = defaultContractDates();
     await send(chat,
-      "Проверьте данные:\n\n" +
-      `ФИО: <b>${esc(payload.full_name)}</b>\n` +
-      `Гражданство: ${esc(payload.citizenship)}\n` +
-      `Дата рождения: ${esc(payload.birth_date)}\n` +
-      `Паспорт: ${esc(payload.passport_number)}\n` +
-      `ИНН: ${esc(payload.inn)} · СНИЛС: ${esc(payload.snils)}\n` +
-      `Адрес: ${esc(payload.address)}\n` +
-      `Срок договора: ${esc(payload.contract_start || dates.contract_start)} — ${esc(payload.contract_end || dates.contract_end)}\n` +
-      `Работодатель: ООО «АВТОСИЛА» · оклад 40 000 ₽`,
-      { inline_keyboard: [[btn("✅ Сформировать договор", "COK"), btn("❌ Заново", "C")]] });
+      t("Проверьте данные:\n\nФИО: <b>{0}</b>\nГражданство: {1}\nДата рождения: {2}\nПаспорт: {3}\nИНН: {4} · СНИЛС: {5}\nАдрес: {6}\nСрок договора: {7} — {8}\nРаботодатель: ООО «АВТОСИЛА» · оклад 40 000 ₽",
+        esc(payload.full_name), esc(payload.citizenship), esc(payload.birth_date), esc(payload.passport_number),
+        esc(payload.inn), esc(payload.snils), esc(payload.address),
+        esc(payload.contract_start || dates.contract_start), esc(payload.contract_end || dates.contract_end)),
+      { inline_keyboard: [[btn(t("✅ Сформировать договор"), "COK"), btn(t("❌ Заново"), "C")]] });
     return;
   }
 
-  if (msg.text === BTN_LOGOUT) {
+  if (menuText === BTN_LOGOUT) {
     await sb.from("i2_telegram").delete().eq("telegram_id", tgId);
     await clearDialog(tgId);
-    await send(chat, "👋 Вы вышли.", { remove_keyboard: true });
+    await send(chat, t("👋 Вы вышли."), { remove_keyboard: true });
     return askPhone(chat);
   }
 
   if (!link.path) {
-    await send(chat, "Главное меню бота «Интерсити 2» 👇", driverKb(!!staff));
+    await send(chat, t("Главное меню бота «Интерсити 2» 👇"), driverKb(!!staff));
     const [text, kb] = pathChoiceText(d.first_name || fullName(d));
     await send(chat, text, { inline_keyboard: kb });
     return;
   }
 
-  if (msg.text === BTN_CONTRACT || msg.text === "/contract") {
+  if (menuText === BTN_CONTRACT || msg.text === "/contract") {
     return startContract(chat, tgId, d);
   }
-  if (msg.text === BTN_VPN || msg.text === "/vpn") {
+  if (menuText === BTN_VPN || msg.text === "/vpn") {
     return askVpnPaymentConfirm(chat, parkOk, d, link);
   }
   // любая кнопка reply-меню / неизвестный текст → кабинет + постоянная reply-клава
   await send(chat,
-    msg.text === BTN_DRIVER || msg.text === BTN_CABINET
-      ? "Кабинет водителя 👇"
-      : "Главное меню бота «Интерсити 2» 👇",
+    menuText === BTN_DRIVER || menuText === BTN_CABINET
+      ? t("Кабинет водителя 👇")
+      : t("Главное меню бота «Интерсити 2» 👇"),
     driverKb(!!staff));
   d = await refresh(parkOk, d);
   const [text, kb] = await cabinet(parkOk, d, link);
@@ -5740,6 +5775,47 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
   await answer(cq.id);
 }
 
+async function onLanguageChoice(cq: any, linked: { link: Link; driver: Driver } | null, staff: Staff | null) {
+  const chat = cq.message.chat.id as number;
+  const msgId = cq.message.message_id as number;
+  const data = String(cq.data || "");
+  if (data === "LANG") {
+    await answer(cq.id);
+    return edit(chat, msgId, languagePrompt, languageKeyboard().inline_keyboard);
+  }
+  const code = data.slice("LANG|".length);
+  if (!isLanguage(code)) return answer(cq.id, "?", true);
+  const saved = await saveLanguage(sb, cq.from.id, code);
+  if (!saved) {
+    return answer(cq.id, translator(code)("Не удалось сохранить язык. Попробуйте ещё раз."), true);
+  }
+  await answer(cq.id, translator(code)("✅ Язык сохранён"));
+  const dialog = await getDialog(cq.from.id);
+  return withLanguage(code, async () => {
+    if (!linked && dialog?.step === "await_language") {
+      const payload = { ...(dialog.payload || {}) };
+      const resume = String(payload.resume_step || "start");
+      delete payload.resume_step;
+      if (resume === "start" || resume === "path_choice" || resume === "await_language") {
+        if (Object.keys(payload).length) await setDialog(cq.from.id, "path_choice", payload);
+        else await clearDialog(cq.from.id);
+        return showUnlinkedEntry(chat, payload);
+      }
+      await setDialog(cq.from.id, resume, payload);
+      return send(chat, t("✅ Язык изменён. Продолжайте с текущего шага."));
+    }
+    if (linked) {
+      const p = await park();
+      if (!p) return send(chat, t("Парк временно недоступен."), driverKb(!!staff));
+      const fresh = await refresh(p, linked.driver);
+      const [text, kb] = await cabinet(p, fresh, linked.link);
+      await edit(chat, msgId, text, kb);
+      return send(chat, t("✅ Язык изменён. Продолжайте с текущего шага."), driverKb(!!staff));
+    }
+    return send(chat, t("✅ Язык изменён. Продолжайте с текущего шага."));
+  });
+}
+
 async function onCallback(cq: any) {
   const chat = cq.message.chat.id as number;
   const msgId = cq.message.message_id as number;
@@ -5768,26 +5844,30 @@ async function onCallback(cq: any) {
     return onStaffCallback(cq, staff, !!linked);
   }
 
+  if (data === "LANG" || data.startsWith("LANG|")) {
+    return onLanguageChoice(cq, linked, staff);
+  }
+
   // повторная отправка SMS-кода
   if (data.startsWith("OTP|")) {
     const purpose = data.slice(4) as OtpPurpose;
     if (purpose !== "new_yandex" && purpose !== "exist_yandex") {
-      return answer(cq.id, "Неизвестно", true);
+      return answer(cq.id, t("Неизвестно"), true);
     }
     const dialog = await getDialog(cq.from.id);
     const expectStep = purpose === "exist_yandex" ? "exist_otp_code" : "new_otp_code";
     const phoneStep = purpose === "exist_yandex" ? "exist_yandex_phone" : "new_yandex_phone";
     if (!dialog || (dialog.step !== expectStep && dialog.step !== phoneStep)) {
-      return answer(cq.id, "Сначала введите номер", true);
+      return answer(cq.id, t("Сначала введите номер"), true);
     }
     const phone = String(dialog.payload.yandex_phone || "");
     if (!phone) {
       await setDialog(cq.from.id, phoneStep, dialog.payload);
-      await answer(cq.id, "Сначала номер");
+      await answer(cq.id, t("Сначала номер"));
       return askYandexPhone(chat);
     }
     if (smsAuthDisabled()) {
-      await answer(cq.id, "SMS отключено");
+      await answer(cq.id, t("SMS отключено"));
       return completeYandexPhoneAfterOtp(
         chat,
         cq.from.id,
@@ -5806,7 +5886,7 @@ async function onCallback(cq: any) {
       yandex_phone: issued.phone,
       otp_id: issued.otpId,
     });
-    await answer(cq.id, "Код отправлен");
+    await answer(cq.id, t("Код отправлен"));
     return askOtpCode(chat, issued.phone, purpose);
   }
 
@@ -5814,7 +5894,7 @@ async function onCallback(cq: any) {
   if (data === "NCBR") {
     const dialog = await getDialog(cq.from.id);
     if (!dialog || !String(dialog.step || "").startsWith("new_car")) {
-      return answer(cq.id, "Начните с /start", true);
+      return answer(cq.id, t("Начните с /start"), true);
     }
     await answer(cq.id);
     const payload = { ...dialog.payload };
@@ -5832,10 +5912,10 @@ async function onCallback(cq: any) {
   if (data.startsWith("NCLT|")) {
     const dialog = await getDialog(cq.from.id);
     if (!dialog || (dialog.step !== "new_car_letter" && dialog.step !== "new_car_brand")) {
-      return answer(cq.id, "Начните с /start", true);
+      return answer(cq.id, t("Начните с /start"), true);
     }
     const letter = data.slice(5).slice(0, 1).toUpperCase();
-    if (!letter) return answer(cq.id, "Буква?", true);
+    if (!letter) return answer(cq.id, t("Буква?"), true);
     await answer(cq.id, letter);
     const payload = { ...dialog.payload, car_letter: letter, brand_page: 0 };
     await setDialog(cq.from.id, "new_car_brand", payload);
@@ -5844,7 +5924,7 @@ async function onCallback(cq: any) {
   if (data.startsWith("NCBL|")) {
     const dialog = await getDialog(cq.from.id);
     if (!dialog || dialog.step !== "new_car_brand") {
-      return answer(cq.id, "Начните с /start", true);
+      return answer(cq.id, t("Начните с /start"), true);
     }
     const parts = data.split("|");
     const letter = String(parts[1] || dialog.payload.car_letter || "A").toUpperCase();
@@ -5857,14 +5937,14 @@ async function onCallback(cq: any) {
   if (data.startsWith("NCB|")) {
     const dialog = await getDialog(cq.from.id);
     if (!dialog || dialog.step !== "new_car_brand") {
-      return answer(cq.id, "Начните с /start", true);
+      return answer(cq.id, t("Начните с /start"), true);
     }
     const parts = data.split("|");
     const letter = String(parts[1] || dialog.payload.car_letter || "").toUpperCase();
     const idx = Number(parts[2]);
     const brands = brandsForLetter(letter);
     const brand = brands[idx];
-    if (!brand) return answer(cq.id, "Марка не найдена", true);
+    if (!brand) return answer(cq.id, t("Марка не найдена"), true);
     await answer(cq.id, brand);
     const payload = {
       ...dialog.payload,
@@ -5879,10 +5959,10 @@ async function onCallback(cq: any) {
   if (data.startsWith("NCML|")) {
     const dialog = await getDialog(cq.from.id);
     if (!dialog || dialog.step !== "new_car_model") {
-      return answer(cq.id, "Начните с /start", true);
+      return answer(cq.id, t("Начните с /start"), true);
     }
     const brand = String(dialog.payload.car_brand || "");
-    if (!brand) return answer(cq.id, "Сначала марка", true);
+    if (!brand) return answer(cq.id, t("Сначала марка"), true);
     const page = Math.max(0, Number(data.slice(5)) || 0);
     await answer(cq.id);
     const payload = {
@@ -5896,13 +5976,13 @@ async function onCallback(cq: any) {
   if (data.startsWith("NCM|")) {
     const dialog = await getDialog(cq.from.id);
     if (!dialog || dialog.step !== "new_car_model") {
-      return answer(cq.id, "Начните с /start", true);
+      return answer(cq.id, t("Начните с /start"), true);
     }
     const brand = String(dialog.payload.car_brand || "");
     const idx = Number(data.slice(4));
     const choices = listModelsForBrand(brand);
     const row = choices[idx];
-    if (!row) return answer(cq.id, "Модель не найдена", true);
+    if (!row) return answer(cq.id, t("Модель не найдена"), true);
     await answer(cq.id, `${row.brand} ${row.model}`);
     const payload = {
       ...dialog.payload,
@@ -5917,12 +5997,12 @@ async function onCallback(cq: any) {
   if (data.startsWith("NCY|")) {
     const dialog = await getDialog(cq.from.id);
     if (!dialog || dialog.step !== "new_city") {
-      return answer(cq.id, "Начните с /start", true);
+      return answer(cq.id, t("Начните с /start"), true);
     }
     const cityRaw = data.slice(4);
     const city = (cityRaw === "msk" || cityRaw === "other" || cityRaw === "spb") ? cityRaw : "spb";
     const parkPercent = NEW_DRIVER_PARK_PERCENT;
-    await answer(cq.id, CITY_LABEL[city]);
+    await answer(cq.id, t(CITY_LABEL[city]));
     await setDialog(cq.from.id, "new_employment", {
       ...dialog.payload,
       city,
@@ -5935,7 +6015,7 @@ async function onCallback(cq: any) {
   if (data.startsWith("NET|")) {
     const dialog = await getDialog(cq.from.id);
     if (!dialog || dialog.step !== "new_employment") {
-      return answer(cq.id, "Начните с /start", true);
+      return answer(cq.id, t("Начните с /start"), true);
     }
     const emp = data.slice(4) as EmploymentType;
     await answer(cq.id);
@@ -5943,13 +6023,12 @@ async function onCallback(cq: any) {
     if (emp === "selfemployed") {
       await setDialog(cq.from.id, "new_self_phone", payload);
       return send(chat,
-        "🧾 Самозанятый.\nВведите телефон для «Мой налог» (часто тот же, что в Яндекс Про),\n" +
-        "или отправьте контактом:",
-        PHONE_KB);
+        t("🧾 Самозанятый.\nВведите телефон для «Мой налог» (часто тот же, что в Яндекс Про),\nили отправьте контактом:"),
+        PHONE_KB());
     }
     if (emp === "individual_entrepreneur") {
       await setDialog(cq.from.id, "new_tax_system", payload);
-      return send(chat, "Система налогообложения ИП:", {
+      return send(chat, t("Система налогообложения ИП:"), {
         inline_keyboard: [
           [btn("ОСН", "NTS|OSN"), btn("УСН", "NTS|USN"), btn("АУСН", "NTS|AUSN")],
           [btn("ОСНП", "NTS|OSNP"), btn("УСНП", "NTS|USNP")],
@@ -5963,21 +6042,21 @@ async function onCallback(cq: any) {
   if (data.startsWith("NTS|")) {
     const dialog = await getDialog(cq.from.id);
     if (!dialog || dialog.step !== "new_tax_system") {
-      return answer(cq.id, "Начните с /start", true);
+      return answer(cq.id, t("Начните с /start"), true);
     }
     const tax = data.slice(4) as TaxSystem;
     await answer(cq.id, tax);
     await setDialog(cq.from.id, "new_ie_address", { ...dialog.payload, tax_system: tax });
-    return send(chat, "Введите <b>адрес регистрации ИП</b> (как в документах):");
+    return send(chat, t("Введите <b>адрес регистрации ИП</b> (как в документах):"));
   }
 
   if (data.startsWith("NVAT|")) {
     const dialog = await getDialog(cq.from.id);
     if (!dialog || dialog.step !== "new_ie_vat") {
-      return answer(cq.id, "Начните с /start", true);
+      return answer(cq.id, t("Начните с /start"), true);
     }
     const vat = data.slice(5) === "1";
-    await answer(cq.id, vat ? "с НДС" : "без НДС");
+    await answer(cq.id, vat ? t("с НДС") : t("без НДС"));
     await setDialog(cq.from.id, "new_yandex_phone", { ...dialog.payload, value_added_tax: vat });
     return askYandexPhone(chat);
   }
@@ -5986,12 +6065,12 @@ async function onCallback(cq: any) {
   if (data.startsWith("NVC|")) {
     const dialog = await getDialog(cq.from.id);
     if (!dialog || dialog.step !== "new_vu_country") {
-      return answer(cq.id, "Начните с /start", true);
+      return answer(cq.id, t("Начните с /start"), true);
     }
     const country = data.slice(4);
     await answer(cq.id, country.toUpperCase());
     await setDialog(cq.from.id, "new_vu_issue", { ...dialog.payload, license_country: country });
-    return send(chat, "Дата выдачи ВУ в формате <b>ДД.ММ.ГГГГ</b>:");
+    return send(chat, t("Дата выдачи ВУ в формате <b>ДД.ММ.ГГГГ</b>:"));
   }
 
   // выбор режима — можно без привязки к парку
@@ -6003,31 +6082,31 @@ async function onCallback(cq: any) {
   if (data === "P" || data === "P|new" || data === "P|existing") {
     if (data === "P") {
       await answer(cq.id);
-      const name = linked ? (linked.driver.first_name || fullName(linked.driver)) : "Водитель";
+      const name = linked ? (linked.driver.first_name || fullName(linked.driver)) : t("Водитель");
       const [text, kb] = pathChoiceText(name);
       return edit(chat, msgId, text, kb);
     }
-    await answer(cq.id, data === "P|existing" ? "Уже работаю" : "Новый водитель");
+    await answer(cq.id, data === "P|existing" ? t("Уже работаю") : t("Новый водитель"));
     if (data === "P|new") {
       if (linked) {
         await setDriverPath(cq.from.id, "new");
         const p = await park();
-        if (!p) return send(chat, "Парк недоступен.");
+        if (!p) return send(chat, t("Парк недоступен."));
         const d = await refresh(p, linked.driver);
         const freshLink: Link = { ...linked.link, path: "new", is_existing: false };
         const [text, kb] = await cabinet(p, d, freshLink);
-        return edit(chat, msgId, "Кабинет (договор можно оформить позже):\n\n" + text, kb);
+        return edit(chat, msgId, t("Кабинет (договор можно оформить позже):") + "\n\n" + text, kb);
       }
       return beginNewDriver(chat, cq.from.id);
     }
     if (linked) {
       await setDriverPath(cq.from.id, "existing");
       const p = await park();
-      if (!p) return send(chat, "Парк недоступен.");
+      if (!p) return send(chat, t("Парк недоступен."));
       const d = await refresh(p, linked.driver);
       const freshLink: Link = { ...linked.link, path: "existing", is_existing: true };
       const [text, kb] = await cabinet(p, d, freshLink);
-      return edit(chat, msgId, "✅ Кабинет смены:\n\n" + text, kb);
+      return edit(chat, msgId, t("✅ Кабинет смены:") + "\n\n" + text, kb);
     }
     return beginExistingDriver(chat, cq.from.id);
   }
@@ -6035,7 +6114,7 @@ async function onCallback(cq: any) {
   if (data === "DIC|k" || data === "DIC|c" || data === "DIC|s") {
     const dialog = await getDialog(cq.from.id);
     if (!dialog || dialog.step !== "new_invite_code") {
-      return answer(cq.id, "Начните с /start", true);
+      return answer(cq.id, t("Начните с /start"), true);
     }
     await answer(cq.id);
     if (data === "DIC|s") {
@@ -6067,13 +6146,13 @@ async function onCallback(cq: any) {
       await answer(cq.id);
       return openStaffHome(chat, staff, false);
     }
-    await answer(cq.id, "Выберите режим");
+    await answer(cq.id, t("Выберите режим"));
     return askPhone(chat);
   }
   const { link } = linked;
   let d = linked.driver;
   const p = await park();
-  if (!p) return answer(cq.id, "Парк недоступен");
+  if (!p) return answer(cq.id, t("Парк недоступен"));
 
   if (!link.path) {
     await answer(cq.id);
@@ -6082,7 +6161,7 @@ async function onCallback(cq: any) {
   }
 
   if (data === "R") {
-    await answer(cq.id, "🔄 Обновляю…");
+    await answer(cq.id, t("🔄 Обновляю…"));
     d = await refresh(p, d);
     const [text, kb] = await cabinet(p, d, link);
     return edit(chat, msgId, text, kb);
@@ -6093,7 +6172,7 @@ async function onCallback(cq: any) {
     try {
       if (data === "DINV|t") {
         const code = await ensureDriverInviteCode(sb, d.id, link.telegram_id);
-        if (!code) return send(chat, "Код приглашения сейчас недоступен.");
+        if (!code) return send(chat, t("Код приглашения сейчас недоступен."));
         return send(chat, inviteShareText(code));
       }
       const username = await getBotUsername();
@@ -6101,7 +6180,7 @@ async function onCallback(cq: any) {
       return edit(chat, msgId, text, kb);
     } catch (e) {
       console.error("driver invite screen:", e);
-      return send(chat, "Не удалось открыть приглашение. Попробуйте ещё раз.");
+      return send(chat, t("Не удалось открыть приглашение. Попробуйте ещё раз."));
     }
   }
 
@@ -6114,7 +6193,7 @@ async function onCallback(cq: any) {
     const dialog = await getDialog(cq.from.id);
     await answer(cq.id);
     if (!dialog || dialog.step !== "confirm") {
-      return send(chat, "Данные устарели. Начните договор заново.", driverKb(!!staff));
+      return send(chat, t("Данные устарели. Начните договор заново."), driverKb(!!staff));
     }
     return finishContract(chat, cq.from.id, d, dialog.payload);
   }
@@ -6134,7 +6213,7 @@ async function onCallback(cq: any) {
         }
         return sendVpnKey(chat, vpn.access_uri!);
       }
-      return send(chat, "Ключ не найден. Нажмите «Получить VPN».", driverKb(!!staff));
+      return send(chat, t("Ключ не найден. Нажмите «Получить VPN»."), driverKb(!!staff));
     }
     if (data === "V") {
       return askVpnPaymentConfirm(chat, p, d, link);
@@ -6146,7 +6225,7 @@ async function onCallback(cq: any) {
   if (data === "B") {
     const contract = await getContract(d.id);
     if (!unlocked(link, contract)) {
-      return answer(cq.id, "Сначала нужен подписанный договор", true);
+      return answer(cq.id, t("Сначала нужен подписанный договор"), true);
     }
     await answer(cq.id);
     // Город и 6%/8% — только в этом флоу, не при «Уже работаю».
@@ -6157,10 +6236,10 @@ async function onCallback(cq: any) {
   if (data.startsWith("SCY|")) {
     const contract = await getContract(d.id);
     if (!unlocked(link, contract)) {
-      return answer(cq.id, "Сначала нужен подписанный договор", true);
+      return answer(cq.id, t("Сначала нужен подписанный договор"), true);
     }
     const city = parseCityCode(data.slice(4));
-    await answer(cq.id, CITY_LABEL[city]);
+    await answer(cq.id, cityLabel(city));
     await sb.from("drivers").update({
       city,
       updated_at: new Date().toISOString(),
@@ -6203,11 +6282,11 @@ async function onCallback(cq: any) {
       console.error("get car:", e);
     }
     if (!car) {
-      return edit(chat, msgId, "❌ Авто не найдено. Выберите снова.", [[btn("⬅️ Назад", "B")]]);
+      return edit(chat, msgId, t("❌ Авто не найдено. Выберите снова."), [[btn(t("⬅️ Назад"), "B")]]);
     }
     const screen = await shiftConfirmScreen(p, d, car);
     if ("error" in screen) {
-      return edit(chat, msgId, `💳 ${esc(screen.error)}`, [[btn("⬅️ Назад", "B")]]);
+      return edit(chat, msgId, `💳 ${esc(screen.error)}`, [[btn(t("⬅️ Назад"), "B")]]);
     }
     const offer = await resolveShiftOfferForCar(car, d);
     if (offer.carClass) {
@@ -6240,13 +6319,13 @@ async function onCallback(cq: any) {
       console.error("get car for add:", e);
     }
     if (!car) {
-      return edit(chat, msgId, "❌ Авто не найдено. Выберите снова.", [[btn("⬅️ Назад", "CA")]]);
+      return edit(chat, msgId, t("❌ Авто не найдено. Выберите снова."), [[btn(t("⬅️ Назад"), "CA")]]);
     }
     const screen = await addCarConfirmScreen(car);
     if ("error" in screen) {
       return edit(chat, msgId, `❌ ${esc(screen.error)}`, [
-        [btn("🔍 Другой номер", "CA")],
-        [btn("⬅️ В кабинет", "R")],
+        [btn(t("🔍 Другой номер"), "CA")],
+        [btn(t("⬅️ В кабинет"), "R")],
       ]);
     }
     const resolved = resolveClassFromCar(
@@ -6264,15 +6343,15 @@ async function onCallback(cq: any) {
   if (data === "ACY") {
     const dialog = await getDialog(cq.from.id);
     if (!dialog || dialog.step !== "add_car_confirm") {
-      return answer(cq.id, "Сначала найдите авто по номеру", true);
+      return answer(cq.id, t("Сначала найдите авто по номеру"), true);
     }
     const carId = String(dialog.payload.car_id || "");
     const carClass = dialog.payload.car_class as CarClass | undefined;
     if (!carId || !carClass || !CAR_CLASSES.includes(carClass)) {
       await clearDialog(cq.from.id);
-      return answer(cq.id, "Данные устарели — найдите авто снова", true);
+      return answer(cq.id, t("Данные устарели — найдите авто снова"), true);
     }
-    await answer(cq.id, "⏳ Привязываю авто…");
+    await answer(cq.id, t("⏳ Привязываю авто…"));
     let car: FleetCar | null = null;
     try {
       car = await getCarById(p, carId);
@@ -6281,7 +6360,7 @@ async function onCallback(cq: any) {
     }
     if (!car) {
       await clearDialog(cq.from.id);
-      return edit(chat, msgId, "❌ Авто не найдено в парке.", [[btn("⬅️ В кабинет", "R")]]);
+      return edit(chat, msgId, t("❌ Авто не найдено в парке."), [[btn(t("⬅️ В кабинет"), "R")]]);
     }
     try {
       await bindCarToDriver(p, d.id, carId);
@@ -6293,8 +6372,8 @@ async function onCallback(cq: any) {
         return edit(
           chat,
           msgId,
-          `❌ Не удалось привязать авто: ${esc(String(e).slice(0, 180))}`,
-          [[btn("🔍 Другой номер", "CA")], [btn("⬅️ В кабинет", "R")]],
+          t("❌ Не удалось привязать авто. Обратитесь к диспетчеру."),
+          [[btn(t("🔍 Другой номер"), "CA")], [btn(t("⬅️ В кабинет"), "R")]],
         );
       }
     }
@@ -6309,8 +6388,8 @@ async function onCallback(cq: any) {
     return edit(
       chat,
       msgId,
-      `✅ Авто добавлено: <b>${esc(carLabel(car))}</b> · класс <b>${esc(CAR_CLASS_LABEL[carClass])}</b>\n\n` +
-        text,
+      t("✅ Авто добавлено: <b>{0}</b> · класс <b>{1}</b>", esc(carLabel(car)), esc(classLabel(carClass))) +
+        "\n\n" + text,
       kb,
     );
   }
@@ -6319,16 +6398,16 @@ async function onCallback(cq: any) {
 
   if (data === "X") {
     const contract = await getContract(d.id);
-    if (!unlocked(link, contract)) return answer(cq.id, "Нет доступа к смене", true);
+    if (!unlocked(link, contract)) return answer(cq.id, t("Нет доступа к смене"), true);
     const shift = await activeShift(d.id);
     if (!shift) {
-      await answer(cq.id, "Смена не подключена");
+      await answer(cq.id, t("Смена не подключена"));
     } else if (Date.now() < Date.parse(shift.min_end_at)) {
-      return answer(cq.id, `🔒 Отключить можно с ${fmt(shift.min_end_at)}`, true);
+      return answer(cq.id, t("🔒 Отключить можно с {0}", fmt(shift.min_end_at)), true);
     } else {
       await answer(cq.id);
-      return edit(chat, msgId, "⛔ <b>Отключить смену?</b>\n\nДеньги за смену не возвращаются.",
-        [[btn("✅ Отключить", "XY"), btn("❌ Отмена", "R")]]);
+      return edit(chat, msgId, t("⛔ <b>Отключить смену?</b>\n\nДеньги за смену не возвращаются."),
+        [[btn(t("✅ Отключить"), "XY"), btn(t("❌ Отмена"), "R")]]);
     }
     const [text, kb] = await cabinet(p, d, link);
     return edit(chat, msgId, text, kb);
@@ -6337,7 +6416,7 @@ async function onCallback(cq: any) {
   if (data === "XY") {
     const shift = await activeShift(d.id);
     if (shift && Date.now() < Date.parse(shift.min_end_at)) {
-      return answer(cq.id, `🔒 Отключить можно с ${fmt(shift.min_end_at)}`, true);
+      return answer(cq.id, t("🔒 Отключить можно с {0}", fmt(shift.min_end_at)), true);
     }
     if (shift) {
       await sb.from("shifts").update({
@@ -6352,12 +6431,12 @@ async function onCallback(cq: any) {
         console.error("shift off work rule:", d.id, e);
       }
     }
-    await answer(cq.id, "Смена отключена");
+    await answer(cq.id, t("Смена отключена"));
     const [text, kb] = await cabinet(p, d, link);
     return edit(
       chat,
       msgId,
-      `✅ <b>Смена отключена.</b> Условия работы: <b>${SHIFT_OFF_PARK_PERCENT}%</b>.\n\n` + text,
+      t("✅ <b>Смена отключена.</b> Условия работы: <b>{0}%</b>.", SHIFT_OFF_PARK_PERCENT) + "\n\n" + text,
       kb,
     );
   }
@@ -6382,7 +6461,7 @@ async function onCreateCarCallback(
     const purpose = data.slice(4) === "shift" ? "shift" : "add";
     const plate = normalizePlate(String(payload.plate || ""));
     if (!plate) {
-      await answer(cq.id, "Сначала введите госномер", true);
+      await answer(cq.id, t("Сначала введите госномер"), true);
       await setDialog(
         cq.from.id,
         purpose === "shift" ? "shift_car_search" : "add_car_plate",
@@ -6400,7 +6479,7 @@ async function onCreateCarCallback(
   }
 
   if (!dialog || !String(dialog.step || "").startsWith("add_car")) {
-    return answer(cq.id, "Начните с поиска по номеру", true);
+    return answer(cq.id, t("Начните с поиска по номеру"), true);
   }
 
   if (data === "CCBR") {
@@ -6436,7 +6515,7 @@ async function onCreateCarCallback(
     const idx = Number(parts[2]);
     const brands = brandsForLetter(letter);
     const brand = brands[idx];
-    if (!brand) return answer(cq.id, "Марка не найдена", true);
+    if (!brand) return answer(cq.id, t("Марка не найдена"), true);
     await answer(cq.id, brand);
     payload.brand_letter = letter;
     payload.car_brand = brand;
@@ -6449,7 +6528,7 @@ async function onCreateCarCallback(
   if (data.startsWith("CCML|")) {
     const page = Number(data.slice(5)) || 0;
     const brand = String(payload.car_brand || "");
-    if (!brand) return answer(cq.id, "Сначала марка", true);
+    if (!brand) return answer(cq.id, t("Сначала марка"), true);
     await answer(cq.id);
     return askCreateCarModel(chat, brand, page);
   }
@@ -6459,35 +6538,34 @@ async function onCreateCarCallback(
     const brand = String(payload.car_brand || "");
     const models = listModelsForBrand(brand);
     const row = models[idx];
-    if (!row) return answer(cq.id, "Модель не найдена", true);
+    if (!row) return answer(cq.id, t("Модель не найдена"), true);
     await answer(cq.id, row.model);
     payload.car_brand = row.brand;
     payload.car_model = row.model;
     payload.car_class = row.default_class;
     await setDialog(cq.from.id, "add_car_year", payload);
     return send(chat,
-      `✅ ${esc(row.brand)} ${esc(row.model)} · ${esc(formatCatalogClass(row.default_class))}\n\n` +
-      "📅 Введите <b>год выпуска</b> (как в СТС), например <code>2018</code>:");
+      `✅ ${esc(row.brand)} ${esc(row.model)} · ${esc(classLabel(row.default_class))}\n\n` +
+      t("📅 Введите <b>год выпуска</b> (как в СТС), например <code>2018</code>:"));
   }
 
   if (data.startsWith("CCCOL|")) {
     const idx = Number(data.slice(6));
     const color = CAR_COLORS[idx];
-    if (!color) return answer(cq.id, "Цвет не найден", true);
-    await answer(cq.id, color);
+    if (!color) return answer(cq.id, t("Цвет не найден"), true);
+    await answer(cq.id, t(color));
     payload.color = color;
     await setDialog(cq.from.id, "add_car_vin", payload);
     return send(chat,
-      "🔢 Введите <b>VIN</b> (11–17 символов, латиница/цифры):\n" +
-      "Пример: <code>XW8ZZZ61ZHG012345</code>");
+      t("🔢 Введите <b>VIN</b> (11–17 символов, латиница/цифры):\nПример: <code>XW8ZZZ61ZHG012345</code>"));
   }
 
   if (data.startsWith("CCTR|")) {
     const code = data.slice(5) as Transmission;
     if (!TRANSMISSIONS.some((t) => t.code === code)) {
-      return answer(cq.id, "Неизвестная КПП", true);
+      return answer(cq.id, t("Неизвестная КПП"), true);
     }
-    await answer(cq.id, transmissionLabel(code));
+    await answer(cq.id, t(transmissionLabel(code)));
     payload.transmission = code;
     await setDialog(cq.from.id, "add_car_fuel", payload);
     return askCreateCarFuel(chat);
@@ -6496,19 +6574,19 @@ async function onCreateCarCallback(
   if (data.startsWith("CCFU|")) {
     const code = data.slice(5) as FuelType;
     if (!FUEL_TYPES.some((t) => t.code === code)) {
-      return answer(cq.id, "Неизвестное топливо", true);
+      return answer(cq.id, t("Неизвестное топливо"), true);
     }
-    await answer(cq.id, fuelLabel(code));
+    await answer(cq.id, t(fuelLabel(code)));
     payload.fuel_type = code;
     await setDialog(cq.from.id, "add_car_create_confirm", payload);
     return edit(chat, msgId, createCarSummary(payload), [
-      [btn("✅ Создать и привязать", "CCY"), btn("❌ Отмена", "R")],
+      [btn(t("✅ Создать и привязать"), "CCY"), btn(t("❌ Отмена"), "R")],
     ]);
   }
 
   if (data === "CCY") {
     if (!dialog || dialog.step !== "add_car_create_confirm") {
-      return answer(cq.id, "Сначала заполните данные авто", true);
+      return answer(cq.id, t("Сначала заполните данные авто"), true);
     }
     const plate = normalizePlate(String(payload.plate || ""));
     const brand = String(payload.car_brand || "");
@@ -6527,9 +6605,9 @@ async function onCreateCarCallback(
       !carClass || !CAR_CLASSES.includes(carClass)
     ) {
       await clearDialog(cq.from.id);
-      return answer(cq.id, "Данные неполные — начните снова", true);
+      return answer(cq.id, t("Данные неполные — начните снова"), true);
     }
-    await answer(cq.id, "⏳ Создаю авто в Яндекс Про…");
+    await answer(cq.id, t("⏳ Создаю авто в Яндекс Про…"));
     let vehicleId = "";
     try {
       // если успели завести вручную — переиспользуем
@@ -6555,9 +6633,9 @@ async function onCreateCarCallback(
     } catch (e) {
       console.error("create car:", e);
       return edit(chat, msgId,
-        `❌ Не удалось создать авто в Fleet: ${esc(String(e).slice(0, 280))}\n\n` +
-        "Проверьте VIN/СТС/цвет или обратитесь к диспетчеру.",
-        [[btn("🔍 Другой номер", "CA")], [btn("⬅️ В кабинет", "R")]]);
+        t("❌ Не удалось создать авто в Fleet.") + "\n\n" +
+        t("Проверьте VIN/СТС/цвет или обратитесь к диспетчеру."),
+        [[btn(t("🔍 Другой номер"), "CA")], [btn(t("⬅️ В кабинет"), "R")]]);
     }
 
     try {
@@ -6568,8 +6646,8 @@ async function onCreateCarCallback(
       if (!bound || bound.id !== vehicleId) {
         await clearDialog(cq.from.id);
         return edit(chat, msgId,
-          `Авто создано, но привязка не удалась: ${esc(String(e).slice(0, 180))}`,
-          [[btn("⬅️ В кабинет", "R")]]);
+          t("Авто создано, но привязка не удалась. Обратитесь к диспетчеру."),
+          [[btn(t("⬅️ В кабинет"), "R")]]);
       }
     }
 
@@ -6594,8 +6672,8 @@ async function onCreateCarCallback(
         d = await refresh(p, d);
         const [text, kb] = await cabinet(p, d, link);
         return edit(chat, msgId,
-          `✅ Авто создано и привязано: <b>${esc(carLabel(car))}</b> · ${esc(CAR_CLASS_LABEL[carClass])}\n` +
-          `⚠️ Смена: ${esc(screen.error)}\n\n` + text,
+          t("✅ Авто создано и привязано: <b>{0}</b> · {1}", esc(carLabel(car)), esc(classLabel(carClass))) + "\n" +
+          t("⚠️ Смена: {0}", esc(screen.error)) + "\n\n" + text,
           kb);
       }
       const offer = await resolveShiftOfferForCar(car);
@@ -6608,15 +6686,15 @@ async function onCreateCarCallback(
       });
       const [text, kb] = screen;
       return edit(chat, msgId,
-        `✅ Авто создано и привязано.\n\n` + text,
+        t("✅ Авто создано и привязано.") + "\n\n" + text,
         kb);
     }
 
     d = await refresh(p, d);
     const [text, kb] = await cabinet(p, d, link);
     return edit(chat, msgId,
-      `✅ Авто создано в парке и привязано: <b>${esc(carLabel(car))}</b> · класс <b>${esc(CAR_CLASS_LABEL[carClass])}</b>\n\n` +
-      text,
+      t("✅ Авто создано в парке и привязано: <b>{0}</b> · класс <b>{1}</b>", esc(carLabel(car)), esc(classLabel(carClass))) +
+      "\n\n" + text,
       kb);
   }
 
@@ -6627,23 +6705,23 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
   const chat = cq.message.chat.id as number;
   const msgId = cq.message.message_id as number;
   const contract = await getContract(d.id);
-  if (!unlocked(link, contract)) return answer(cq.id, "Нужен подписанный договор", true);
+  if (!unlocked(link, contract)) return answer(cq.id, t("Нужен подписанный договор"), true);
 
   const dialog = await getDialog(cq.from.id);
   if (!dialog || dialog.step !== "shift_confirm") {
-    return answer(cq.id, "Сначала выберите авто", true);
+    return answer(cq.id, t("Сначала выберите авто"), true);
   }
   const carId = String(dialog.payload.car_id || "");
   let carClass = dialog.payload.car_class as CarClass | undefined;
   let price = Number(dialog.payload.price);
   if (!carId || !carClass || !CAR_CLASSES.includes(carClass) || !(price > 0)) {
     await clearDialog(cq.from.id);
-    return answer(cq.id, "Данные устарели — выберите авто снова", true);
+    return answer(cq.id, t("Данные устарели — выберите авто снова"), true);
   }
 
   if (await activeShift(d.id)) {
     await clearDialog(cq.from.id);
-    await answer(cq.id, "Смена уже подключена");
+    await answer(cq.id, t("Смена уже подключена"));
     const [text, kb] = await cabinet(p, d, link);
     return edit(chat, msgId, text, kb);
   }
@@ -6657,9 +6735,9 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
   }
   if (!carClass || !CAR_CLASSES.includes(carClass)) {
     await clearDialog(cq.from.id);
-    return answer(cq.id, "Данные устарели — выберите авто снова", true);
+    return answer(cq.id, t("Данные устарели — выберите авто снова"), true);
   }
-  const label = CAR_CLASS_LABEL[carClass];
+  const fleetLabel = CAR_CLASS_LABEL[carClass];
   if (!canAffordShiftCharge(d.balance, price)) {
     if (isBelowShiftBalanceFloor(d.balance)) {
       try {
@@ -6669,15 +6747,15 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
       }
       return answer(
         cq.id,
-        `Пополните баланс: на счёте ${money(d.balance)}, лимит смены ${money(SHIFT_BALANCE_FLOOR)}. ` +
-          `Условия переключены на ${SHIFT_OFF_PARK_PERCENT}%.`,
+        t("Пополните баланс: на счёте {0}, лимит смены {1}. Условия переключены на {2}%.",
+          money(d.balance), money(SHIFT_BALANCE_FLOOR), SHIFT_OFF_PARK_PERCENT),
         true,
       );
     }
     return answer(
       cq.id,
-      `Недостаточно средств с учётом лимита ${money(SHIFT_BALANCE_FLOOR)}: ` +
-        `баланс ${money(d.balance)}, смена ${money(price)}. Пополните баланс.`,
+      t("Недостаточно средств с учётом лимита {0}: баланс {1}, смена {2}. Пополните баланс.",
+        money(SHIFT_BALANCE_FLOOR), money(d.balance), money(price)),
       true,
     );
   }
@@ -6708,12 +6786,12 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
     return answer(
       cq.id,
       isBusy
-        ? "Покупка уже обрабатывается или смена уже активна. Обновите кабинет."
-        : `Не удалось создать смену: ${msg.slice(0, 160)}`,
+        ? t("Покупка уже обрабатывается или смена уже активна. Обновите кабинет.")
+        : t("Не удалось создать смену. Обратитесь к диспетчеру."),
       true,
     );
   }
-  await answer(cq.id, "⏳ Включаю смену…");
+  await answer(cq.id, t("⏳ Включаю смену…"));
 
   try {
     await bindCarToDriver(p, d.id, carId);
@@ -6727,8 +6805,8 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
       }).eq("id", shift.id);
       await clearDialog(cq.from.id);
       return edit(chat, msgId,
-        "❌ Не удалось привязать авто к профилю. Выберите другое или обратитесь к диспетчеру.",
-        [[btn("⬅️ Выбрать авто", "B")]]);
+        t("❌ Не удалось привязать авто к профилю. Выберите другое или обратитесь к диспетчеру."),
+        [[btn(t("⬅️ Выбрать авто"), "B")]]);
     }
   }
   try {
@@ -6746,7 +6824,7 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
     }
     await chargeDriver(
       p, d, price,
-      `Смена Интерсити 2 (${label}), день 1/${MIN_DAYS}, ${fmt(now.toISOString())}`,
+      `Смена Интерсити 2 (${fleetLabel}), день 1/${MIN_DAYS}, ${fmt(now.toISOString())}`,
       shiftChargeIdempotency(shift.id, now),
     );
     try {
@@ -6761,8 +6839,8 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
     return edit(
       chat,
       msgId,
-      `❌ Не удалось оплатить смену: ${esc(String(e).slice(0, 180))}`,
-      [[btn("⬅️ В кабинет", "R")]],
+      t("❌ Не удалось оплатить смену. Обратитесь к диспетчеру."),
+      [[btn(t("⬅️ В кабинет"), "R")]],
     );
   }
   await sb.from("shifts").update({
@@ -6806,15 +6884,15 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
     }
   } catch (e) {
     console.error("shift on work rule:", d.id, e);
-    workPctNote = `${shiftPct}% (не удалось сменить в Fleet — диспетчер)`;
+    workPctNote = t("{0}% (не удалось сменить в Fleet — диспетчер)", shiftPct);
   }
   await clearDialog(cq.from.id);
   const [text, kb] = await cabinet(p, d, link);
   const carName = carMeta ? carLabel(carMeta) : String(dialog.payload.car_label || "");
   return edit(chat, msgId,
-    `✅ <b>Смена включена</b> (${esc(label)}${carName ? ` · ${esc(carName)}` : ""}).\n` +
-    `Списано сегодня ${money(price)}; дальше — ежедневно с 23:58 МСК до ${MIN_DAYS} дней.\n` +
-    `Условия работы: <b>${esc(workPctNote)}</b>.\n\n` + text,
+    t("✅ <b>Смена включена</b> ({0}).", esc([classLabel(carClass), carName].filter(Boolean).join(" · "))) + "\n" +
+    t("Списано сегодня {0}; дальше — ежедневно с 23:58 МСК до {1} дней.", money(price), MIN_DAYS) + "\n" +
+    t("Условия работы: <b>{0}</b>.", esc(workPctNote)) + "\n\n" + text,
     kb);
 }
 
@@ -6987,7 +7065,7 @@ async function processShiftBilling(
     }
 
     const dayNum = count + 1;
-    const endShift = async (reason: string, notify: string) => {
+    const endShift = async (reason: string, notify: (translate: typeof t) => string) => {
       await sb.from("shifts").update({
         status: "ended",
         ended_at: nowIso,
@@ -6999,7 +7077,8 @@ async function processShiftBilling(
       const tgId = row.telegram_id ? Number(row.telegram_id) : null;
       if (tgId) {
         try {
-          await send(tgId, notify);
+          const t = await driverT(tgId);
+          await send(tgId, notify(t));
         } catch (e) {
           console.error("shift billing notify:", row.id, e);
         }
@@ -7009,8 +7088,8 @@ async function processShiftBilling(
     if (isBelowShiftBalanceFloor(d.balance) || !canAffordShiftCharge(d.balance, price)) {
       await endShift(
         "баланс ниже лимита −8000",
-        `💰 Пополните баланс: на счёте ${money(d.balance)}, лимит смены ${money(SHIFT_BALANCE_FLOOR)}. ` +
-          `Смена отключена; условия работы: <b>${SHIFT_OFF_PARK_PERCENT}%</b>.`,
+        (t) => t("💰 Пополните баланс: на счёте {0}, лимит смены {1}. Смена отключена; условия работы: <b>{2}%</b>.",
+          money(d.balance), money(SHIFT_BALANCE_FLOOR), SHIFT_OFF_PARK_PERCENT),
       );
       try {
         await setDriverWorkPercent(sb, p, d.id, SHIFT_OFF_PARK_PERCENT, { preferShift: false });
@@ -7041,8 +7120,8 @@ async function processShiftBilling(
       console.error("shift billing charge:", row.id, e);
       await endShift(
         "ошибка списания",
-        `🕐 Смена отключена: не удалось списать ${money(price)} (день ${dayNum}). ` +
-          `Условия: <b>${SHIFT_OFF_PARK_PERCENT}%</b>. Обратитесь к диспетчеру.`,
+        (t) => t("🕐 Смена отключена: не удалось списать {0} (день {1}). Условия: <b>{2}%</b>. Обратитесь к диспетчеру.",
+          money(price), dayNum, SHIFT_OFF_PARK_PERCENT),
       );
       try {
         await setDriverWorkPercent(sb, p, d.id, SHIFT_OFF_PARK_PERCENT, { preferShift: false });
@@ -7065,13 +7144,14 @@ async function processShiftBilling(
     const tgId = row.telegram_id ? Number(row.telegram_id) : null;
     if (tgId) {
       try {
+        const t = await driverT(tgId);
         const canEnd = newCount >= MIN_DAYS
-          ? "\n✅ Смену можно отключить в кабинете."
+          ? "\n" + t("✅ Смену можно отключить в кабинете.")
           : "";
         await send(
           tgId,
-          `💳 Списание смены: <b>${money(price)}</b> (день ${newCount}).` +
-            `\nСледующее: ${fmt(next)} (с 23:58 МСК).` +
+          t("💳 Списание смены: <b>{0}</b> (день {1}).", money(price), newCount) + "\n" +
+            t("Следующее: {0} (с 23:58 МСК).", fmt(next)) +
             canEnd,
         );
       } catch (e) {
@@ -7285,9 +7365,7 @@ async function processDispatchReply(
     reply_to_id: replyToId,
   });
 
-  const driverText =
-    `💬 <b>Сообщение от диспетчера</b>\n\n` +
-    esc(text);
+  const driverText = await driverDispatchText(targetTg, text);
   const res = await send(targetTg, driverText, undefined, replyTgMsg);
   const mid = Number(res?.result?.message_id);
   if (Number.isFinite(mid)) {
@@ -7577,8 +7655,13 @@ Deno.serve(async (req) => {
   }
   try {
     const update = await req.json();
-    if (update.callback_query) await onCallback(update.callback_query);
-    else if (update.message) await onMessage(update.message);
+    const from = update.callback_query?.from || update.message?.from;
+    const tgId = Number(from?.id);
+    const language = Number.isFinite(tgId) ? await readLanguage(sb, tgId) : null;
+    await withLanguage(language, async () => {
+      if (update.callback_query) await onCallback(update.callback_query);
+      else if (update.message) await onMessage(update.message);
+    });
   } catch (e) {
     console.error("ошибка обработки:", e);
   }

@@ -609,9 +609,7 @@ export function driverConfirmText(kinds: ApprovalKind[], exec?: {
     else if (exec?.shiftAlreadyOff) {
       parts.push("Запрос согласован: активной смены не было (уже выключена).");
     } else if (exec?.shiftError) {
-      parts.push(
-        `Запрос согласован, но смену не удалось отключить автоматически: ${exec.shiftError}. Диспетчер разберётся.`,
-      );
+      parts.push("Запрос согласован, но смену не удалось отключить автоматически. Диспетчер разберётся.");
     } else {
       parts.push("Запрос на отключение смены согласован. Диспетчер выполняет.");
     }
@@ -619,9 +617,7 @@ export function driverConfirmText(kinds: ApprovalKind[], exec?: {
   if (kinds.includes("pricing")) {
     if (exec?.cashlessSet) parts.push(APPROVAL_CONFIRM_CASHLESS_TEXT);
     else if (exec?.cashlessError) {
-      parts.push(
-        `Запрос согласован, но наличные не удалось отключить автоматически: ${exec.cashlessError}. Диспетчер разберётся.`,
-      );
+      parts.push("Запрос согласован, но наличные не удалось отключить автоматически. Диспетчер разберётся.");
     } else if (exec?.cashRequest) {
       parts.push("Запрос на отключение наличных согласован. Диспетчер выполняет.");
     } else {
