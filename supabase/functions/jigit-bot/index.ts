@@ -87,10 +87,26 @@ import {
   textAsksWithdrawalRetry,
   textClaimsPrematureOps,
   textRefusesMoneyRefund,
+  APPROVAL_PENDING_SAFE_REPLY,
   WITHDRAWAL_MINUTE_REPLY,
   type ApprovalKind,
   type ApprovalRow,
 } from "./approvals.ts";
+import {
+  BTN_LANGUAGE,
+  currentLanguage,
+  isLanguage,
+  languageKeyboard,
+  languagePrompt,
+  localizeOutgoing,
+  needsLanguageChoice,
+  readLanguage,
+  replyAliases,
+  saveLanguage,
+  t,
+  translator,
+  withLanguage,
+} from "./i18n/index.ts";
 import {
   buildReportXlsx,
   REPORT_KIND_LABEL,
@@ -413,8 +429,10 @@ const sendPhoto = (chat: number, fileId: string, caption: string, markup?: unkno
 };
 
 const send = (chat: number, text: string, markup?: unknown, replyToMessageId?: number) => {
+  const lang = currentLanguage();
+  const localized = lang && lang !== "ru" ? localizeOutgoing(lang, text) : text;
   const params: Record<string, unknown> = {
-    chat_id: chat, text, parse_mode: "HTML", disable_web_page_preview: true,
+    chat_id: chat, text: localized, parse_mode: "HTML", disable_web_page_preview: true,
   };
   // не слать reply_markup: undefined — и всегда передавать валидную клавиатуру целиком
   if (markup != null) params.reply_markup = markup;
@@ -441,27 +459,23 @@ const BTN_CONTRACT = "📄 Трудовой договор";
 const BTN_VPN = "🔐 Получить VPN";
 const BTN_DISPATCH = "💬 Связаться с диспетчером";
 const BTN_LOGOUT = "🚪 Выйти";
-const MAIN_KB = {
-  keyboard: [
-    [{ text: BTN_CABINET }, { text: BTN_CONTRACT }],
-    [{ text: BTN_VPN }, { text: BTN_DISPATCH }],
-    [{ text: BTN_LOGOUT }],
-  ],
-  resize_keyboard: true,
-  is_persistent: true,
-};
-const MAIN_KB_WITH_ADMIN = {
-  keyboard: [
-    [{ text: BTN_CABINET }, { text: BTN_CONTRACT }],
-    [{ text: BTN_VPN }, { text: BTN_DISPATCH }],
-    [{ text: BTN_ADMIN }, { text: BTN_LOGOUT }],
-  ],
-  resize_keyboard: true,
-  is_persistent: true,
-};
+const menuAliases = replyAliases([
+  BTN_CABINET, BTN_CONTRACT, BTN_VPN, BTN_DISPATCH, BTN_LOGOUT, BTN_LANGUAGE,
+]);
+
+function canonicalMenu(text: string): string {
+  const raw = String(text || "").trim();
+  return menuAliases.get(raw) || raw;
+}
 
 function driverKb(isStaffMember: boolean) {
-  return isStaffMember ? MAIN_KB_WITH_ADMIN : MAIN_KB;
+  const rows = [
+    [{ text: t(BTN_CABINET) }, { text: t(BTN_CONTRACT) }],
+    [{ text: t(BTN_VPN) }, { text: t(BTN_DISPATCH) }],
+    [{ text: t(BTN_LANGUAGE) }, { text: t(BTN_LOGOUT) }],
+  ];
+  if (isStaffMember) rows.push([{ text: BTN_ADMIN }]);
+  return { keyboard: rows, resize_keyboard: true, is_persistent: true };
 }
 /** Контакт TG — только для whitelist сотрудников / «Мой налог», не для Яндекс Про. */
 const BTN_SHARE_PHONE = "📱 Отправить номер телефона";
@@ -1225,22 +1239,22 @@ function unlocked(_link: Link, _contract: Contract | null): boolean {
 function pathChoiceText(name: string): [string, Btn[][]] {
   const skipSms = smsAuthDisabled();
   const text = [
-    `🚕 <b>Джигит</b>`,
+    t("🚕 <b>Джигит</b>"),
     `👤 ${esc(name)}`,
     "",
-    "Выберите, как продолжить:",
+    t("Выберите, как продолжить:"),
     "",
-    skipSms
+    t(skipSms
       ? "• <b>Новый водитель</b> — анкета → телефон Яндекс Про → заявка → в парк после подтверждения."
-      : "• <b>Новый водитель</b> — анкета → SMS-код на телефон Яндекс Про → заявка → в парк после подтверждения.",
-    skipSms
+      : "• <b>Новый водитель</b> — анкета → SMS-код на телефон Яндекс Про → заявка → в парк после подтверждения."),
+    t(skipSms
       ? "• <b>Уже работаю</b> — телефон Яндекс Про текстом → кабинет смены и VPN"
-      : "• <b>Уже работаю</b> — телефон Яндекс Про текстом → SMS-код → кабинет смены и VPN",
+      : "• <b>Уже работаю</b> — телефон Яндекс Про текстом → SMS-код → кабинет смены и VPN"),
   ].join("\n");
   const kb: Btn[][] = [
-    [btn("🆕 Новый водитель", "P|new")],
-    [btn("✅ Уже работаю", "P|existing")],
-    [btn("💬 Связаться с диспетчером", "MSG")],
+    [btn(t("🆕 Новый водитель"), "P|new")],
+    [btn(t("✅ Уже работаю"), "P|existing")],
+    [btn(t("💬 Связаться с диспетчером"), "MSG")],
   ];
   return [text, kb];
 }
@@ -2459,6 +2473,7 @@ async function notifyStaffDriverMessage(row: {
         application_id: row.application_id ?? null,
         driver_tg_message_id: row.driver_tg_message_id ?? null,
       });
+      await sendDispatcherFollowUp(row, kinds);
     }
   } catch (e) {
     console.error("dispatch first-ack:", e);
@@ -2667,6 +2682,75 @@ async function sendDispatchFirstAck(row: {
     try { await updateMessageDriverTgId(sb, out.id, mid); } catch { /* ignore */ }
   }
   return { ok: true, reply_id: out.id };
+}
+
+function dispatcherHelp(body: string, photo: boolean): string {
+  const t = body.toLowerCase().replace(/ё/g, "е");
+  if (/смен/.test(t) && !/(выключ|отключ|заверш|стоп)/.test(t)) {
+    return "Смена в парке Джигит — 3%. Пока она включена, оплата списывается каждый день в 23:58. Выключить смену нельзя, пока не прошло 6 списаний. После 6 дней выключить можно в любой день. Деньги, класс и тариф меняются только после подтверждения сотрудника.";
+  }
+  if (photo) {
+    return "Фото получили. Если нужно изменить деньги, класс, тариф или смену — напишите текстом: это делает сотрудник после подтверждения.";
+  }
+  return "Сообщение получили. Деньги, класс, тариф и смена меняются только после подтверждения сотрудника. Напишите, что именно нужно сделать.";
+}
+
+/** Ответ диспетчера в чат водителя. Деньги, класс, тариф и смену сам не меняет. */
+async function sendDispatcherFollowUp(row: {
+  id: string;
+  thread_key: string;
+  body: string;
+  driver_telegram_id: number;
+  driver_id?: string | null;
+  application_id?: string | null;
+  driver_tg_message_id?: number | null;
+  photo_file_id?: string | null;
+}, kinds: ApprovalKind[]): Promise<void> {
+  if (await driverRepliesPaused(sb)) return;
+  const targetTg = Number(row.driver_telegram_id);
+  if (!Number.isFinite(targetTg) || targetTg <= 0) return;
+  const lang = await readLanguage(sb, targetTg);
+  const text = kinds.length
+    ? APPROVAL_PENDING_SAFE_REPLY
+    : dispatcherHelp(row.body, !!row.photo_file_id);
+  const out = await insertMessage(sb, {
+    thread_key: row.thread_key,
+    direction: "out",
+    body: text,
+    driver_telegram_id: targetTg,
+    driver_id: row.driver_id ?? null,
+    application_id: row.application_id ?? null,
+    staff_id: null,
+    staff_telegram_id: null,
+    reply_to_id: row.id,
+  });
+  const shown = lang && lang !== "ru" ? localizeOutgoing(lang, text) : text;
+  const header = lang
+    ? translator(lang)("💬 <b>Сообщение от диспетчера</b>")
+    : "💬 <b>Сообщение от диспетчера</b>";
+  const driverText = `${header}\n\n` + esc(shown);
+  let replyTgMsg: number | undefined;
+  if (row.driver_tg_message_id) {
+    const n = Number(row.driver_tg_message_id);
+    if (Number.isFinite(n)) replyTgMsg = n;
+  }
+  const res = await withLanguage(null, () => send(targetTg, driverText, undefined, replyTgMsg));
+  const mid = Number(res?.result?.message_id);
+  if (Number.isFinite(mid)) {
+    try { await updateMessageDriverTgId(sb, out.id, mid); } catch { /* ignore */ }
+  }
+  if (!kinds.length) {
+    try {
+      await markThreadAnswered(sb, row.thread_key, "bot:dispatch", row.id);
+    } catch (e) {
+      console.error("dispatch mark answered:", e);
+    }
+  }
+  try {
+    await notifyStaffDispatcherReply(out, { by: "диспетчер" });
+  } catch (e) {
+    console.error("dispatch follow-up staff notify:", e);
+  }
 }
 
 async function sendWithdrawalMinuteReply(row: {
@@ -3114,6 +3198,59 @@ async function processDispatchMark(url: URL, body: Record<string, unknown>) {
   return { thread_key: threadKey, marked_answered: marked };
 }
 
+
+async function offerLanguage(
+  chat: number,
+  tgId: number,
+  payload: Record<string, unknown>,
+  resumeStep: string,
+) {
+  const kept = { ...payload };
+  delete kept.resume_step;
+  await setDialog(tgId, "await_language", { ...kept, resume_step: resumeStep });
+  await withLanguage(null, () => send(chat, languagePrompt, languageKeyboard()));
+}
+
+async function onLanguageChoice(cq: any, linked: { link: Link; driver: Driver } | null, staff: Staff | null) {
+  const chat = cq.message.chat.id as number;
+  const msgId = cq.message.message_id as number;
+  const data = String(cq.data || "");
+  if (data === "LANG") {
+    await answer(cq.id);
+    return edit(chat, msgId, languagePrompt, languageKeyboard().inline_keyboard);
+  }
+  const code = data.slice("LANG|".length);
+  if (!isLanguage(code)) return answer(cq.id, "?", true);
+  const saved = await saveLanguage(sb, cq.from.id, code);
+  if (!saved) {
+    return answer(cq.id, translator(code)("Не удалось сохранить язык. Попробуйте ещё раз."), true);
+  }
+  await answer(cq.id, translator(code)("✅ Язык сохранён"));
+  const dialog = await getDialog(cq.from.id);
+  return withLanguage(code, async () => {
+    if (!linked && dialog?.step === "await_language") {
+      const payload = { ...(dialog.payload || {}) };
+      const resume = String(payload.resume_step || "start");
+      delete payload.resume_step;
+      if (resume === "start" || resume === "path_choice" || resume === "await_language") {
+        if (Object.keys(payload).length) await setDialog(cq.from.id, "path_choice", payload);
+        else await clearDialog(cq.from.id);
+        return askPhone(chat);
+      }
+      await setDialog(cq.from.id, resume, payload);
+      return send(chat, t("✅ Язык изменён. Продолжайте с текущего шага."));
+    }
+    if (linked) {
+      const p = await park();
+      if (!p) return send(chat, "Парк временно недоступен.", driverKb(!!staff));
+      const fresh = await refresh(p, linked.driver);
+      const [text, kb] = await cabinet(p, fresh, linked.link);
+      await edit(chat, msgId, text, kb);
+      return send(chat, t("✅ Язык изменён. Продолжайте с текущего шага."), driverKb(!!staff));
+    }
+    return send(chat, t("✅ Язык изменён. Продолжайте с текущего шага."));
+  });
+}
 
 async function askPhone(chat: number) {
   const [text, kb] = pathChoiceText("Водитель");
@@ -3669,6 +3806,22 @@ async function onMessage(msg: any) {
   }
 
   // --- переписка: cancel / compose / кнопка ---
+  const menuText = canonicalMenu(String(msg.text || ""));
+  const isStart = msg.text === "/start" || String(msg.text || "").startsWith("/start ");
+  if (menuText === BTN_LANGUAGE) {
+    await withLanguage(null, () => send(chat, languagePrompt, languageKeyboard()));
+    return;
+  }
+  if (!isStart && needsLanguageChoice(await readLanguage(sb, tgId), !!linked, !!(staff && !linked))) {
+    const payload = { ...(dialog?.payload || {}) };
+    const resume = dialog?.step && dialog.step !== "await_language"
+      ? dialog.step
+      : String(payload.resume_step || "start");
+    if (dialog?.step !== "await_language") await offerLanguage(chat, tgId, payload, resume);
+    else await withLanguage(null, () => send(chat, languagePrompt, languageKeyboard()));
+    return;
+  }
+
   if (msg.text === "/cancel" && dialog?.step && (
     dialog.step === "dispatch_compose" || dialog.step === "staff_msg_compose"
   )) {
@@ -3704,7 +3857,7 @@ async function onMessage(msg: any) {
   if (staff && dialog?.step === "staff_msg_compose" && msg.text && !msg.text.startsWith("/")) {
     return acceptStaffComposeText(chat, tgId, staff, dialog.payload || {}, String(msg.text));
   }
-  if (msg.text === BTN_DISPATCH || msg.text === "/dispatch") {
+  if (menuText === BTN_DISPATCH || msg.text === "/dispatch") {
     return beginDriverDispatchCompose(chat, tgId);
   }
 
@@ -3727,6 +3880,10 @@ async function onMessage(msg: any) {
       await send(chat, "Главное меню бота «Джигит» 👇", driverKb(false));
       const [text, kb] = await cabinet(p, d, linked.link);
       await send(chat, text, { inline_keyboard: kb });
+      return;
+    }
+    if (needsLanguageChoice(await readLanguage(sb, tgId), false, false)) {
+      await offerLanguage(chat, tgId, refPayload, "start");
       return;
     }
     if (refPayload.referral_code_used) {
@@ -3812,7 +3969,7 @@ async function onMessage(msg: any) {
       const compact = typed.replace(/\s/g, "");
       const folded = typed.toLowerCase().replace(/ё/g, "е");
       if (
-        typed === BTN_DISPATCH ||
+        typed === BTN_DISPATCH || menuAliases.has(typed) ||
         /связат|диспетчер/.test(folded) ||
         compact.length < 5 ||
         !/\d/.test(compact)
@@ -4110,7 +4267,7 @@ async function onMessage(msg: any) {
 
   if (!linked) {
     // сотрудник без водительского профиля
-    if (msg.text === BTN_LOGOUT) {
+    if (menuText === BTN_LOGOUT) {
       await clearDialog(tgId);
       await send(chat, "👋 Вы вышли из меню сотрудника. Напишите /start, чтобы снова войти.", { remove_keyboard: true });
       return;
@@ -4164,7 +4321,7 @@ async function onMessage(msg: any) {
     return;
   }
 
-  if (msg.text === BTN_LOGOUT) {
+  if (menuText === BTN_LOGOUT) {
     await sb.from("jigit_telegram").delete().eq("telegram_id", tgId);
     await clearDialog(tgId);
     await send(chat, "👋 Вы вышли.", { remove_keyboard: true });
@@ -4178,15 +4335,15 @@ async function onMessage(msg: any) {
     return;
   }
 
-  if (msg.text === BTN_CONTRACT || msg.text === "/contract") {
+  if (menuText === BTN_CONTRACT || msg.text === "/contract") {
     return startContract(chat, tgId, d);
   }
-  if (msg.text === BTN_VPN || msg.text === "/vpn") {
+  if (menuText === BTN_VPN || msg.text === "/vpn") {
     return askVpnPaymentConfirm(chat, parkOk, d, link);
   }
   // любая кнопка reply-меню / неизвестный текст → кабинет + постоянная reply-клава
   await send(chat,
-    msg.text === BTN_DRIVER || msg.text === BTN_CABINET
+    menuText === BTN_DRIVER || menuText === BTN_CABINET || msg.text === BTN_DRIVER
       ? "Кабинет водителя 👇"
       : "Главное меню бота «Джигит» 👇",
     driverKb(!!staff));
@@ -5293,6 +5450,10 @@ async function onCallback(cq: any) {
   if (!staff && await driverRepliesPaused(sb)) {
     await answer(cq.id);
     return;
+  }
+
+  if (data === "LANG" || data.startsWith("LANG|")) {
+    return onLanguageChoice(cq, linked, staff);
   }
 
   // админ-колбэки (S…) — только сотрудникам, профиль водителя не обязателен.
@@ -7400,8 +7561,15 @@ Deno.serve(async (req) => {
   }
   try {
     const update = await req.json();
-    if (update.callback_query) await onCallback(update.callback_query);
-    else if (update.message) await onMessage(update.message);
+    if (update.callback_query) {
+      const tgId = Number(update.callback_query.from?.id);
+      const lang = Number.isFinite(tgId) ? await readLanguage(sb, tgId) : null;
+      await withLanguage(lang, () => onCallback(update.callback_query));
+    } else if (update.message) {
+      const tgId = Number(update.message.from?.id);
+      const lang = Number.isFinite(tgId) ? await readLanguage(sb, tgId) : null;
+      await withLanguage(lang, () => onMessage(update.message));
+    }
   } catch (e) {
     console.error("ошибка обработки:", e);
   }
