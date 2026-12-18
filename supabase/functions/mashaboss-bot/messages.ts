@@ -569,6 +569,17 @@ export async function loadDispatchWebhookConfig(
 }
 
 /**
+ * Пауза любых ответов водителю. Кабинет сотрудника не зависит от этого.
+ * Выкл: private.settings mashaboss_driver_replies=off (или env MASHABOSS_DRIVER_REPLIES=off).
+ * Включить обратно: то же поле on, либо удалить ключ. Пока ключа нет — ответы включены.
+ */
+export async function driverRepliesPaused(sb: SupabaseClient): Promise<boolean> {
+  const env = Deno.env.get("MASHABOSS_DRIVER_REPLIES")?.trim().toLowerCase();
+  const setting = (env || (await readPrivateSetting(sb, "mashaboss_driver_replies")) || "").toLowerCase();
+  return setting === "off" || setting === "0" || setting === "false";
+}
+
+/**
  * First-ack kill-switch. Default ON.
  * Env `MASHABOSS_DISPATCH_AUTO_ACK=0` / settings `mashaboss_dispatch_auto_ack=0` → off.
  */

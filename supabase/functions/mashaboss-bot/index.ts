@@ -109,6 +109,7 @@ import {
   listThreadMessages,
   listUnansweredInbox,
   recentPhotoFileIds,
+  driverRepliesPaused,
   loadDispatchAutoAckConfig,
   markThreadAnswered,
   notifyAgentWebhook,
@@ -2267,7 +2268,7 @@ async function processVpnBilling(p: Park) {
         status: "disabled",
         disabled_reason: `недостаточно средств на балансе (${money(d.balance)}), нужно ${money(price)}`,
       }).eq("id", row.id);
-      if (row.telegram_id) {
+      if (row.telegram_id && !(await driverRepliesPaused(sb))) {
         await send(Number(row.telegram_id),
           `🔐 VPN отключён: на балансе ${money(d.balance)}, нужно ${money(price)} для продления.`);
       }
@@ -2399,6 +2400,7 @@ async function notifyStaffDriverMessage(row: {
   }
   // Важный kind не будит Automation, даже если insertApproval не записался.
   // Вывод без других kinds тоже не будит: ответ про 12-ю минуту уже дан.
+  if (await driverRepliesPaused(sb)) return;
   const withdrawal = textAsksWithdrawalRetry(row.body);
   const deferAgent = shouldDeferAgentWake(kinds) || (withdrawal && kinds.length === 0);
   if (!deferAgent) {
@@ -2580,6 +2582,7 @@ async function sendStaffDecisionToDriver(opts: {
   staffTelegramId: number;
   byLabel: string;
 }): Promise<void> {
+  if (await driverRepliesPaused(sb)) return;
   const targetTg = Number(opts.driverTelegramId);
   if (!Number.isFinite(targetTg) || targetTg <= 0) return;
   const out = await insertMessage(sb, {
@@ -2627,6 +2630,7 @@ async function sendDispatchFirstAck(row: {
   application_id?: string | null;
   driver_tg_message_id?: number | null;
 }): Promise<{ ok: boolean; skipped?: boolean; reply_id?: string }> {
+  if (await driverRepliesPaused(sb)) return { ok: true, skipped: true };
   const cfg = await loadDispatchAutoAckConfig(sb);
   if (!cfg.enabled) return { ok: true, skipped: true };
   const targetTg = Number(row.driver_telegram_id);
@@ -2667,6 +2671,7 @@ async function sendWithdrawalMinuteReply(row: {
   application_id?: string | null;
   driver_tg_message_id?: number | null;
 }): Promise<void> {
+  if (await driverRepliesPaused(sb)) return;
   const targetTg = Number(row.driver_telegram_id);
   if (!Number.isFinite(targetTg) || targetTg <= 0) return;
   const out = await insertMessage(sb, {
@@ -2731,9 +2736,16 @@ async function notifyStaffDispatcherReply(
   }
 }
 
-async function acceptDriverDispatchText(chat: number, tgId: number, raw: string, linkedDriverId?: string | null) {
+async function acceptDriverDispatchText(
+  chat: number,
+  tgId: number,
+  raw: string,
+  linkedDriverId?: string | null,
+  quiet = false,
+) {
   const body = clipBody(raw);
   if (body.length < 2) {
+    if (quiet || await driverRepliesPaused(sb)) return;
     await send(chat, "Слишком коротко. Напишите текст или /cancel.");
     return;
   }
@@ -2762,6 +2774,7 @@ async function acceptDriverDispatchText(chat: number, tgId: number, raw: string,
   });
   await clearDialog(tgId);
   await notifyStaffDriverMessage(row);
+  if (quiet || await driverRepliesPaused(sb)) return;
   await send(chat,
     "✅ Сообщение отправлено диспетчеру. Ответ придёт в этот чат.",
     driverKb(!!(await loadStaff(sb, tgId))));
@@ -2774,6 +2787,7 @@ async function acceptDriverDispatchPhoto(
   caption: string,
   linkedDriverId: string | null,
   driverTgMessageId: number | null,
+  quiet = false,
 ) {
   const note = caption.trim();
   const body = clipBody(note ? `📷 ${note}` : "📷 Фото");
@@ -2801,6 +2815,7 @@ async function acceptDriverDispatchPhoto(
   });
   await clearDialog(tgId);
   await notifyStaffDriverMessage(row);
+  if (quiet || await driverRepliesPaused(sb)) return;
   await send(chat,
     "✅ Фото отправлено диспетчеру. Ответ придёт в этот чат.",
     driverKb(!!(await loadStaff(sb, tgId))));
@@ -2827,6 +2842,11 @@ async function acceptStaffComposeText(
   const body = clipBody(raw);
   if (body.length < 1) {
     await send(chat, "Пусто. Напишите текст или /cancel.");
+    return;
+  }
+  if (await driverRepliesPaused(sb)) {
+    await clearDialog(tgId);
+    await send(chat, "Ответы водителям выключены (mashaboss_driver_replies=off). Сообщение не отправлено.");
     return;
   }
   const targetTg = Number(payload.target_tg);
@@ -2945,6 +2965,14 @@ function replyAnchorMessageId(prev: { id: string; direction: string; reply_to_id
 }
 
 async function processDispatchReply(url: URL, body: Record<string, unknown>) {
+  if (await driverRepliesPaused(sb)) {
+    return {
+      reply_id: null,
+      paused: true,
+      sent: false,
+      guardrails: "driver replies paused: mashaboss_driver_replies=off",
+    };
+  }
   const messageId = String(body.message_id || url.searchParams.get("message_id") || "");
   let text = clipBody(String(body.text || body.body || url.searchParams.get("text") || ""));
   if (!messageId) throw new Error("message_id required");
@@ -3225,6 +3253,7 @@ async function finishParkAddAndOpenCabinet(
   const { data: d0 } = await sb.from("drivers").select("*").eq("id", driverId).maybeSingle();
   const d = { ...(d0 as Driver), balance: Number(d0?.balance || 0) };
   const staffMember = await loadStaff(sb, tgId);
+  if (await driverRepliesPaused(sb)) return;
   await send(chat,
     "✅ <b>Вы в парке «Маша Босс»</b>. Можно включать смену.\n" +
     "Трудовой договор — кнопкой «📄 Трудовой договор», когда будете готовы.",
@@ -3531,7 +3560,9 @@ async function onMessage(msg: any) {
         `✅ Договор <b>${esc(result.name || "")}</b> подписан (файл принят).\n` +
         "Отправляю файл водителю…",
         staffKeyboard(true));
-      if (result.telegramId) {
+      if (result.telegramId && await driverRepliesPaused(sb)) {
+        await send(chat, "Файл принят. Водителю не отправлено: ответы выключены (mashaboss_driver_replies=off).");
+      } else if (result.telegramId) {
         try {
           await notifyDriverSigned(send, sb, driverId);
           await tg("sendDocument", {
@@ -3554,11 +3585,13 @@ async function onMessage(msg: any) {
 
   if (msg.contact) {
     if (msg.contact.user_id !== tgId) {
+      if (await driverRepliesPaused(sb) && !(await loadStaff(sb, tgId))) return;
       await send(chat, "⛔ Отправьте <b>свой</b> номер кнопкой «📱 Отправить номер телефона».", PHONE_KB);
       return;
     }
     const phone = String(msg.contact.phone_number || "");
     const staffByPhone = await loadStaff(sb, tgId, phone);
+    if (!staffByPhone && await driverRepliesPaused(sb)) return;
     const p = await park();
     const dialog = await getDialog(tgId);
     const step = dialog?.step || "";
@@ -3585,6 +3618,7 @@ async function onMessage(msg: any) {
       await send(chat, "✅ Вход сотрудника по телефону из whitelist.", staffKeyboard(false));
       return openStaffHome(chat, staffBound, false);
     }
+    if (await driverRepliesPaused(sb)) return;
     await send(chat,
       "Сначала выберите режим на экране /start:\n«🆕 Новый водитель» или «✅ Уже работаю».",
       { remove_keyboard: true });
@@ -3594,6 +3628,7 @@ async function onMessage(msg: any) {
   }
 
   if (msg.text && isSharePhoneLabel(String(msg.text))) {
+    if (await driverRepliesPaused(sb) && !(await loadStaff(sb, tgId))) return;
     await send(chat,
       "Кнопка прислала текст, а не номер.\n" +
       "Нажмите <b>«📱 Отправить номер телефона»</b> внизу ещё раз — Telegram спросит «Поделиться номером».",
@@ -3605,6 +3640,27 @@ async function onMessage(msg: any) {
   // staff по TG или по телефону привязанного водителя (owner +996… и т.п.)
   let staff = await loadStaff(sb, tgId, linked?.link.phone || linked?.driver.phone);
   const dialog = await getDialog(tgId);
+
+  // mashaboss_driver_replies=off: входящие сохраняем, водителю не пишем. Кабинет сотрудника жив.
+  if (!staff && await driverRepliesPaused(sb)) {
+    if (Array.isArray(msg.photo) && msg.photo.length) {
+      const fileId = String(msg.photo[msg.photo.length - 1]?.file_id || "");
+      const caption = String(msg.caption || "").trim();
+      const mid = Number(msg.message_id);
+      if (fileId) {
+        await acceptDriverDispatchPhoto(
+          chat, tgId, fileId, caption, linked?.driver.id || null,
+          Number.isFinite(mid) ? mid : null, true,
+        );
+      }
+      return;
+    }
+    const text = String(msg.text || "").trim();
+    if (text && !text.startsWith("/")) {
+      await acceptDriverDispatchText(chat, tgId, text, linked?.driver.id || null, true);
+    }
+    return;
+  }
 
   // --- переписка: cancel / compose / кнопка ---
   if (msg.text === "/cancel" && dialog?.step && (
@@ -4462,10 +4518,12 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
             ? " · реф. бонус зачислен"
             : (fee.bonusPending ? " · реф. бонус «в ожидании» (пока баланс водителя &lt; 0)" : "");
           feeLine = `\n💳 Списано <b>${CONNECT_FEE} ₽</b> за подключение` + bonusHint;
-          try {
-            await send(Number(app.telegram_id),
-              `💳 С баланса списано <b>${CONNECT_FEE} ₽</b> — плата за подключение к парку «Маша Босс».`);
-          } catch { /* ignore */ }
+          if (!(await driverRepliesPaused(sb))) {
+            try {
+              await send(Number(app.telegram_id),
+                `💳 С баланса списано <b>${CONNECT_FEE} ₽</b> — плата за подключение к парку «Маша Босс».`);
+            } catch { /* ignore */ }
+          }
         } else {
           feeLine = `\n⚠️ Плата ${CONNECT_FEE} ₽ не списалась: ${esc((fee.error || "?").slice(0, 160))}`;
         }
@@ -4497,10 +4555,12 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
       reject_reason: "отклонено сотрудником",
     }).eq("id", appId);
     await answer(cq.id, "Отклонено");
-    try {
-      await send(Number(app.telegram_id),
-        "❌ Заявку в парк «Маша Босс» отклонили.\nНапишите /start, чтобы подать снова или связаться с диспетчером.");
-    } catch { /* ignore */ }
+    if (!(await driverRepliesPaused(sb))) {
+      try {
+        await send(Number(app.telegram_id),
+          "❌ Заявку в парк «Маша Босс» отклонили.\nНапишите /start, чтобы подать снова или связаться с диспетчером.");
+      } catch { /* ignore */ }
+    }
     const [text, kb] = await staffAppsPage(sb, 0);
     return edit(chat, msgId, `Отклонено: ${esc(app.full_name)}.\n\n` + text, kb);
   }
@@ -5224,6 +5284,10 @@ async function onCallback(cq: any) {
   const data = String(cq.data || "");
   const linked = await linkedDriver(cq.from.id);
   const staff = await loadStaff(sb, cq.from.id, linked?.link.phone || linked?.driver.phone);
+  if (!staff && await driverRepliesPaused(sb)) {
+    await answer(cq.id);
+    return;
+  }
 
   // админ-колбэки (S…) — только сотрудникам, профиль водителя не обязателен.
   // Не ловить SCY| (выбор города при «Включить смену» у обычного водителя).
@@ -6431,7 +6495,7 @@ async function processShiftBilling(
       }).eq("id", row.id);
       ended++;
       const tgId = row.telegram_id ? Number(row.telegram_id) : null;
-      if (tgId) {
+      if (tgId && !(await driverRepliesPaused(sb))) {
         try {
           await send(tgId, notify);
         } catch (e) {
@@ -6524,7 +6588,7 @@ async function processShiftBilling(
     charged++;
 
     const tgId = row.telegram_id ? Number(row.telegram_id) : null;
-    if (tgId) {
+    if (tgId && !(await driverRepliesPaused(sb))) {
       try {
         const canEnd = newCount >= MIN_DAYS
           ? "\n✅ Смену можно отключить в кабинете."
