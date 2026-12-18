@@ -6926,6 +6926,13 @@ async function processDeferredPercent3Charge(p: Park, cont = false) {
 
 const MOVED_NOTICE_TEXT =
   "Ваш баланс перенесён в парк Империя.\nБот парка: @Imperiataksi_bot";
+const JIGIT_MOVE_NOTICE_TEXT = "Вас перевели в парк Джигит.";
+const HALVA_MOVE_NOTICE_TEXT = "Вас перевели в парк Халва.";
+const PARK_MOVE_NOTICE_TEXTS = new Set([
+  MOVED_NOTICE_TEXT,
+  JIGIT_MOVE_NOTICE_TEXT,
+  HALVA_MOVE_NOTICE_TEXT,
+]);
 
 async function sendPlainWithRetry(chat: number, text: string): Promise<{
   ok: boolean;
@@ -6956,7 +6963,7 @@ async function sendPlainWithRetry(chat: number, text: string): Promise<{
 /** Точечная рассылка только по переданным id парка Маша Босс. Паузу не читает и не меняет. */
 async function broadcastToParkDrivers(body: { text?: unknown; driver_ids?: unknown }) {
   const text = String(body.text ?? "");
-  if (text !== MOVED_NOTICE_TEXT) throw new Error("текст рассылки не совпал");
+  if (!PARK_MOVE_NOTICE_TEXTS.has(text)) throw new Error("текст рассылки не совпал");
   const raw = Array.isArray(body.driver_ids) ? body.driver_ids : [];
   const ids = [...new Set(raw.map((id) => String(id ?? "").trim().toLowerCase()))];
   if (!ids.length || ids.length > 80) throw new Error("список водителей пуст или длиннее 80");
