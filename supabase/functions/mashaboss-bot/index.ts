@@ -6924,6 +6924,110 @@ async function processDeferredPercent3Charge(p: Park, cont = false) {
   };
 }
 
+const MOVED_NOTICE_TEXT =
+  "Ваш баланс перенесён в парк Империя.\nБот парка: @Imperiataksi_bot";
+
+async function sendPlainWithRetry(chat: number, text: string): Promise<{
+  ok: boolean;
+  reason: string;
+  message_id: number | null;
+}> {
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const data = await tg("sendMessage", {
+      chat_id: chat,
+      text,
+      disable_web_page_preview: true,
+    });
+    if (data?.ok) {
+      const messageId = Number(data.result?.message_id);
+      return { ok: true, reason: "", message_id: Number.isFinite(messageId) ? messageId : null };
+    }
+    const desc = String(data?.description || "telegram error").slice(0, 160);
+    if (data?.error_code === 429 || /too many requests/i.test(desc)) {
+      const wait = Math.min(20, Number(data?.parameters?.retry_after || 1));
+      await new Promise((r) => setTimeout(r, wait * 1000));
+      continue;
+    }
+    return { ok: false, reason: desc, message_id: null };
+  }
+  return { ok: false, reason: "too many requests", message_id: null };
+}
+
+/** Точечная рассылка только по переданным id парка Маша Босс. Паузу не читает и не меняет. */
+async function broadcastToParkDrivers(body: { text?: unknown; driver_ids?: unknown }) {
+  const text = String(body.text ?? "");
+  if (text !== MOVED_NOTICE_TEXT) throw new Error("текст рассылки не совпал");
+  const raw = Array.isArray(body.driver_ids) ? body.driver_ids : [];
+  const ids = [...new Set(raw.map((id) => String(id ?? "").trim().toLowerCase()))];
+  if (!ids.length || ids.length > 80) throw new Error("список водителей пуст или длиннее 80");
+  if (ids.some((id) => !/^[0-9a-f]{32}$/.test(id))) throw new Error("некорректный id водителя");
+
+  const { data: drivers, error: driverErr } = await sb.from("drivers")
+    .select("id")
+    .eq("park_id", MB_PARK_ONLY)
+    .in("id", ids);
+  if (driverErr) throw new Error(driverErr.message);
+  const allowed = new Set((drivers || []).map((row) => String(row.id)));
+
+  const allowedIds = [...allowed];
+  const chats = allowedIds.length
+    ? (await sb.from("mb_telegram").select("telegram_id, driver_id").in("driver_id", allowedIds))
+    : { data: [], error: null };
+  if (chats.error) throw new Error(chats.error.message);
+
+  const byDriver = new Map<string, number[]>();
+  for (const row of chats.data || []) {
+    const id = String(row.driver_id);
+    const list = byDriver.get(id) || [];
+    list.push(Number(row.telegram_id));
+    byDriver.set(id, list);
+  }
+
+  const noChat: string[] = [];
+  const sent = new Set<string>();
+  const failed: Array<{ driver_id: string; reason: string }> = [];
+  for (const id of ids) {
+    const tgIds = allowed.has(id) ? (byDriver.get(id) || []) : [];
+    if (!tgIds.length) {
+      noChat.push(id);
+      continue;
+    }
+    let ok = false;
+    let reason = "";
+    for (const chat of tgIds) {
+      const result = await sendPlainWithRetry(chat, text);
+      if (!result.ok) {
+        reason = result.reason;
+        continue;
+      }
+      ok = true;
+      try {
+        await insertMessage(sb, {
+          thread_key: threadKeyForDriverTg(chat),
+          direction: "out",
+          body: text,
+          driver_telegram_id: chat,
+          driver_id: id,
+          driver_tg_message_id: result.message_id,
+        });
+      } catch (e) {
+        console.error("broadcast log:", id.slice(0, 8), String(e).slice(0, 120));
+      }
+    }
+    if (ok) sent.add(id);
+    else failed.push({ driver_id: id, reason: reason || "не ушло" });
+  }
+
+  return {
+    ok: true,
+    requested: ids.length,
+    sent: sent.size,
+    no_chat: noChat,
+    failed,
+    pause_unchanged: true,
+  };
+}
+
 
 // ---------- HTTP ----------
 
@@ -7019,6 +7123,34 @@ Deno.serve(async (req) => {
         error: String(e?.message || e).slice(0, 400),
       }), {
         status: 500,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+  }
+
+  if (task === "driver_broadcast") {
+    try {
+      await ensureBotSettings();
+    } catch {
+      return new Response("not configured", { status: 500 });
+    }
+    const secret = req.headers.get("x-mb-secret") || "";
+    if (!taskSecretOk(secret) && !(await dbBillingSecretOk(secret))) {
+      return new Response("forbidden", { status: 403 });
+    }
+    try {
+      const body = req.method === "POST" ? await req.json().catch(() => ({})) : {};
+      // driver broadcast bypasses reply pause: только переданный список, ключ не меняет.
+      const result = await broadcastToParkDrivers(body);
+      return new Response(JSON.stringify(result), {
+        headers: { "Content-Type": "application/json" },
+      });
+    } catch (e) {
+      return new Response(JSON.stringify({
+        ok: false,
+        error: String(e?.message || e).slice(0, 300),
+      }), {
+        status: 400,
         headers: { "Content-Type": "application/json" },
       });
     }
