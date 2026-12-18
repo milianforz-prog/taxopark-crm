@@ -6928,10 +6928,12 @@ const MOVED_NOTICE_TEXT =
   "Ваш баланс перенесён в парк Империя.\nБот парка: @Imperiataksi_bot";
 const JIGIT_MOVE_NOTICE_TEXT = "Вас перевели в парк Джигит.";
 const HALVA_MOVE_NOTICE_TEXT = "Вас перевели в парк Халва. Бот парка: @halvapark_bot";
+const FINIK_MOVE_NOTICE_TEXT = "Вас перевели в парк Финик.";
 const PARK_MOVE_NOTICE_TEXTS = new Set([
   MOVED_NOTICE_TEXT,
   JIGIT_MOVE_NOTICE_TEXT,
   HALVA_MOVE_NOTICE_TEXT,
+  FINIK_MOVE_NOTICE_TEXT,
 ]);
 
 async function sendPlainWithRetry(chat: number, text: string): Promise<{
