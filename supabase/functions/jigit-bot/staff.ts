@@ -289,7 +289,7 @@ export function formatDriverCatalogClass(data: {
 export const PARK_PERCENTS = [3, 4, 6, 8] as const;
 export type ParkPercent = (typeof PARK_PERCENTS)[number];
 /** Staff/driver work-rule quick picks on driver card (3% off / 6% СПб / 8% Москва). */
-export const STAFF_WORK_RULE_PERCENTS = [3] as const;
+export const STAFF_WORK_RULE_PERCENTS = [3, 6, 8] as const;
 export type StaffWorkRulePercent = (typeof STAFF_WORK_RULE_PERCENTS)[number];
 /** Continuous billing: driver cannot self-disable before this many paid days. */
 export const SHIFT_MIN_PAID_DAYS = 6;
@@ -516,6 +516,7 @@ export async function staffSection(
     const kb: Btn[][] = [
       [btn("📊 Отчёты (xlsx)", "SX")],
       [btn("🎁 Рефералка", "SREF")],
+      [btn("🎁 Приглашения водителей", "SDRV|a|0")],
       [btn("💰 Цены смен", "SP")],
       [btn("💸 Разовое списание по %", "SB")],
       [backHome],
@@ -961,7 +962,11 @@ export async function staffDriverWorkRuleConfirm(
     .maybeSingle();
   const name = [driver.last_name, driver.first_name, driver.middle_name].filter(Boolean).join(" ") || "—";
   const cur = driver.park_percent != null ? `${Number(driver.park_percent)}%` : "—";
-  const hint = "Условие бота Джигит — 3%. Смену бота эта кнопка сама не включает.";
+  const hint = percent === 3
+    ? "3%. Активную смену бота эта кнопка <b>не</b> выключает."
+    : percent === 8
+    ? "8%. Смену бота эта кнопка <b>не</b> включает и ночное списание не останавливает."
+    : "6%. Смену бота эта кнопка <b>не</b> включает и ночное списание не останавливает.";
   const lines = [
     `📊 <b>Сменить условия на ${percent}%</b>`,
     `Водитель: <b>${esc(name)}</b>`,

@@ -113,8 +113,8 @@ export async function listWorkRules(p: Park): Promise<WorkRule[]> {
 /** Новые водители и режим вне смены / ниже лимита баланса. */
 export const NEW_DRIVER_PARK_PERCENT = 3;
 export const SHIFT_OFF_PARK_PERCENT = 3;
-/** Режим активной смены в боте Джигит: условие 3%, не 6% и не 8%. */
-export const SHIFT_ON_PARK_PERCENT = 3;
+/** Режим активной смены: Санкт-Петербург 6%, Москва — в parkPercentForCity. */
+export const SHIFT_ON_PARK_PERCENT = 6;
 /** Списания смены могут уводить баланс до этого пола (включительно). */
 export const SHIFT_BALANCE_FLOOR = -8000;
 
@@ -138,11 +138,12 @@ export function parseWorkRulePercent(name: string): number | null {
 }
 
 /**
- * Активная смена в боте Джигит всегда 3%, и в Москве, и в других городах.
- * Не 6% и не 8%. Новые водители до смены тоже 3%.
+ * % условий на активной смене по городу: Москва → 8%, СПб / другой → 6%.
+ * Применяется только при «Включить смену» (не при привязке «Уже работаю»).
+ * Новые водители до смены — всегда 3%.
  */
-export function parkPercentForCity(_city: "spb" | "msk" | "other" | string | null | undefined): number {
-  return 3;
+export function parkPercentForCity(city: "spb" | "msk" | "other" | string | null | undefined): number {
+  return city === "msk" ? 8 : 6;
 }
 
 /**
