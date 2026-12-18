@@ -775,6 +775,28 @@ async function driverBoundCar(p: Park, driverId: string): Promise<FleetCar | nul
   }
 }
 
+function plateKey(value: string | null | undefined): string {
+  return String(value || "").toUpperCase().replace(/[^0-9A-ZА-ЯЁ]/g, "");
+}
+
+/** Машины для смены: привязанная в карточке, иначе точное совпадение по госномеру. */
+async function carsForShift(p: Park, d: Driver): Promise<FleetCar[]> {
+  const bound = await driverBoundCar(p, d.id);
+  if (bound) return [bound];
+  const plate = plateKey(d.car_number);
+  if (plate.length < 3) return [];
+  let found: FleetCar[] = [];
+  try {
+    found = await findCarsByPlate(p, String(d.car_number || "").trim());
+  } catch (e) {
+    console.error("card car search:", e);
+    return [];
+  }
+  const exact = found.filter((c) => plateKey(c.number) === plate);
+  if (exact.length) return exact;
+  return found.length === 1 ? found : [];
+}
+
 async function findCarsByPlate(p: Park, plate: string): Promise<FleetCar[]> {
   const text = String(plate || "").trim();
   if (text.length < 3) return [];
@@ -1205,27 +1227,20 @@ async function resolveDriverDisplayClass(
   return { carClass: null, label: "класс авто не определён", car: bound, source: null };
 }
 
-async function shiftCarPickScreen(p: Park, d: Driver): Promise<[string, Btn[][]]> {
-  const bound = await driverBoundCar(p, d.id);
+async function shiftCarPickScreen(cars: FleetCar[]): Promise<[string, Btn[][]]> {
   const lines = [
     "🛒 <b>Включить смену</b>",
-    "Выберите авто — цена по классу из каталога (зафиксирован при регистрации).",
+    "По номеру из карточки нашлось несколько машин. Выберите свою.",
     "",
   ];
   const kb: Btn[][] = [];
-  if (bound) {
-    const offer = await resolveShiftOfferForCar(bound, d);
-    const pricePart = offer.price
-      ? ` · ${offer.label} · ${money(offer.price)}`
-      : offer.carClass
-      ? ` · ${offer.label} · цена не задана`
-      : " · класс не определён";
-    lines.push(`Сейчас привязано: <b>${esc(carLabel(bound))}</b>${pricePart}`);
-    kb.push([btn(`✅ ${carLabel(bound).slice(0, 40)}`, `BC|${bound.id}`)]);
-  } else {
-    lines.push("Авто не привязано в Яндекс Про — найдите по госномеру.");
+  for (const car of cars.slice(0, 8)) {
+    const resolved = resolveClassFromCar(
+      car.brand, car.model, undefined, undefined, carLabel(car), car.year,
+    );
+    const label = resolved.carClass ? CAR_CLASS_LABEL[resolved.carClass] : "?";
+    kb.push([btn(`${carLabel(car).slice(0, 40)} · ${label}`, `BC|${car.id}`)]);
   }
-  lines.push("", "Или найдите другое авто по госномеру.");
   kb.push([btn("🔍 Найти авто по номеру", "BS")]);
   kb.push([btn("⬅️ Назад", "R")]);
   return [lines.join("\n"), kb];
@@ -1393,8 +1408,10 @@ async function cabinet(p: Park, d: Driver, link: Link): Promise<[string, Btn[][]
       lines.push(`💳 Цена для класса «${esc(offer.label)}» не задана — спросите диспетчера`);
     } else if (offer.car && !offer.carClass) {
       lines.push("💳 Класс авто не определён — спросите диспетчера");
+    } else if (String(d.car_number || "").trim()) {
+      lines.push("💳 Смена включится на авто из карточки");
     } else {
-      lines.push("💳 Чтобы включить смену — выберите авто");
+      lines.push("💳 В карточке нет авто. Добавьте машину по госномеру, чтобы включить смену");
     }
     kb.push([btn("🛒 Включить смену", "B")]);
   }
@@ -6046,7 +6063,50 @@ async function onCallback(cq: any) {
     }).eq("id", d.id);
     d = { ...d, city };
     await setDialog(cq.from.id, "shift_city", { city });
-    const [text, kb] = await shiftCarPickScreen(p, d);
+    const cars = await carsForShift(p, d);
+    if (cars.length === 1) {
+      const car = cars[0];
+      const screen = await shiftConfirmScreen(p, d, car);
+      if ("error" in screen) {
+        return edit(chat, msgId, `💳 ${esc(screen.error)}`, [
+          [btn("🔍 Найти авто по номеру", "BS")],
+          [btn("⬅️ Назад", "R")],
+        ]);
+      }
+      const offer = await resolveShiftOfferForCar(car, d);
+      if (offer.carClass) {
+        try {
+          await persistCatalogClass(d.id, {
+            carClass: offer.carClass,
+            brand: car.brand || d.car_brand,
+            model: car.model || d.car_model,
+            car: [car.brand, car.model].filter(Boolean).join(" ") || d.car,
+            carNumber: car.number || d.car_number,
+          });
+        } catch (e) {
+          console.error("persist card car class:", e);
+        }
+      }
+      await setDialog(cq.from.id, "shift_confirm", {
+        car_id: car.id,
+        car_class: offer.carClass,
+        price: offer.price,
+        car_label: carLabel(car),
+        city,
+      });
+      const [text, kb] = screen;
+      return edit(chat, msgId, text, kb);
+    }
+    if (cars.length === 0) {
+      await setDialog(cq.from.id, "shift_car_search", { city });
+      return edit(
+        chat,
+        msgId,
+        "🚗 <b>В карточке нет авто.</b>\n\nЧтобы включить смену, введите госномер машины из Яндекс Про.",
+        [[btn("🔍 Ввести госномер", "BS")], [btn("⬅️ Назад", "R")]],
+      );
+    }
+    const [text, kb] = await shiftCarPickScreen(cars);
     return edit(chat, msgId, text, kb);
   }
 
