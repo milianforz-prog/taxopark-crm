@@ -516,6 +516,7 @@ export async function staffSection(
     const kb: Btn[][] = [
       [btn("📊 Отчёты (xlsx)", "SX")],
       [btn("🎁 Рефералка", "SREF")],
+      [btn("🎁 Приглашения водителей", "SDRV|a|0")],
       [btn("💰 Цены смен", "SP")],
       [btn("💸 Разовое списание по %", "SB")],
       [backHome],
