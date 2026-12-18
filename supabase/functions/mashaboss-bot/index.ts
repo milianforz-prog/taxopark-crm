@@ -6434,12 +6434,15 @@ async function processShiftBilling(
   }
   }
 
+  // shift_billing left includes lease: аренда 45с не выглядит как пустая очередь,
+  // иначе параллельный запуск останавливает continue.
+  const leftUntil = new Date(Date.now() + 50_000).toISOString();
   const { count: left } = await sb.from("shifts")
     .select("id", { count: "exact", head: true })
     .eq("status", "active")
     .eq("park_id", p.id)
     .eq("source", "bot")
-    .lte("next_charge_at", new Date().toISOString());
+    .lte("next_charge_at", leftUntil);
 
   return { charged, ended, skipped, left: left ?? 0 };
 }
@@ -6875,7 +6878,22 @@ Deno.serve(async (req) => {
         // MASHABOSS_BILLING_SECRET (taskSecretOk). Do not narrow this to env only.
         const p = await park();
         if (!p) return new Response("no park", { status: 500 });
-        const result = await processShiftBilling(p, 48);
+        // shift_billing drain: одна минута cron дожимает очередь, не одну пачку.
+        const started = Date.now();
+        let result = await processShiftBilling(p, 48);
+        const totals = { ...result };
+        while (
+          result.left > 0 &&
+          result.charged + result.ended + result.skipped > 0 &&
+          Date.now() - started < 55_000
+        ) {
+          result = await processShiftBilling(p, 48);
+          totals.charged += result.charged;
+          totals.ended += result.ended;
+          totals.skipped += result.skipped;
+          totals.left = result.left;
+        }
+        result = totals;
         // shift_billing continue: small batch, then a fresh request.
         // chain=0 lets a manual catch-up drive the loop without a second chain.
         const chain = url.searchParams.get("chain") !== "0";
