@@ -6929,11 +6929,14 @@ const MOVED_NOTICE_TEXT =
 const JIGIT_MOVE_NOTICE_TEXT = "Вас перевели в парк Джигит.";
 const HALVA_MOVE_NOTICE_TEXT = "Вас перевели в парк Халва. Бот парка: @halvapark_bot";
 const FINIK_MOVE_NOTICE_TEXT = "Вас перевели в парк Финик.";
+const I2_FIRED_NOTICE_TEXT =
+  "Вас уволили из парка Маша Босс. Вы работаете в Интерсити 2. Бот парка: @intersity2_bot";
 const PARK_MOVE_NOTICE_TEXTS = new Set([
   MOVED_NOTICE_TEXT,
   JIGIT_MOVE_NOTICE_TEXT,
   HALVA_MOVE_NOTICE_TEXT,
   FINIK_MOVE_NOTICE_TEXT,
+  I2_FIRED_NOTICE_TEXT,
 ]);
 
 async function sendPlainWithRetry(chat: number, text: string): Promise<{
