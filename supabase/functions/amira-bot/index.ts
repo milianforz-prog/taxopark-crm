@@ -480,6 +480,11 @@ const answer = (id: string, text = "", alert = false) =>
   tg("answerCallbackQuery", { callback_query_id: id, text, show_alert: alert });
 
 const btn = (text: string, data: string): Btn => ({ text, callback_data: data });
+/** Id машины в кнопке оплаты. Старые сообщения с голым «Y» тоже принимаются. */
+function payData(carId: string): string {
+  const data = `Y|${carId}`;
+  return data.length <= 64 ? data : "Y";
+}
 
 const BTN_CABINET = "👤 Кабинет";
 const BTN_CONTRACT = "📄 Трудовой договор";
@@ -502,7 +507,8 @@ function driverKb(isStaffMember: boolean) {
     [{ text: t(BTN_LANGUAGE) }, { text: t(BTN_LOGOUT) }],
   ];
   if (isStaffMember) rows.push([{ text: BTN_ADMIN }]);
-  return { keyboard: rows, resize_keyboard: true, is_persistent: true };
+  // false: две кнопки делят ряд поровну и не переносятся. Иначе длинное «Связаться с диспетчером» съезжает на свою строку.
+  return { keyboard: rows, resize_keyboard: false, is_persistent: true };
 }
 /** Контакт TG — только для whitelist сотрудников / «Мой налог», не для Яндекс Про. */
 const BTN_SHARE_PHONE = "📱 Отправить номер телефона";
@@ -1278,7 +1284,7 @@ async function shiftConfirmScreen(
     floorHint + `\n` +
     `🔒 Отключить нельзя раньше <b>${MIN_DAYS} оплаченных дней</b>.`;
   return [text, [
-    [btn("✅ Оплатить и включить", "Y"), btn("❌ Отмена", "R")],
+    [btn("✅ Оплатить и включить", payData(car.id)), btn("❌ Отмена", "R")],
     [btn("🏙 Сменить город", "B")],
   ]];
 }
@@ -6254,7 +6260,7 @@ async function onCallback(cq: any) {
     );
   }
 
-  if (data === "Y") return buyShift(cq, p, d, link);
+  if (data === "Y" || data.startsWith("Y|")) return buyShift(cq, p, d, link);
 
   if (data === "X") {
     const contract = await getContract(d.id);
@@ -6577,17 +6583,37 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
   if (!unlocked(link, contract)) return answer(cq.id, "Нужен подписанный договор", true);
 
   const dialog = await getDialog(cq.from.id);
-  if (!dialog || dialog.step !== "shift_confirm") {
-    return answer(cq.id, "Сначала выберите авто", true);
+  const fromButton = String(cq.data || "").startsWith("Y|") ? String(cq.data).slice(2) : "";
+  let carId = fromButton || (dialog?.step === "shift_confirm" ? String(dialog.payload?.car_id || "") : "");
+  if (!carId) {
+    const cars = await carsForShift(p, d);
+    if (cars.length === 1) carId = cars[0].id;
   }
-  const carId = String(dialog.payload.car_id || "");
-  const carClass = dialog.payload.car_class as CarClass | undefined;
-  const price = Number(dialog.payload.price);
-  if (!carId || !carClass || !CAR_CLASSES.includes(carClass) || !(price > 0)) {
-    await clearDialog(cq.from.id);
-    return answer(cq.id, "Данные устарели — выберите авто снова", true);
+  if (!carId) return answer(cq.id, "Сначала выберите авто", true);
+  let car: FleetCar | null = null;
+  try {
+    car = await getCarById(p, carId);
+  } catch (e) {
+    console.error("pay car:", e);
   }
-  const label = CAR_CLASS_LABEL[carClass];
+  if (!car) {
+    const bound = await driverBoundCar(p, d.id);
+    if (bound && bound.id === carId) car = bound;
+  }
+  if (!car) return answer(cq.id, "Авто с экрана не найдено. Откройте смену ещё раз.", true);
+  const offer = await resolveShiftOfferForCar(car, d);
+  const carClass = offer.carClass;
+  const price = Number(offer.price);
+  if (!carClass || !CAR_CLASSES.includes(carClass) || !(price > 0)) {
+    return answer(
+      cq.id,
+      !carClass
+        ? "Класс авто не определён — спросите диспетчера"
+        : "Цена смены не задана — спросите диспетчера",
+      true,
+    );
+  }
+  const label = offer.label;
 
   if (await activeShift(d.id)) {
     await clearDialog(cq.from.id);
@@ -6721,7 +6747,7 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
   }
   // Город мог выбрать на шаге SCY|; fallback — уже сохранённый drivers.city.
   const dialogCity = parseCityCode(
-    String(dialog.payload.city || d.city || "spb"),
+    String(dialog?.payload?.city || d.city || "spb"),
   );
   if (d.city !== dialogCity) {
     driverPatch.city = dialogCity;
@@ -6739,7 +6765,7 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
   }
   await clearDialog(cq.from.id);
   const [text, kb] = await cabinet(p, d, link);
-  const carName = carMeta ? carLabel(carMeta) : String(dialog.payload.car_label || "");
+  const carName = carMeta ? carLabel(carMeta) : (car ? carLabel(car) : "");
   return edit(chat, msgId,
     `✅ <b>Смена включена</b> (${esc(label)}${carName ? ` · ${esc(carName)}` : ""}).\n` +
     `Списано сегодня ${money(price)}; дальше — каждый день с 23:58 МСК, пока смена включена.\n` +
