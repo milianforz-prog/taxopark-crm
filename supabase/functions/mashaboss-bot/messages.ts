@@ -572,10 +572,21 @@ export async function loadDispatchWebhookConfig(
  * Пауза любых ответов водителю. Кабинет сотрудника не зависит от этого.
  * Выкл: private.settings mashaboss_driver_replies=off (или env MASHABOSS_DRIVER_REPLIES=off).
  * Включить обратно: то же поле on, либо удалить ключ. Пока ключа нет — ответы включены.
+ * Edge не видит схему private: ключ читается через mb_driver_replies_setting().
  */
 export async function driverRepliesPaused(sb: SupabaseClient): Promise<boolean> {
   const env = Deno.env.get("MASHABOSS_DRIVER_REPLIES")?.trim().toLowerCase();
-  const setting = (env || (await readPrivateSetting(sb, "mashaboss_driver_replies")) || "").toLowerCase();
+  if (env) return env === "off" || env === "0" || env === "false";
+  let setting = "";
+  try {
+    const { data, error } = await sb.rpc("mb_driver_replies_setting");
+    if (!error && data != null) setting = String(data).trim().toLowerCase();
+  } catch {
+    setting = "";
+  }
+  if (!setting) {
+    setting = ((await readPrivateSetting(sb, "mashaboss_driver_replies")) || "").toLowerCase();
+  }
   return setting === "off" || setting === "0" || setting === "false";
 }
 
@@ -735,6 +746,7 @@ export async function notifyAgentWebhook(
     contextSuffix?: string;
   },
 ): Promise<{ ok: boolean; skipped?: boolean; status?: number; error?: string }> {
+  if (await driverRepliesPaused(sb)) return { ok: true, skipped: true };
   const cfg = await loadDispatchWebhookConfig(sb);
   if (!cfg.enabled) return { ok: true, skipped: true };
   const payload = buildAgentNotifyPayload(row, who, opts);
