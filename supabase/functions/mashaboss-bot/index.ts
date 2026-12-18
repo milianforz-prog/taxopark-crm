@@ -84,8 +84,10 @@ import {
   staffApprovalNotifyKb,
   staffApprovalNotifyText,
   staffApprovalsPage,
+  textAsksWithdrawalRetry,
   textClaimsPrematureOps,
   textRefusesMoneyRefund,
+  WITHDRAWAL_MINUTE_REPLY,
   type ApprovalKind,
   type ApprovalRow,
 } from "./approvals.ts";
@@ -2396,7 +2398,9 @@ async function notifyStaffDriverMessage(row: {
     try { await updateMessageNotifyId(sb, row.id, firstNotifyId); } catch { /* ignore */ }
   }
   // Важный kind не будит Automation, даже если insertApproval не записался.
-  const deferAgent = shouldDeferAgentWake(kinds);
+  // Вывод без других kinds тоже не будит: ответ про 12-ю минуту уже дан.
+  const withdrawal = textAsksWithdrawalRetry(row.body);
+  const deferAgent = shouldDeferAgentWake(kinds) || (withdrawal && kinds.length === 0);
   if (!deferAgent) {
     try {
       await notifyAgentWebhook(sb, {
@@ -2422,14 +2426,32 @@ async function notifyStaffDriverMessage(row: {
     }
   }
   try {
-    await sendDispatchFirstAck({
-      id: row.id,
-      thread_key: row.thread_key,
-      driver_telegram_id: row.driver_telegram_id,
-      driver_id: row.driver_id ?? null,
-      application_id: row.application_id ?? null,
-      driver_tg_message_id: row.driver_tg_message_id ?? null,
-    });
+    if (withdrawal) {
+      await sendWithdrawalMinuteReply({
+        id: row.id,
+        thread_key: row.thread_key,
+        driver_telegram_id: row.driver_telegram_id,
+        driver_id: row.driver_id ?? null,
+        application_id: row.application_id ?? null,
+        driver_tg_message_id: row.driver_tg_message_id ?? null,
+      });
+      if (kinds.length === 0) {
+        try {
+          await markThreadAnswered(sb, row.thread_key, "bot:withdrawal", row.id);
+        } catch (e) {
+          console.error("withdrawal mark answered:", e);
+        }
+      }
+    } else {
+      await sendDispatchFirstAck({
+        id: row.id,
+        thread_key: row.thread_key,
+        driver_telegram_id: row.driver_telegram_id,
+        driver_id: row.driver_id ?? null,
+        application_id: row.application_id ?? null,
+        driver_tg_message_id: row.driver_tg_message_id ?? null,
+      });
+    }
   } catch (e) {
     console.error("dispatch first-ack:", e);
   }
@@ -2635,6 +2657,45 @@ async function sendDispatchFirstAck(row: {
     try { await updateMessageDriverTgId(sb, out.id, mid); } catch { /* ignore */ }
   }
   return { ok: true, reply_id: out.id };
+}
+
+async function sendWithdrawalMinuteReply(row: {
+  id: string;
+  thread_key: string;
+  driver_telegram_id: number;
+  driver_id?: string | null;
+  application_id?: string | null;
+  driver_tg_message_id?: number | null;
+}): Promise<void> {
+  const targetTg = Number(row.driver_telegram_id);
+  if (!Number.isFinite(targetTg) || targetTg <= 0) return;
+  const out = await insertMessage(sb, {
+    thread_key: row.thread_key,
+    direction: "out",
+    body: WITHDRAWAL_MINUTE_REPLY,
+    driver_telegram_id: targetTg,
+    driver_id: row.driver_id ?? null,
+    application_id: row.application_id ?? null,
+    staff_id: null,
+    staff_telegram_id: null,
+    reply_to_id: row.id,
+  });
+  const driverText = `💬 <b>Сообщение от диспетчера</b>\n\n` + esc(WITHDRAWAL_MINUTE_REPLY);
+  let replyTgMsg: number | undefined;
+  if (row.driver_tg_message_id) {
+    const n = Number(row.driver_tg_message_id);
+    if (Number.isFinite(n)) replyTgMsg = n;
+  }
+  const res = await send(targetTg, driverText, undefined, replyTgMsg);
+  const mid = Number(res?.result?.message_id);
+  if (Number.isFinite(mid)) {
+    try { await updateMessageDriverTgId(sb, out.id, mid); } catch { /* ignore */ }
+  }
+  try {
+    await notifyStaffDispatcherReply(out, { by: "бот" });
+  } catch (e) {
+    console.error("withdrawal staff notify:", e);
+  }
 }
 
 async function notifyStaffDispatcherReply(
