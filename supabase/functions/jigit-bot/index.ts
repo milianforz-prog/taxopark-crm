@@ -87,7 +87,6 @@ import {
   textAsksWithdrawalRetry,
   textClaimsPrematureOps,
   textRefusesMoneyRefund,
-  APPROVAL_PENDING_SAFE_REPLY,
   WITHDRAWAL_MINUTE_REPLY,
   type ApprovalKind,
   type ApprovalRow,
