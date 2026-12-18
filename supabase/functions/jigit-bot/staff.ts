@@ -289,7 +289,7 @@ export function formatDriverCatalogClass(data: {
 export const PARK_PERCENTS = [3, 4, 6, 8] as const;
 export type ParkPercent = (typeof PARK_PERCENTS)[number];
 /** Staff/driver work-rule quick picks on driver card (3% off / 6% СПб / 8% Москва). */
-export const STAFF_WORK_RULE_PERCENTS = [3] as const;
+export const STAFF_WORK_RULE_PERCENTS = [3, 6, 8] as const;
 export type StaffWorkRulePercent = (typeof STAFF_WORK_RULE_PERCENTS)[number];
 /** Continuous billing: driver cannot self-disable before this many paid days. */
 export const SHIFT_MIN_PAID_DAYS = 6;
@@ -896,12 +896,11 @@ export function staffDriverEnableShiftCity(
 ): [string, Btn[][]] {
   return [
     "🛒 <b>Включить смену бота</b>\n\n" +
-      "Выберите город условий (как у водителя при «Включить смену»):\n" +
-      `· СПб / другой → <b>6%</b>\n· Москва → <b>8%</b>\n\n` +
-      "День 1 спишется сразу по цене класса авто; дальше — каждый день с 23:58 МСК.",
+      "Новая смена всегда <b>3%</b>. Кнопки 6% и 8% на карточке меняют условия и сами смену не включают.\n\n" +
+      "Выберите город. День 1 спишется сразу по цене класса; дальше — каждый день с 23:58 МСК.",
     [
-      [btn("🏙 СПб · 6%", `SDC|${driverId}|spb`), btn("🏙 Москва · 8%", `SDC|${driverId}|msk`)],
-      [btn("🏙 Другой · 6%", `SDC|${driverId}|other`)],
+      [btn("🏙 СПб", `SDC|${driverId}|spb`), btn("🏙 Москва", `SDC|${driverId}|msk`)],
+      [btn("🏙 Другой", `SDC|${driverId}|other`)],
       [btn("❌ Отмена", `SDI|${driverId}`)],
     ],
   ];
@@ -961,7 +960,11 @@ export async function staffDriverWorkRuleConfirm(
     .maybeSingle();
   const name = [driver.last_name, driver.first_name, driver.middle_name].filter(Boolean).join(" ") || "—";
   const cur = driver.park_percent != null ? `${Number(driver.park_percent)}%` : "—";
-  const hint = "Условие бота Джигит — 3%. Смену бота эта кнопка сама не включает.";
+  const hint = percent === 3
+    ? "3%. Активную смену бота эта кнопка <b>не</b> выключает."
+    : percent === 8
+    ? "8%. Смену бота эта кнопка <b>не</b> включает и ночное списание не останавливает."
+    : "6%. Смену бота эта кнопка <b>не</b> включает и ночное списание не останавливает.";
   const lines = [
     `📊 <b>Сменить условия на ${percent}%</b>`,
     `Водитель: <b>${esc(name)}</b>`,

@@ -17,7 +17,7 @@ need index.ts 'jigit_bot_settings'
 need index.ts 'jigit_bot_park'
 need park_add.ts 'SHIFT_ON_PARK_PERCENT = 3'
 need park_add.ts 'return 3;'
-need staff.ts 'STAFF_WORK_RULE_PERCENTS = [3]'
+need staff.ts 'STAFF_WORK_RULE_PERCENTS = [3, 6, 8]'
 
 if grep -aF -q '42d1e30f-0b0b-48f5-9135-ec4a825a22b4' "$ROOT/index.ts"; then
   fail "jigit-bot still points at Masha Boss"
