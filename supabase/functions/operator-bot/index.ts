@@ -187,42 +187,210 @@ async function replyStats(chat: number, park: ParkStat | null) {
   await send(chat, lines.join("\n").trim());
 }
 
-async function setParkSync(chat: number, park: ParkStat, active: boolean) {
-  await rememberPark(park.park_id);
-  const missing = missingKeys(park);
-  if (missing.length) {
-    await send(
-      chat,
-      `Парк «${shortName(park.name)}» не трогал. Не хватает сохранённых данных: ${missing.join(", ")}.`,
-    );
-    return;
+const FLEET = "https://fleet-api.taxi.yandex.net";
+
+function moscowDate(d = new Date()) {
+  return new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Moscow" }).format(d);
+}
+
+async function loadCredentials(parkId: string) {
+  const { data, error } = await sb.rpc("operator_park_credentials", { p_park: parkId }).maybeSingle();
+  if (error) throw error;
+  const row = data as { fleet_park_id?: string; client_id?: string; api_key?: string } | null;
+  const fleetParkId = String(row?.fleet_park_id || "").trim();
+  const clientId = String(row?.client_id || "").trim();
+  const apiKey = String(row?.api_key || "").trim();
+  return { fleetParkId, clientId, apiKey };
+}
+
+async function fleetPost(clientId: string, apiKey: string, path: string, body: unknown) {
+  const res = await fetch(FLEET + path, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Client-ID": clientId,
+      "X-API-Key": apiKey,
+      "Accept-Language": "ru",
+    },
+    body: JSON.stringify(body),
+  });
+  const raw = await res.text();
+  if (!res.ok) throw new Error(`Fleet HTTP ${res.status}`);
+  return JSON.parse(raw);
+}
+
+async function refreshParkDrivers(parkId: string, fleetParkId: string, clientId: string, apiKey: string) {
+  const rows: Record<string, unknown>[] = [];
+  let offset = 0;
+  let parkName = "";
+  for (let pageNo = 0; pageNo < 20; pageNo++) {
+    const resp = await fleetPost(clientId, apiKey, "/v1/parks/driver-profiles/list", {
+      query: { park: { id: fleetParkId } },
+      fields: {
+        account: ["balance", "last_transaction_date"],
+        driver_profile: ["id", "first_name", "last_name", "middle_name", "phones", "work_status", "hire_date"],
+        current_status: ["status", "status_updated_at"],
+        car: ["brand", "model", "number"],
+        park: ["name"],
+      },
+      limit: 1000,
+      offset,
+    });
+    parkName ||= resp.parks?.[0]?.name ?? "";
+    const page = resp.driver_profiles ?? [];
+    for (const item of page) {
+      const profile = item.driver_profile ?? {};
+      const acc = item.accounts?.[0] ?? {};
+      const st = item.current_status ?? {};
+      const car = item.car ?? {};
+      if (!profile.id) continue;
+      rows.push({
+        id: profile.id,
+        park_id: parkId,
+        last_name: profile.last_name ?? null,
+        first_name: profile.first_name ?? null,
+        middle_name: profile.middle_name ?? null,
+        phone: profile.phones?.[0] ?? null,
+        work_status: profile.work_status ?? null,
+        current_status: st.status ?? null,
+        status_updated_at: st.status_updated_at ?? null,
+        balance: Number(acc.balance ?? 0),
+        last_transaction_at: acc.last_transaction_date ?? null,
+        hire_date: profile.hire_date ? String(profile.hire_date).slice(0, 10) : null,
+        car: [car.brand, car.model].filter(Boolean).join(" ") || null,
+        car_number: car.number ?? null,
+        updated_at: new Date().toISOString(),
+      });
+    }
+    offset += page.length;
+    if (!page.length || offset >= (resp.total ?? 0)) break;
   }
+  for (let i = 0; i < rows.length; i += 500) {
+    const { error } = await sb.from("drivers").upsert(rows.slice(i, i + 500), { onConflict: "id" });
+    if (error) throw new Error("drivers");
+  }
+  const day = moscowDate();
+  for (let i = 0; i < rows.length; i += 500) {
+    const chunk = rows.slice(i, i + 500).map((r) => ({
+      day, driver_id: r.id, park_id: parkId, balance: r.balance,
+    }));
+    const { error } = await sb.from("balance_snapshots").upsert(chunk, { onConflict: "day,driver_id" });
+    if (error) throw new Error("balances");
+  }
+  await sb.from("parks").update({
+    last_sync_at: new Date().toISOString(),
+    last_sync_error: null,
+  }).eq("id", parkId);
+  const working = rows.filter((r) => r.work_status === "working").length;
+  return { count: rows.length, working, parkName };
+}
+
+async function connectPark(chat: number, park: ParkStat) {
+  await rememberPark(park.park_id);
   if (park.park_id === I2_PARK_ID) {
-    await send(chat, "Интерсити 2 можно только читать. Синхронизацию этого парка не менял.");
+    await send(chat, "Интерсити 2 можно только читать. Парк не подключал.");
     return;
   }
   if (park.park_id === MASHA_PARK_ID) {
-    await send(chat, "Маша Босс не включаю и не выключаю этим ботом. Парк не менял.");
+    await send(chat, "Маша Босс этим ботом не подключаю. Парк не трогал.");
     return;
   }
-  if (park.active === active) {
+  const missing = missingKeys(park);
+  if (missing.length) {
+    await send(chat, `Парк «${shortName(park.name)}» не подключил. Не хватает сохранённых данных: ${missing.join(", ")}.`);
+    return;
+  }
+  let creds;
+  try {
+    creds = await loadCredentials(park.park_id);
+  } catch (e) {
+    console.error("credentials:", e);
+    await send(chat, `Не смог прочитать сохранённые ключи парка «${shortName(park.name)}».`);
+    return;
+  }
+  if (!creds.fleetParkId || !creds.clientId || !creds.apiKey) {
+    const lack = [
+      !creds.fleetParkId ? "fleet_park_id" : "",
+      !creds.clientId ? "client_id" : "",
+      !creds.apiKey ? "api_key" : "",
+    ].filter(Boolean);
+    await send(chat, `Парк «${shortName(park.name)}» не подключил. Не хватает: ${lack.join(", ")}.`);
+    return;
+  }
+  await send(chat, `Подключаю «${shortName(park.name)}» по сохранённым ключам. Проверяю Яндекс Про.`);
+  let refreshed;
+  try {
+    refreshed = await refreshParkDrivers(park.park_id, creds.fleetParkId, creds.clientId, creds.apiKey);
+  } catch (e) {
+    console.error("connect fleet:", e instanceof Error ? e.message : "error");
+    await send(chat, `Яндекс Про не принял сохранённые ключи парка «${shortName(park.name)}». Подключение не включил.`);
+    return;
+  }
+  const wasActive = park.active;
+  if (!wasActive) {
+    const { error } = await sb.from("parks").update({ active: true }).eq("id", park.park_id);
+    if (error) {
+      await send(chat, "Водителей обновил, но не смог включить синхронизацию.");
+      return;
+    }
+  }
+  await sb.from("operator_connections").upsert({
+    park_id: park.park_id,
+    connected_by_bot: true,
+    was_active_before: wasActive,
+    connected_at: new Date().toISOString(),
+    disconnected_at: null,
+  });
+  await send(
+    chat,
+    [
+      `Подключил парк «${shortName(park.name)}».`,
+      `Яндекс Про ответил${refreshed.parkName ? `: ${refreshed.parkName}` : ""}.`,
+      `Водителей получил: ${refreshed.count}, из них работают: ${refreshed.working}.`,
+      wasActive
+        ? "Синхронизация CRM уже была включена, я её оставил и обновил водителей."
+        : "Синхронизация CRM включена.",
+      "Ключи взял из сохранённых, новые не создавал. Ботов парка не трогал.",
+    ].join("\n"),
+  );
+}
+
+async function disconnectPark(chat: number, park: ParkStat) {
+  await rememberPark(park.park_id);
+  if (park.park_id === I2_PARK_ID) {
+    await send(chat, "Интерсити 2 можно только читать. Парк не отключал.");
+    return;
+  }
+  if (park.park_id === MASHA_PARK_ID) {
+    await send(chat, "Маша Босс этим ботом не отключаю. Парк не трогал.");
+    return;
+  }
+  const { data } = await sb.from("operator_connections").select(
+    "connected_by_bot, was_active_before",
+  ).eq("park_id", park.park_id).maybeSingle();
+  if (!data?.connected_by_bot) {
     await send(
       chat,
-      `Парк «${shortName(park.name)}» уже ${active ? "подключён" : "отключён"}: синхронизация ${active ? "включена" : "выключена"}. Ключи парка на месте.`,
+      `Парк «${shortName(park.name)}» этот бот не подключал, поэтому не отключал. Синхронизацию и ботов парка не трогал.`,
     );
     return;
   }
-  const { error } = await sb.from("parks").update({ active }).eq("id", park.park_id);
-  if (error) {
-    await send(chat, `Не удалось изменить парк «${shortName(park.name)}».`);
-    console.error("set park active:", error.message);
-    return;
+  if (data.was_active_before === false) {
+    const { error } = await sb.from("parks").update({ active: false }).eq("id", park.park_id);
+    if (error) {
+      await send(chat, `Не удалось отключить парк «${shortName(park.name)}».`);
+      return;
+    }
   }
+  await sb.from("operator_connections").update({
+    connected_by_bot: false,
+    disconnected_at: new Date().toISOString(),
+  }).eq("park_id", park.park_id);
   await send(
     chat,
-    active
-      ? `Подключил парк «${shortName(park.name)}»: синхронизация CRM включена. Ключи взяты из уже сохранённых, новые не создавал.`
-      : `Отключил парк «${shortName(park.name)}»: синхронизация CRM выключена. Боты парков не трогал.`,
+    data.was_active_before === false
+      ? `Отключил парк «${shortName(park.name)}»: синхронизация CRM снова выключена. Ключи и ботов парка не трогал.`
+      : `Снял своё подключение парка «${shortName(park.name)}». До меня синхронизация уже была включена, её не выключал.`,
   );
 }
 
@@ -245,10 +413,11 @@ async function handleOwnerText(chat: number, text: string) {
       chat,
       [
         "Оператор парков.",
-        "Можно прислать документ или текст.",
+        "Пришлите документ: разберу парк, водителей или ключи и скажу, что понял.",
         "«статистика» — сводка по всем паркам.",
         "«статистика Халва» — один парк.",
-        "«подключи парк Амира» или «отключи парк Финик».",
+        "«подключи парк Амира» — проверю сохранённые ключи в Яндекс Про и обновлю водителей.",
+        "«отключи парк Амира» — сниму только то подключение, которое сделал этот бот.",
         "«этот парк» берёт последний названный парк.",
       ].join("\n"),
       { remove_keyboard: true },
@@ -264,7 +433,8 @@ async function handleOwnerText(chat: number, text: string) {
       await send(chat, "Назовите парк: Амира, Джигит, Финик, Халва, Империя, Караван, Интерсити 2 или Маша Босс.");
       return;
     }
-    await setParkSync(chat, park, connect && !disconnect);
+    if (disconnect && !connect) await disconnectPark(chat, park);
+    else await connectPark(chat, park);
     return;
   }
 
@@ -286,6 +456,87 @@ async function handleOwnerText(chat: number, text: string) {
   }
 
   await send(chat, "Не понял. Напишите «статистика», «подключи парк …» или «отключи парк …». Документ тоже можно прислать.");
+}
+
+
+async function downloadTelegramFile(fileId: string): Promise<{ bytes: Uint8Array; path: string } | null> {
+  const meta = await tg("getFile", { file_id: fileId });
+  const path = String(meta?.result?.file_path || "");
+  const size = Number(meta?.result?.file_size || 0);
+  if (!path || size > 8_000_000) return null;
+  const res = await fetch(`https://api.telegram.org/file/bot${settings!.token}/${path}`);
+  if (!res.ok) return null;
+  return { bytes: new Uint8Array(await res.arrayBuffer()), path };
+}
+
+function decodeText(bytes: Uint8Array): string {
+  return new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+}
+
+function extractPdfText(bytes: Uint8Array): string {
+  const raw = decodeText(bytes);
+  const chunks: string[] = [];
+  const re = /\((?:\\.|[^\\)]){2,}\)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(raw))) {
+    const piece = m[0].slice(1, -1).replace(/\\n/g, "\n").replace(/\\(.)/g, "$1");
+    if (/[A-Za-zА-Яа-яЁё0-9]/.test(piece)) chunks.push(piece);
+  }
+  return chunks.join("\n");
+}
+
+function extractReadable(bytes: Uint8Array, fileName: string, mime: string): string {
+  const lower = `${fileName} ${mime}`.toLowerCase();
+  if (lower.includes("pdf") || (bytes[0] === 0x25 && bytes[1] === 0x50)) return extractPdfText(bytes);
+  if (mime.startsWith("image/") || /\.(jpg|jpeg|png|webp)$/i.test(fileName)) return "";
+  return decodeText(bytes);
+}
+
+function maskFound(text: string): { hasApiKey: boolean; hasClient: boolean; hasToken: boolean } {
+  return {
+    hasApiKey: /api[_ -]?key|ключ\s*api/i.test(text) || /\b[a-f0-9]{32}\b/i.test(text),
+    hasClient: /taxi\/park\/[a-f0-9]{32}/i.test(text) || /client[_ -]?id/i.test(text),
+    hasToken: /\b\d{8,}:[A-Za-z0-9_-]{30,}\b/.test(text),
+  };
+}
+
+async function understandDocument(fileId: string, fileName: string, mime: string, caption: string) {
+  const parks = await loadStats();
+  let body = "";
+  let note = "";
+  try {
+    const file = await downloadTelegramFile(fileId);
+    if (!file) note = "Файл не скачал: нет пути или он больше 8 МБ.";
+    else body = extractReadable(file.bytes, fileName || file.path, mime);
+  } catch (e) {
+    console.error("document download:", e instanceof Error ? e.message : "error");
+    note = "Файл скачать не удалось.";
+  }
+  const text = `${caption}\n${body}`.trim();
+  const park = text ? findPark(parks, text) : null;
+  const phones = [...text.matchAll(/(?:\+7|8|7)?[\s(-]*\d{3}[\s)-]*\d{3}[\s-]*\d{2}[\s-]*\d{2}/g)]
+    .map((m) => phoneKey(m[0]))
+    .filter((v, i, arr) => v && arr.indexOf(v) === i);
+  const fio = [...text.matchAll(/[А-ЯЁ][а-яё]+(?:\s+[А-ЯЁ][а-яё]+){1,2}/g)]
+    .map((m) => m[0])
+    .filter((v, i, arr) => arr.indexOf(v) === i)
+    .slice(0, 8);
+  const secrets = maskFound(text);
+  const lines = [`Документ принял${fileName ? `: ${fileName}` : ""}.`];
+  if (note) lines.push(note);
+  if (!body && mime.startsWith("image/")) lines.push("На фото текст сам не читаю. Если в подписи есть парк или водители, разберу подпись.");
+  else if (!body) lines.push("Текст из файла не извлёк.");
+  if (park) lines.push(`Парк: ${shortName(park.name)}.`);
+  else lines.push("Парк в файле не узнал.");
+  if (fio.length) lines.push(`Похоже на водителей: ${fio.join(", ")}.`);
+  if (phones.length) lines.push(`Телефонов нашёл: ${phones.length}.`);
+  if (!fio.length && !phones.length) lines.push("Водителей в файле не узнал.");
+  if (secrets.hasApiKey || secrets.hasClient || secrets.hasToken) {
+    lines.push("В файле похоже есть ключи или токен. Значения не повторяю и сам в парк не записываю.");
+  } else {
+    lines.push("Ключей в файле не увидел.");
+  }
+  return { summary: lines.join("\n"), parkId: park?.park_id || null };
 }
 
 async function saveDocument(tgId: number, fileId: string, fileName: string, mime: string, caption: string) {
@@ -352,7 +603,10 @@ async function onMessage(msg: any) {
       return;
     }
     await saveDocument(tgId, fileId, fileName, mime, caption);
-    await send(chat, `Документ принял${fileName ? `: ${fileName}` : ""}.`);
+    const understood = await understandDocument(fileId, fileName, mime, caption);
+    await sb.from("operator_documents").update({ understood: understood.summary }).eq("file_id", fileId).eq("telegram_id", tgId);
+    if (understood.parkId) await rememberPark(understood.parkId);
+    await send(chat, understood.summary);
     if (caption) await handleOwnerText(chat, caption);
     return;
   }
