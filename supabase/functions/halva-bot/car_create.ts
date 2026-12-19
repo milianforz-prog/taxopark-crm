@@ -61,6 +61,7 @@ const FLEET = "https://fleet-api.taxi.yandex.net";
 
 const CLASS_TO_CATEGORY: Record<CarClass, string> = {
   econom: "econom",
+  minivan: "minivan",
   comfort: "comfort",
   comfort_plus: "comfort_plus",
   business: "business",

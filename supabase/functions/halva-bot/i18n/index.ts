@@ -8,7 +8,6 @@ import { shifts } from "./shifts.ts";
 import { referrals } from "./referrals.ts";
 import { dispatch } from "./dispatch.ts";
 import { sms } from "./sms.ts";
-import { park } from "./park.ts";
 
 // Add a column to every dictionary, a language here and a migration extending the CHECK.
 export const languages = {
@@ -24,7 +23,7 @@ export function isLanguage(value: unknown): value is Language {
 }
 
 type Dictionary = Readonly<Record<string, readonly [string, string, string]>>;
-export const dictionaries: Dictionary[] = [menu, registration, cars, services, shifts, referrals, dispatch, sms, park];
+export const dictionaries: Dictionary[] = [menu, registration, cars, services, shifts, referrals, dispatch, sms];
 const catalog = new Map(dictionaries.flatMap((part) => Object.entries(part)));
 export type Translator = (template: string, ...params: unknown[]) => string;
 
@@ -62,7 +61,7 @@ export async function readLanguage(sb: SupabaseClient, telegramId: number): Prom
     if (error) throw error;
     return isLanguage(data?.language) ? data.language : null;
   } catch (error) {
-    console.error("hv: cannot read language", error);
+    console.error("halva: cannot read language", error);
     // Existing drivers and staff must still be able to work during an outage.
     return "ru";
   }
@@ -76,7 +75,7 @@ export async function saveLanguage(sb: SupabaseClient, telegramId: number, langu
     if (error) throw error;
     return true;
   } catch (error) {
-    console.error("hv: cannot save language", error);
+    console.error("halva: cannot save language", error);
     return false;
   }
 }
