@@ -141,7 +141,7 @@ export function inferStartedAtFromTransactions(
       return false;
     }
     if (/смен/i.test(text)) return true;
-    if (/халва/i.test(text) && /день\s*\d/i.test(text)) return true;
+    if (/маша\s*босс/i.test(text) && /день\s*\d/i.test(text)) return true;
     if (/списание\s*№?\s*\d+/i.test(text) && knownPrices.has(t.abs)) return true;
     if (knownPrices.has(t.abs) && /ручн/i.test(String(t.category_name || ""))) return true;
     return false;
@@ -194,6 +194,116 @@ export async function listShiftWorkRules(park: Park): Promise<Array<{
       percent: parseWorkRulePercent(String(r.name || "")),
     }))
     .sort((a, b) => (a.percent ?? 99) - (b.percent ?? 99));
+}
+
+export type ShiftRosterDriver = {
+  id: string;
+  last_name: string | null;
+  first_name: string | null;
+  middle_name: string | null;
+  phone: string | null;
+  work_status: string | null;
+  rule_name: string;
+};
+
+/**
+ * Водители с подключённой сменой: work rule со словом «смена»,
+ * work_status working/not_working. Не путать со статусом «на линии».
+ * Фильтр Fleet по work_rule_id, без выгрузки всего парка.
+ */
+/** Счётчик экрана «Водители»: все на work rule «смена», без выгрузки профилей. */
+export async function countFleetShiftRoster(
+  fleetPost: (p: Park, path: string, body: unknown) => Promise<any>,
+  park: Park,
+): Promise<{ total: number; summary: string }> {
+  const rules = await listShiftWorkRules(park);
+  const parts: string[] = [];
+  let total = 0;
+  for (const rule of rules) {
+    const resp = await fleetPost(park, "/v1/parks/driver-profiles/list", {
+      query: {
+        park: {
+          id: park.fleet_park_id,
+          driver_profile: {
+            work_rule_id: [rule.id],
+            work_status: ["working", "not_working"],
+          },
+        },
+      },
+      fields: { driver_profile: ["id"] },
+      limit: 1,
+    });
+    const n = Number(resp.total ?? 0);
+    total += n;
+    if (n > 0) parts.push(`${rule.name}: ${n}`);
+  }
+  return {
+    total,
+    summary: parts.length ? parts.join(" · ") : "нет водителей на условиях «смена»",
+  };
+}
+
+export async function loadFleetShiftRoster(
+  fleetPost: (p: Park, path: string, body: unknown) => Promise<any>,
+  park: Park,
+): Promise<{ summary: string; drivers: ShiftRosterDriver[] }> {
+  const rules = await listShiftWorkRules(park);
+  const drivers: ShiftRosterDriver[] = [];
+  const parts: string[] = [];
+  for (const rule of rules) {
+    let offset = 0;
+    let total = 0;
+    while (true) {
+      const resp = await fleetPost(park, "/v1/parks/driver-profiles/list", {
+        query: {
+          park: {
+            id: park.fleet_park_id,
+            driver_profile: {
+              work_rule_id: [rule.id],
+              work_status: ["working", "not_working"],
+            },
+          },
+        },
+        fields: {
+          driver_profile: [
+            "id", "first_name", "last_name", "middle_name", "phones",
+            "work_status", "work_rule_id",
+          ],
+        },
+        limit: 1000,
+        offset,
+      });
+      const page = resp.driver_profiles ?? [];
+      total = Number(resp.total ?? total);
+      for (const item of page) {
+        const dp = item.driver_profile ?? {};
+        if (!dp.id) continue;
+        drivers.push({
+          id: String(dp.id),
+          last_name: dp.last_name ?? null,
+          first_name: dp.first_name ?? null,
+          middle_name: dp.middle_name ?? null,
+          phone: dp.phones?.[0] ?? null,
+          work_status: dp.work_status ?? null,
+          rule_name: rule.name,
+        });
+      }
+      offset += page.length;
+      if (!page.length || offset >= (resp.total ?? 0)) break;
+    }
+    parts.push(`${rule.name}: ${total}`);
+  }
+  drivers.sort((a, b) => {
+    const byRule = a.rule_name.localeCompare(b.rule_name, "ru");
+    if (byRule) return byRule;
+    const na = [a.last_name, a.first_name, a.middle_name].filter(Boolean).join(" ");
+    const nb = [b.last_name, b.first_name, b.middle_name].filter(Boolean).join(" ");
+    return na.localeCompare(nb, "ru");
+  });
+  return {
+    summary: parts.length ? parts.join(" · ") : "в парке нет условий со словом «смена»",
+    drivers,
+  };
 }
 
 type FleetShiftDriver = {
@@ -535,6 +645,8 @@ export async function importActiveFleetShifts(deps: ImportDeps): Promise<ImportR
     }
 
     const billing = shiftBillingFromStart(inferred.started_at, now, helpers);
+    // Импорт/диспетчер: кабинет видит дни/min_end, но cron бота НЕ ставит в очередь.
+    // source=bot + next_charge_at — только после «Включить смену» в Telegram.
     const sample: ImportSample = {
       driver_id: d.id,
       name,
@@ -544,9 +656,9 @@ export async function importActiveFleetShifts(deps: ImportDeps): Promise<ImportR
       min_end_at: billing.min_end_at,
       price,
       charge_count: billing.charge_count,
-      next_charge_at: billing.next_charge_at,
+      next_charge_at: null,
       bucket: "create",
-      note: priceNote,
+      note: `${priceNote}; source=import (dispatcher; no bot midnight bill)`,
     };
     counts.create++;
     pushSample(sample);
@@ -562,7 +674,8 @@ export async function importActiveFleetShifts(deps: ImportDeps): Promise<ImportR
       min_end_at: billing.min_end_at,
       charge_count: billing.charge_count,
       last_charged_at: billing.last_charged_at,
-      next_charge_at: billing.next_charge_at,
+      next_charge_at: null,
+      source: "import",
       telegram_id: tgByDriver.get(d.id) ?? null,
       ended_reason: null,
       error: null,
@@ -659,7 +772,7 @@ export function formatImportReport(r: ImportResult): string {
           (s.price != null ? ` · ${Math.round(s.price)} ₽` : "") +
           ` · с ${start}` +
           (s.min_end_at ? ` · до ${end}` : "") +
-          (s.charge_count != null ? ` · ${s.charge_count}/6` : ""),
+          (s.charge_count != null ? ` · ${s.charge_count} дн.` : ""),
       );
     }
   }

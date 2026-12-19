@@ -11,7 +11,7 @@ export function loadVpnEnv(): VpnEnv {
     panelUrl: Deno.env.get("VPN_PANEL_URL") || undefined,
     apiKey: Deno.env.get("VPN_PANEL_API_KEY") || undefined,
     inboundId: Deno.env.get("VPN_INBOUND_ID") || undefined,
-    remarkPrefix: Deno.env.get("VPN_REMARK_PREFIX") || "halva",
+    remarkPrefix: Deno.env.get("HALVA_VPN_REMARK_PREFIX") || "halva",
   };
 }
 
