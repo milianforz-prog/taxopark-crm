@@ -55,7 +55,8 @@ function vinCandidates(text: string): string[] {
   const found: string[] = [];
   for (const line of text.toUpperCase().split(/\n+/)) {
     const compact = line.replace(/[^A-Z0-9]/g, "");
-    const vin = fixVin(compact);
+    // Берём только ровно 17 знаков: обрезок длинной строки даёт ложный VIN.
+    const vin = compact.length === 17 ? fixVin(compact) : null;
     if (vin && /[A-Z]/.test(vin) && /\d/.test(vin)) found.push(vin);
     for (const token of line.replace(/[^A-Z0-9]/g, " ").split(/\s+/)) {
       const one = fixVin(token);
@@ -65,18 +66,43 @@ function vinCandidates(text: string): string[] {
   return found;
 }
 
+function vinScore(text: string, vin: string): number {
+  const compact = text.toUpperCase().replace(/[^A-Z0-9]/g, "");
+  let score = 0;
+  let from = 0;
+  while (from <= compact.length - vin.length) {
+    const at = compact.indexOf(vin, from);
+    if (at < 0) break;
+    score += 3;
+    from = at + 1;
+  }
+  const tail = vin.slice(7);
+  from = 0;
+  while (from <= compact.length - tail.length) {
+    const at = compact.indexOf(tail, from);
+    if (at < 0) break;
+    score += 1;
+    from = at + 1;
+  }
+  return score;
+}
+
 function pickVin(text: string): string | undefined {
   const counts = new Map<string, number>();
   for (const vin of vinCandidates(text)) counts.set(vin, (counts.get(vin) || 0) + 1);
+  let ranked = [...counts.entries()];
+  const letterStart = ranked.filter(([vin]) => /^[A-Z]/.test(vin));
+  if (letterStart.length) ranked = letterStart;
   let best = "";
-  let n = 0;
+  let bestScore = -1;
   let tie = false;
-  for (const [vin, count] of counts) {
-    if (count > n) {
+  for (const [vin, count] of ranked) {
+    const score = count * 10 + vinScore(text, vin);
+    if (score > bestScore) {
       best = vin;
-      n = count;
+      bestScore = score;
       tie = false;
-    } else if (count === n) tie = true;
+    } else if (score === bestScore) tie = true;
   }
   if (!best || tie) return undefined;
   return best;
@@ -118,9 +144,16 @@ function pickSts(text: string): string | undefined {
 }
 
 function pickLicenseNumber(text: string): string | undefined {
-  const m = text.toUpperCase().match(/\b([A-Z]{2})\s*([0-9O]{6,8})\b/);
-  if (!m) return undefined;
-  return `${m[1]}${m[2].replace(/O/g, "0")}`;
+  const up = text.toUpperCase();
+  const full = up.match(/\bDL\s*([0-9O]{7})\b/);
+  if (full) return `DL${full[1].replace(/O/g, "0")}`;
+  const dropped = up.match(/\bDLO\s*([0-9O]{6})\b/);
+  if (dropped) return `DL0${dropped[1].replace(/O/g, "0")}`;
+  if (/KYRGYZ|КЫРГЫЗ/.test(up)) {
+    const digits = up.match(/\b01([0-9]{7})\b/);
+    if (digits) return `DL${digits[1]}`;
+  }
+  return undefined;
 }
 
 function pickDates(text: string): string[] {
@@ -135,6 +168,7 @@ function pickName(text: string): { lastName?: string; firstName?: string; middle
   for (let i = 0; i < caps.length; i++) {
     const given = caps[i].split(" ");
     if (given.length < 2) continue;
+    if (!/(ВИЧ|ВНА|КЫЗЫ|УУЛУ|ОГЛЫ)$/.test(given[given.length - 1])) continue;
     for (let j = i - 1; j >= 0; j--) {
       const sur = caps[j].split(" ");
       if (sur.length === 1) {
@@ -187,7 +221,7 @@ function pickYear(text: string): number | undefined {
 export function parseDocs(text: string): DocFields {
   const up = text.toUpperCase();
   const fields: DocFields = {};
-  const licenseLike = /KYRGYZ|КЫРГЫЗ|ВОДИТЕЛЬСК|DRIVING LICENCE|DL\d|DLO\d/.test(up);
+  const licenseLike = /KYRGYZ|КЫРГЫЗ|ВОДИТЕЛЬСК|DRIVING LICENCE|\bDL\d|\bDLO\d/.test(up);
   const stsLike = /VIN|СТС|СОБСТВЕННИК|IMMATRICULATION|ГОД ВЫПУСКА|МАРКА/.test(up);
   if (licenseLike) {
     Object.assign(fields, pickName(text));
@@ -203,7 +237,8 @@ export function parseDocs(text: string): DocFields {
       fields.licenseExpiry = useful[1];
     }
   }
-  const stsFront = !licenseLike && (/VIN|ИДЕНТИФИКАЦ|МАРКА|IMMATRICULATION|ПАСПОРТ\s*ТС/.test(up) || !!pickPlate(text));
+  const stsFront = (!licenseLike || !!pickPlate(text) || /МАРКА|IMMATRICULATION/.test(up)) &&
+    (/\bVIN\b|ИДЕНТИФИКАЦ|МАРКА|IMMATRICULATION|ПАСПОРТ\s*ТС/.test(up) || !!pickPlate(text));
   if (stsFront) {
     const vin = pickVin(text);
     if (vin) fields.vin = vin;
@@ -225,7 +260,10 @@ export function parseDocs(text: string): DocFields {
 export function mergeFields(base: DocFields, extra: DocFields): DocFields {
   const out: DocFields = { ...base };
   for (const [key, value] of Object.entries(extra) as Array<[keyof DocFields, DocFields[keyof DocFields]]>) {
-    if (value !== undefined && value !== "" && (out[key] === undefined || out[key] === "")) {
+    const prev = out[key];
+    const longerName = (key === "lastName" || key === "firstName" || key === "middleName") &&
+      typeof value === "string" && typeof prev === "string" && value.length > prev.length;
+    if (value !== undefined && value !== "" && (prev === undefined || prev === "" || longerName)) {
       (out as Record<string, unknown>)[key] = value;
     }
   }

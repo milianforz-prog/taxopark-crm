@@ -10,5 +10,8 @@ bot_state.json
 # Python / Node
 __pycache__/
 node_modules/
+tools/operator-ocr/tessdata/
+tools/operator-ocr/.netlify/
+tools/operator-ocr/supabase/
 dist/
 supabase/.temp/
