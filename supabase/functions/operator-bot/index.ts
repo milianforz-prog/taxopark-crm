@@ -1,6 +1,16 @@
 // Операторский Telegram-бот владельца. Отдельная функция.
 // Не трогает webhook и код ботов парков.
 import { createClient } from "jsr:@supabase/supabase-js@2";
+import { readImageText } from "./ocr.ts";
+import {
+  describeFields,
+  mergeFields,
+  missingCar,
+  missingDriver,
+  parseDocs,
+  type DocFields,
+} from "./parse_docs.ts";
+import { createAndBindCar, createDriver, findDriverByPhone, type ParkCreds } from "./fleet_add.ts";
 
 const sb = createClient(
   Deno.env.get("SUPABASE_URL")!,
@@ -150,14 +160,67 @@ function wantsThisPark(text: string): boolean {
   return /этот парк|этом парке|этого парка/.test(text.toLowerCase().replace(/ё/g, "е"));
 }
 
+type OperatorState = {
+  last_park_id: string | null;
+  pending_action: string | null;
+  pending_phone: string | null;
+  pending_want_car: boolean;
+  pending: DocFields & { driver_id?: string };
+};
+
+async function loadState(): Promise<OperatorState> {
+  const { data } = await sb.from("operator_state").select(
+    "last_park_id, pending_action, pending_phone, pending_want_car, pending",
+  ).eq("id", 1).maybeSingle();
+  return {
+    last_park_id: data?.last_park_id || null,
+    pending_action: data?.pending_action || null,
+    pending_phone: data?.pending_phone || null,
+    pending_want_car: Boolean(data?.pending_want_car),
+    pending: (data?.pending || {}) as DocFields & { driver_id?: string },
+  };
+}
+
+async function saveState(patch: Record<string, unknown>) {
+  const { error } = await sb.from("operator_state").update(patch).eq("id", 1);
+  if (error) throw error;
+}
+
 async function lastPark(parks: ParkStat[]): Promise<ParkStat | null> {
-  const { data } = await sb.from("operator_state").select("last_park_id").eq("id", 1).maybeSingle();
-  if (!data?.last_park_id) return null;
-  return parks.find((p) => p.park_id === data.last_park_id) || null;
+  const state = await loadState();
+  if (!state.last_park_id) return null;
+  return parks.find((p) => p.park_id === state.last_park_id) || null;
 }
 
 async function rememberPark(parkId: string) {
-  await sb.from("operator_state").upsert({ id: 1, last_park_id: parkId });
+  await saveState({ last_park_id: parkId });
+}
+
+function wantsAdd(text: string): boolean {
+  return /(добав|завед|создай водител)/.test(text.toLowerCase().replace(/ё/g, "е"));
+}
+
+function phoneFromText(text: string): string {
+  const m = text.match(/(?:\+7|8|7)?[\s(-]*\d{3}[\s)-]*\d{3}[\s-]*\d{2}[\s-]*\d{2}/);
+  return m ? phoneKey(m[0]) : "";
+}
+
+function carAnswer(text: string): DocFields {
+  const low = text.toLowerCase().replace(/ё/g, "е");
+  const fields: DocFields = {};
+  if (/автомат/.test(low)) fields.transmission = "automatic";
+  else if (/механик/.test(low)) fields.transmission = "mechanical";
+  else if (/робот/.test(low)) fields.transmission = "robotic";
+  else if (/вариатор/.test(low)) fields.transmission = "variator";
+  if (/бензин/.test(low)) fields.fuel = "petrol";
+  else if (/метан/.test(low)) fields.fuel = "methane";
+  else if (/пропан/.test(low)) fields.fuel = "propane";
+  else if (/электро/.test(low)) fields.fuel = "electricity";
+  if (/комфорт\+|comfort\+/.test(low)) fields.carClass = "comfort_plus";
+  else if (/комфорт|comfort/.test(low)) fields.carClass = "comfort";
+  else if (/бизнес|business/.test(low)) fields.carClass = "business";
+  else if (/эконом|econom/.test(low)) fields.carClass = "econom";
+  return fields;
 }
 
 function statLine(park: ParkStat): string {
@@ -394,15 +457,97 @@ async function disconnectPark(chat: number, park: ParkStat) {
   );
 }
 
-async function resolvePark(text: string): Promise<ParkStat | null | "ask"> {
+async function resolvePark(text: string, fallbackLast = false): Promise<ParkStat | null | "ask"> {
   const parks = await loadStats();
   const named = findPark(parks, text);
   if (named) return named;
-  if (wantsThisPark(text)) {
+  if (wantsThisPark(text) || fallbackLast) {
     const prev = await lastPark(parks);
     return prev || "ask";
   }
   return null;
+}
+
+async function parkCreds(park: ParkStat): Promise<ParkCreds | null> {
+  const creds = await loadCredentials(park.park_id);
+  if (!creds.fleetParkId || !creds.clientId || !creds.apiKey) return null;
+  return {
+    parkId: park.park_id,
+    fleetParkId: creds.fleetParkId,
+    clientId: creds.clientId,
+    apiKey: creds.apiKey,
+  };
+}
+
+async function tryFinishAdd(chat: number) {
+  const state = await loadState();
+  if (state.pending_action !== "add_driver") return;
+  const parks = await loadStats();
+  const park = parks.find((p) => p.park_id === state.last_park_id) || null;
+  if (!park) {
+    await send(chat, "Парк для добавления не выбран. Напишите, в какой парк добавить.");
+    return;
+  }
+  if (park.park_id === I2_PARK_ID) {
+    await send(chat, "Интерсити 2 можно только читать. Водителя не добавлял.");
+    return;
+  }
+  if (park.park_id === MASHA_PARK_ID) {
+    await send(chat, "Маша Босс этим ботом не меняю. Водителя не добавлял.");
+    return;
+  }
+  const fields = state.pending || {};
+  const driverMissing = missingDriver(fields, state.pending_phone || "");
+  if (driverMissing.length) {
+    await send(chat, `Для водителя в «${shortName(park.name)}» ещё не хватает: ${driverMissing.join(", ")}.`);
+    return;
+  }
+  let driverId = String(fields.driver_id || "");
+  if (!driverId) {
+    const existing = await findDriverByPhone(sb, park.park_id, state.pending_phone || "");
+    if (existing?.id) {
+      driverId = existing.id;
+      await send(chat, `Этот телефон уже есть в «${shortName(park.name)}». Баланс не трогал.`);
+    } else {
+      const creds = await parkCreds(park);
+      if (!creds) {
+        await send(chat, `Не хватает сохранённых ключей парка «${shortName(park.name)}». Водителя не создавал.`);
+        return;
+      }
+      try {
+        driverId = await createDriver(sb, creds, state.pending_phone || "", fields);
+      } catch (e) {
+        console.error("create driver:", e instanceof Error ? e.message : "error");
+        await send(chat, "Яндекс Про не принял создание водителя. Баланс не трогал.");
+        return;
+      }
+      await send(chat, `Водителя ${[fields.lastName, fields.firstName, fields.middleName].filter(Boolean).join(" ")} добавил в «${shortName(park.name)}». Баланс не менял.`);
+    }
+    await saveState({ pending: { ...fields, driver_id: driverId } });
+  }
+  if (!state.pending_want_car) {
+    await saveState({ pending_action: null, pending_phone: null, pending_want_car: false, pending: {} });
+    return;
+  }
+  const carMissing = missingCar(fields);
+  if (carMissing.length) {
+    await send(chat, `Машину пока не завёл. Не хватает: ${carMissing.join(", ")}. Напишите недостающее.`);
+    return;
+  }
+  const creds = await parkCreds(park);
+  if (!creds) {
+    await send(chat, "Ключей парка нет, машину не создавал.");
+    return;
+  }
+  try {
+    await createAndBindCar(sb, creds, driverId, fields);
+  } catch (e) {
+    console.error("create car:", e instanceof Error ? e.message : "error");
+    await send(chat, "Водитель есть, но машину Яндекс Про не принял. Баланс не трогал.");
+    return;
+  }
+  await saveState({ pending_action: null, pending_phone: null, pending_want_car: false, pending: {} });
+  await send(chat, `Машину ${fields.brand} ${fields.model} ${fields.plate} завёл и привязал к водителю. Баланс не трогал.`);
 }
 
 async function handleOwnerText(chat: number, text: string) {
@@ -427,8 +572,38 @@ async function handleOwnerText(chat: number, text: string) {
 
   const connect = /(подключ|включи)/.test(low);
   const disconnect = /(отключ|выключ)/.test(low);
+  const add = wantsAdd(trimmed);
+  if (add) {
+    const park = await resolvePark(trimmed, true);
+    if (park === "ask" || !park) {
+      await send(chat, "Назовите парк, куда добавить водителя.");
+      return;
+    }
+    await rememberPark(park.park_id);
+    const phone = phoneFromText(trimmed);
+    const state = await loadState();
+    await saveState({
+      pending_action: "add_driver",
+      pending_want_car: state.pending_want_car || /автомоб|машин/.test(low),
+      pending_phone: phone || state.pending_phone,
+      pending: state.pending_action === "add_driver" ? state.pending : {},
+    });
+    await send(
+      chat,
+      `Добавляю в «${shortName(park.name)}»${/автомоб|машин/.test(low) ? " вместе с машиной" : ""}. Пришлите телефон, фото прав и фото СТС, если их ещё нет.`,
+    );
+    await tryFinishAdd(chat);
+    return;
+  }
   if (connect || disconnect) {
-    const park = await resolvePark(trimmed);
+    const state = await loadState();
+    if (connect && !disconnect && state.pending_action === "add_driver") {
+      const park = await resolvePark(trimmed, true);
+      if (park && park !== "ask") await rememberPark(park.park_id);
+      await tryFinishAdd(chat);
+      return;
+    }
+    const park = await resolvePark(trimmed, true);
     if (park === "ask" || !park) {
       await send(chat, "Назовите парк: Амира, Джигит, Финик, Халва, Империя, Караван, Интерсити 2 или Маша Босс.");
       return;
@@ -436,6 +611,24 @@ async function handleOwnerText(chat: number, text: string) {
     if (disconnect && !connect) await disconnectPark(chat, park);
     else await connectPark(chat, park);
     return;
+  }
+
+  const stateNow = await loadState();
+  if (stateNow.pending_action === "add_driver") {
+    const phone = phoneFromText(trimmed);
+    const onlyPhone = phone && trimmed.replace(/\D/g, "").length >= 10 && trimmed.replace(/[\d\s+()-]/g, "") === "";
+    if (onlyPhone) {
+      await saveState({ pending_phone: phone });
+      await send(chat, "Телефон запомнил.");
+      await tryFinishAdd(chat);
+      return;
+    }
+    const extra = carAnswer(trimmed);
+    if (extra.transmission || extra.fuel || extra.carClass) {
+      await saveState({ pending: mergeFields(stateNow.pending, extra) });
+      await tryFinishAdd(chat);
+      return;
+    }
   }
 
   if (/статист|сводк|баланс|смен/.test(low)) {
@@ -451,7 +644,7 @@ async function handleOwnerText(chat: number, text: string) {
   const named = await resolvePark(trimmed);
   if (named && named !== "ask") {
     await rememberPark(named.park_id);
-    await send(chat, `Парк «${shortName(named.name)}» запомнил. Напишите «статистика», «подключи» или «отключи».`);
+    await send(chat, `Парк «${shortName(named.name)}» запомнил. Напишите «статистика», «подключи», «отключи» или «добавь водителя».`);
     return;
   }
 
@@ -507,12 +700,16 @@ async function understandDocument(fileId: string, fileName: string, mime: string
   try {
     const file = await downloadTelegramFile(fileId);
     if (!file) note = "Файл не скачал: нет пути или он больше 8 МБ.";
-    else body = extractReadable(file.bytes, fileName || file.path, mime);
+    else if (mime.startsWith("image/") || /\.(jpg|jpeg|png|webp)$/i.test(fileName || file.path)) {
+      body = await readImageText(file.bytes);
+      if (!body.trim()) note = "Текст с фото прочитать не удалось.";
+    } else body = extractReadable(file.bytes, fileName || file.path, mime);
   } catch (e) {
     console.error("document download:", e instanceof Error ? e.message : "error");
     note = "Файл скачать не удалось.";
   }
   const text = `${caption}\n${body}`.trim();
+  const fields = parseDocs(text);
   const park = text ? findPark(parks, text) : null;
   const phones = [...text.matchAll(/(?:\+7|8|7)?[\s(-]*\d{3}[\s)-]*\d{3}[\s-]*\d{2}[\s-]*\d{2}/g)]
     .map((m) => phoneKey(m[0]))
@@ -524,19 +721,20 @@ async function understandDocument(fileId: string, fileName: string, mime: string
   const secrets = maskFound(text);
   const lines = [`Документ принял${fileName ? `: ${fileName}` : ""}.`];
   if (note) lines.push(note);
-  if (!body && mime.startsWith("image/")) lines.push("На фото текст сам не читаю. Если в подписи есть парк или водители, разберу подпись.");
-  else if (!body) lines.push("Текст из файла не извлёк.");
+  if (!body) lines.push("Текст из файла не извлёк.");
+  const described = describeFields(fields);
+  if (described.length) lines.push(...described);
   if (park) lines.push(`Парк: ${shortName(park.name)}.`);
   else lines.push("Парк в файле не узнал.");
-  if (fio.length) lines.push(`Похоже на водителей: ${fio.join(", ")}.`);
+  if (!described.length && fio.length) lines.push(`Похоже на водителей: ${fio.join(", ")}.`);
   if (phones.length) lines.push(`Телефонов нашёл: ${phones.length}.`);
-  if (!fio.length && !phones.length) lines.push("Водителей в файле не узнал.");
+  if (!described.length && !fio.length && !phones.length) lines.push("Водителей в файле не узнал.");
   if (secrets.hasApiKey || secrets.hasClient || secrets.hasToken) {
     lines.push("В файле похоже есть ключи или токен. Значения не повторяю и сам в парк не записываю.");
   } else {
     lines.push("Ключей в файле не увидел.");
   }
-  return { summary: lines.join("\n"), parkId: park?.park_id || null };
+  return { summary: lines.join("\n"), parkId: park?.park_id || null, fields, text };
 }
 
 async function saveDocument(tgId: number, fileId: string, fileName: string, mime: string, caption: string) {
@@ -606,8 +804,17 @@ async function onMessage(msg: any) {
     const understood = await understandDocument(fileId, fileName, mime, caption);
     await sb.from("operator_documents").update({ understood: understood.summary }).eq("file_id", fileId).eq("telegram_id", tgId);
     if (understood.parkId) await rememberPark(understood.parkId);
+    const state = await loadState();
+    if (state.pending_action === "add_driver") {
+      const phone = phoneFromText(understood.text) || state.pending_phone;
+      await saveState({
+        pending: mergeFields(state.pending, understood.fields),
+        pending_phone: phone || state.pending_phone,
+      });
+    }
     await send(chat, understood.summary);
-    if (caption) await handleOwnerText(chat, caption);
+    if (state.pending_action === "add_driver") await tryFinishAdd(chat);
+    else if (caption) await handleOwnerText(chat, caption);
     return;
   }
 

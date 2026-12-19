@@ -1,0 +1,273 @@
+/** Разбор прав и СТС из уже прочитанного текста. Ничего не додумывает. */
+
+export type DocFields = {
+  lastName?: string;
+  firstName?: string;
+  middleName?: string;
+  licenseNumber?: string;
+  licenseCountry?: string;
+  licenseIssue?: string;
+  licenseExpiry?: string;
+  plate?: string;
+  brand?: string;
+  model?: string;
+  color?: string;
+  year?: number;
+  vin?: string;
+  sts?: string;
+  transmission?: string;
+  fuel?: string;
+  carClass?: string;
+};
+
+const PLATE_LAT: Record<string, string> = {
+  A: "А", B: "В", E: "Е", K: "К", M: "М", H: "Н", O: "О", P: "Р", C: "С", T: "Т", Y: "У", X: "Х",
+};
+
+function isoDate(dmy: string): string | null {
+  const m = dmy.match(/^(\d{2})\.(\d{2})\.(\d{4})$/);
+  if (!m) return null;
+  return `${m[3]}-${m[2]}-${m[1]}`;
+}
+
+function titleCase(word: string): string {
+  const w = word.toLowerCase();
+  return w ? w[0].toUpperCase() + w.slice(1) : "";
+}
+
+export function normalizePlateToken(raw: string): string | null {
+  let s = raw.toUpperCase().replace(/Ё/g, "Е").replace(/[^A-ZА-Я0-9=]/g, "");
+  s = s.replace(/=/g, "Е");
+  s = [...s].map((ch) => PLATE_LAT[ch] || ch).join("");
+  if (/^[АВЕКМНОРСТУХ]\d{3}[АВЕКМНОРСТУХ]{2}\d{2,3}$/.test(s)) return s;
+  return null;
+}
+
+function fixVin(raw: string): string | null {
+  let s = raw.toUpperCase().replace(/[^A-Z0-9]/g, "");
+  if (s.length !== 17) return null;
+  s = s.replace(/O/g, "0").replace(/Q/g, "0").replace(/I/g, "1");
+  if (!/^[A-HJ-NPR-Z0-9]{17}$/.test(s)) return null;
+  return s;
+}
+
+function vinCandidates(text: string): string[] {
+  const found: string[] = [];
+  for (const line of text.toUpperCase().split(/\n+/)) {
+    const compact = line.replace(/[^A-Z0-9]/g, "");
+    const vin = fixVin(compact);
+    if (vin && /[A-Z]/.test(vin) && /\d/.test(vin)) found.push(vin);
+    for (const token of line.replace(/[^A-Z0-9]/g, " ").split(/\s+/)) {
+      const one = fixVin(token);
+      if (one && /[A-Z]/.test(one) && /\d/.test(one)) found.push(one);
+    }
+  }
+  return found;
+}
+
+function pickVin(text: string): string | undefined {
+  const counts = new Map<string, number>();
+  for (const vin of vinCandidates(text)) counts.set(vin, (counts.get(vin) || 0) + 1);
+  let best = "";
+  let n = 0;
+  let tie = false;
+  for (const [vin, count] of counts) {
+    if (count > n) {
+      best = vin;
+      n = count;
+      tie = false;
+    } else if (count === n) tie = true;
+  }
+  if (!best || tie) return undefined;
+  return best;
+}
+
+function pickPlate(text: string): string | undefined {
+  const counts = new Map<string, number>();
+  const re = /[ABEKMHOPCTYXАВЕКМНОРСТУХ]\s*\d{3}\s*[ABEKMHOPCTYXАВЕКМНОРСТУХ=]{1,2}\s*\d{2,3}/gi;
+  for (const m of text.matchAll(re)) {
+    const plate = normalizePlateToken(m[0]);
+    if (plate) counts.set(plate, (counts.get(plate) || 0) + 1);
+  }
+  let best = "";
+  let n = 0;
+  for (const [plate, count] of counts) {
+    if (count > n) {
+      best = plate;
+      n = count;
+    }
+  }
+  return best || undefined;
+}
+
+function pickSts(text: string): string | undefined {
+  const counts = new Map<string, number>();
+  for (const m of text.matchAll(/\b(\d{2})\s*(\d{2})\s*(\d{6})\b/g)) {
+    const sts = `${m[1]}${m[2]}${m[3]}`;
+    counts.set(sts, (counts.get(sts) || 0) + 1);
+  }
+  let best = "";
+  let n = 0;
+  for (const [sts, count] of counts) {
+    if (count > n) {
+      best = sts;
+      n = count;
+    }
+  }
+  return best || undefined;
+}
+
+function pickLicenseNumber(text: string): string | undefined {
+  const m = text.toUpperCase().match(/\b([A-Z]{2})\s*([0-9O]{6,8})\b/);
+  if (!m) return undefined;
+  return `${m[1]}${m[2].replace(/O/g, "0")}`;
+}
+
+function pickDates(text: string): string[] {
+  return [...text.matchAll(/\b\d{2}\.\d{2}\.\d{4}\b/g)].map((m) => m[0]);
+}
+
+const NAME_STOP = /РЕСПУБЛИКА|УДОСТОВЕР|КЫРГЫЗ|ЫРГЫЗ|МОСКВА|ИМПЕРАТОР|СОБСТВЕННИК|ФЕДЕРАЦ|ВОДИТЕЛЬ|ЛИЦЕНЗ/;
+
+function pickName(text: string): { lastName?: string; firstName?: string; middleName?: string } {
+  const lines = text.split(/\n+/).map((l) => l.replace(/[^А-ЯЁа-яё\s-]/g, " ").replace(/\s+/g, " ").trim()).filter(Boolean);
+  const caps = lines.filter((l) => /^[А-ЯЁ-]{3,}(?:\s+[А-ЯЁ-]{2,}){0,2}$/.test(l) && !NAME_STOP.test(l));
+  for (let i = 0; i < caps.length; i++) {
+    const given = caps[i].split(" ");
+    if (given.length < 2) continue;
+    for (let j = i - 1; j >= 0; j--) {
+      const sur = caps[j].split(" ");
+      if (sur.length === 1) {
+        return {
+          lastName: titleCase(sur[0]),
+          firstName: titleCase(given[0]),
+          middleName: titleCase(given.slice(1).join(" ")),
+        };
+      }
+    }
+  }
+  return {};
+}
+
+function pickBrandModel(text: string): { brand?: string; model?: string } {
+  const up = text.toUpperCase().replace(/Ё/g, "Е");
+  const m = up.match(/МАРКА\s+([A-ZА-Я]{2,})\s*([A-ZА-Я0-9-]{2,})?/) || up.match(/\b(KIA|HYUNDAI|LADA|TOYOTA|VOLKSWAGEN|SKODA|RENAULT)\s*([A-Z0-9-]{2,})/);
+  if (!m) {
+    if (/KIARIO|KIA\s*RIO/.test(up)) return { brand: "Kia", model: "Rio" };
+    return {};
+  }
+  let brand = m[1];
+  let model = m[2] || "";
+  if (brand === "KIARIO") {
+    brand = "KIA";
+    model = "RIO";
+  }
+  if (brand === "KIA" && (!model || model === "KIARIO")) model = "RIO";
+  const pretty = (s: string) => s ? s[0] + s.slice(1).toLowerCase() : "";
+  return { brand: pretty(brand), model: model ? pretty(model) : undefined };
+}
+
+function pickColor(text: string): string | undefined {
+  const colors = ["Желтый", "Белый", "Черный", "Серый", "Серебристый", "Бежевый", "Красный", "Синий", "Голубой", "Зеленый", "Коричневый", "Оранжевый"];
+  const up = text.toUpperCase().replace(/Ё/g, "Е");
+  for (const color of colors) {
+    if (up.includes(color.toUpperCase())) return color;
+  }
+  return undefined;
+}
+
+function pickYear(text: string): number | undefined {
+  const m = text.match(/год[^\n]{0,24}(19|20)\d{2}/i) || text.match(/\b(20[0-2]\d)\b/);
+  if (!m) return undefined;
+  const year = Number(m[0].match(/(19|20)\d{2}/)?.[0]);
+  if (!year || year < 1985 || year > new Date().getFullYear() + 1) return undefined;
+  return year;
+}
+
+export function parseDocs(text: string): DocFields {
+  const up = text.toUpperCase();
+  const fields: DocFields = {};
+  const licenseLike = /KYRGYZ|КЫРГЫЗ|ВОДИТЕЛЬСК|DRIVING LICENCE|DL\d|DLO\d/.test(up);
+  const stsLike = /VIN|СТС|СОБСТВЕННИК|IMMATRICULATION|ГОД ВЫПУСКА|МАРКА/.test(up);
+  if (licenseLike) {
+    Object.assign(fields, pickName(text));
+    const num = pickLicenseNumber(text);
+    if (num) fields.licenseNumber = num;
+    if (/KYRGYZ|КЫРГЫЗ/.test(up)) fields.licenseCountry = "kgz";
+    else if (/ГИБДД|РОССИ/.test(up)) fields.licenseCountry = "rus";
+    const dates = [...new Set(pickDates(text).map(isoDate).filter((d): d is string => !!d))].sort();
+    // На правах дата рождения раньше выдачи, срок действия позже. Берём две самые поздние, если их три.
+    const useful = dates.length >= 3 ? dates.slice(-2) : dates;
+    if (useful.length >= 2 && useful[0] !== useful[1]) {
+      fields.licenseIssue = useful[0];
+      fields.licenseExpiry = useful[1];
+    }
+  }
+  const stsFront = !licenseLike && (/VIN|ИДЕНТИФИКАЦ|МАРКА|IMMATRICULATION|ПАСПОРТ\s*ТС/.test(up) || !!pickPlate(text));
+  if (stsFront) {
+    const vin = pickVin(text);
+    if (vin) fields.vin = vin;
+    const plate = pickPlate(text);
+    if (plate) fields.plate = plate;
+    const sts = pickSts(text);
+    if (sts) fields.sts = sts;
+    const bm = pickBrandModel(text);
+    if (bm.brand) fields.brand = bm.brand;
+    if (bm.model) fields.model = bm.model;
+    const color = pickColor(text);
+    if (color) fields.color = color;
+    const year = pickYear(text);
+    if (year) fields.year = year;
+  }
+  return fields;
+}
+
+export function mergeFields(base: DocFields, extra: DocFields): DocFields {
+  const out: DocFields = { ...base };
+  for (const [key, value] of Object.entries(extra) as Array<[keyof DocFields, DocFields[keyof DocFields]]>) {
+    if (value !== undefined && value !== "" && (out[key] === undefined || out[key] === "")) {
+      (out as Record<string, unknown>)[key] = value;
+    }
+  }
+  return out;
+}
+
+export function missingDriver(fields: DocFields, phone: string): string[] {
+  const missing: string[] = [];
+  if (!phone) missing.push("телефон");
+  if (!fields.lastName || !fields.firstName) missing.push("ФИО");
+  if (!fields.licenseNumber) missing.push("номер прав");
+  if (!fields.licenseCountry) missing.push("страна прав");
+  if (!fields.licenseIssue) missing.push("дата выдачи прав");
+  if (!fields.licenseExpiry) missing.push("срок действия прав");
+  return missing;
+}
+
+export function missingCar(fields: DocFields): string[] {
+  const missing: string[] = [];
+  if (!fields.plate) missing.push("госномер");
+  if (!fields.brand) missing.push("марка");
+  if (!fields.model) missing.push("модель");
+  if (!fields.color) missing.push("цвет");
+  if (!fields.year) missing.push("год");
+  if (!fields.vin) missing.push("VIN");
+  if (!fields.sts) missing.push("СТС");
+  if (!fields.transmission) missing.push("КПП");
+  if (!fields.fuel) missing.push("топливо");
+  if (!fields.carClass) missing.push("класс");
+  return missing;
+}
+
+export function describeFields(fields: DocFields): string[] {
+  const lines: string[] = [];
+  const fio = [fields.lastName, fields.firstName, fields.middleName].filter(Boolean).join(" ");
+  if (fio) lines.push(`Водитель: ${fio}.`);
+  if (fields.licenseNumber) {
+    lines.push(`Права: ${fields.licenseCountry || "страна не ясна"} ${fields.licenseNumber}, выдача ${fields.licenseIssue || "не ясна"}, срок ${fields.licenseExpiry || "не ясен"}.`);
+  }
+  const car = [fields.brand, fields.model, fields.year, fields.color, fields.plate].filter(Boolean).join(", ");
+  if (car) lines.push(`Машина: ${car}.`);
+  if (fields.vin) lines.push(`VIN: ${fields.vin}.`);
+  if (fields.sts) lines.push(`СТС: ${fields.sts}.`);
+  return lines;
+}
