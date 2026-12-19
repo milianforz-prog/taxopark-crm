@@ -1,0 +1,9 @@
+{
+  "name": "operator-ocr",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "jpeg-js": "0.4.4",
+    "tesseract.js-core": "5.1.1"
+  }
+}
