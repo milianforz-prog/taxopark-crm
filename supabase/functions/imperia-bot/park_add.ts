@@ -13,6 +13,18 @@ export type Park = {
 export type EmploymentType = "park_employee" | "selfemployed" | "individual_entrepreneur";
 export type TaxSystem = "OSN" | "USN" | "AUSN" | "OSNP" | "USNP";
 
+/**
+ * Fleet `contractor.person.value_added_tax` — строка ставки, не boolean.
+ * Допустимо: "0" без НДС, "5", "7", "22".
+ * Анкета спрашивает только «да/нет»: нет → "0", да → общая ставка "22".
+ */
+export function fleetValueAddedTax(value: boolean | string | null | undefined): string | null {
+  if (value === false || value === "false" || value === "0" || value === "нет") return "0";
+  if (value === true || value === "true" || value === "1" || value === "да") return "22";
+  if (value === "5" || value === "7" || value === "22") return value;
+  return null;
+}
+
 const FLEET = "https://fleet-api.taxi.yandex.net";
 
 export function phoneDigits(phone: string): string {
@@ -501,8 +513,8 @@ export type CreateDriverInput = {
    * `person.contact_info.address` и `person.id_doc.address`.
    */
   idDocAddress?: string;
-  /** НДС для УСН/УСНП: true/false */
-  valueAddedTax?: boolean;
+  /** НДС для УСН/УСНП. В анкете boolean; Fleet принимает строку ставки. */
+  valueAddedTax?: boolean | string;
   inn?: string;
   /** Город регистрации: spb / msk / other */
   city?: "spb" | "msk" | "other";
@@ -592,10 +604,11 @@ export async function createDriverInPark(
   if (inn && input.employmentType !== "selfemployed") person.tax_identification_number = inn;
   if (
     input.employmentType === "individual_entrepreneur" &&
-    (input.taxSystem === "USN" || input.taxSystem === "USNP") &&
-    typeof input.valueAddedTax === "boolean"
+    (input.taxSystem === "USN" || input.taxSystem === "USNP")
   ) {
-    person.value_added_tax = input.valueAddedTax;
+    const vat = fleetValueAddedTax(input.valueAddedTax);
+    if (!vat) throw new Error("Для УСН укажите НДС");
+    person.value_added_tax = vat;
   }
 
   const body = {
