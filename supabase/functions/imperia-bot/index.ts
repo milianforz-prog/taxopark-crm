@@ -3269,6 +3269,13 @@ async function onMessage(msg: any) {
           inline_keyboard: [[btn("Да, с НДС", "NVAT|1"), btn("Без НДС", "NVAT|0")]],
         });
       }
+      await setDialog(tgId, "new_ie_inn", payload);
+      return send(chat, "ИНН ИП: <b>12 цифр</b>. Телефон сюда не подходит.");
+    }
+    if (dialog.step === "new_ie_inn") {
+      const inn = normalizePersonInn(String(msg.text));
+      if (!inn) return send(chat, "Нужен ИНН ИП из <b>12 цифр</b>. Номер телефона не записываю.");
+      payload.inn = inn;
       await setDialog(tgId, "new_yandex_phone", payload);
       return askYandexPhone(chat);
     }
@@ -3739,6 +3746,12 @@ async function approveParkApplication(
     ? (app.payload as Record<string, unknown>).inn
     : "";
   const inn = normalizePersonInn(payloadInn ? String(payloadInn) : "");
+  if (app.employment_type === "individual_entrepreneur" && !inn) {
+    await setDialog(staffTg, "staff_app_inn", { app_id: appId });
+    return send(chat,
+      "Для ИП Яндекс требует <b>ИНН из 12 цифр</b>. В заявке его нет.\n" +
+      "Пришлите ИНН одним сообщением — после этого добавлю заявку в парк.");
+  }
   if (app.employment_type === "selfemployed" && !inn) {
     await setDialog(staffTg, "staff_app_inn", { app_id: appId });
     const taxPhone = app.selfemployed_phone ? String(app.selfemployed_phone) : "не указан";
@@ -4788,8 +4801,8 @@ async function onCallback(cq: any) {
     }
     const vat = data.slice(5) === "1";
     await answer(cq.id, vat ? "с НДС" : "без НДС");
-    await setDialog(cq.from.id, "new_yandex_phone", { ...dialog.payload, value_added_tax: vat });
-    return askYandexPhone(chat);
+    await setDialog(cq.from.id, "new_ie_inn", { ...dialog.payload, value_added_tax: vat });
+    return send(chat, "ИНН ИП: <b>12 цифр</b>. Телефон сюда не подходит.");
   }
 
   // выбор страны ВУ на онбординге
