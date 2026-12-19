@@ -143,15 +143,62 @@ function pickSts(text: string): string | undefined {
   return best || undefined;
 }
 
+function mapLicenseChars(raw: string): string {
+  return raw
+    .replace(/O/g, "0")
+    .replace(/Q/g, "0")
+    .replace(/[IL]/g, "1")
+    .replace(/B/g, "8")
+    .replace(/S/g, "5")
+    .replace(/Z/g, "2")
+    .replace(/T/g, "1");
+}
+
+function voteLicense(found: string[]): string | undefined {
+  const counts = new Map<string, number>();
+  for (const num of found) counts.set(num, (counts.get(num) || 0) + 1);
+  let best = "";
+  let n = 0;
+  for (const [num, count] of counts) {
+    if (count > n) {
+      best = num;
+      n = count;
+    }
+  }
+  return best || undefined;
+}
+
 function pickLicenseNumber(text: string): string | undefined {
   const up = text.toUpperCase();
+  const found: string[] = [];
   const full = up.match(/\bDL\s*([0-9O]{7})\b/);
-  if (full) return `DL${full[1].replace(/O/g, "0")}`;
+  if (full) found.push(`DL${full[1].replace(/O/g, "0")}`);
   const dropped = up.match(/\bDLO\s*([0-9O]{6})\b/);
-  if (dropped) return `DL0${dropped[1].replace(/O/g, "0")}`;
-  if (/KYRGYZ|КЫРГЫЗ/.test(up)) {
+  if (dropped) found.push(`DL0${dropped[1].replace(/O/g, "0")}`);
+  for (const raw of up.split(/[^A-Z0-9]+/)) {
+    if (!raw) continue;
+    // PLO163484 и DLO1634B4 — тот же номер DL0163484 с ошибкой OCR. МКК 419011 сюда не входит.
+    let token = raw.startsWith("PLO") || raw.startsWith("PL0") ? `D${raw.slice(1)}` : raw;
+    if (token.startsWith("DLO")) {
+      const rest = mapLicenseChars(token.slice(3));
+      if (/^\d{6}$/.test(rest)) found.push(`DL0${rest}`);
+      continue;
+    }
+    if (token.startsWith("DL")) {
+      const rest = mapLicenseChars(token.slice(2));
+      if (/^\d{7}$/.test(rest)) found.push(`DL${rest}`);
+    }
+  }
+  const voted = voteLicense(found);
+  if (voted) return voted;
+  if (/KYRGYZ|КЫРГЫЗ|ЫРГЫЗ/.test(up)) {
     const digits = up.match(/\b01([0-9]{7})\b/);
     if (digits) return `DL${digits[1]}`;
+    // DL0163484 иногда читается как 010163484 или 10163484: D→0, L→1.
+    const lostD = up.match(/\b010([0-9]{6})\b/);
+    if (lostD) return `DL0${lostD[1]}`;
+    const lostDl = up.match(/\b1(0[0-9]{6})\b/);
+    if (lostDl) return `DL${lostDl[1]}`;
   }
   return undefined;
 }
@@ -162,9 +209,57 @@ function pickDates(text: string): string[] {
 
 const NAME_STOP = /РЕСПУБЛИКА|УДОСТОВЕР|КЫРГЫЗ|ЫРГЫЗ|МОСКВА|ИМПЕРАТОР|СОБСТВЕННИК|ФЕДЕРАЦ|ВОДИТЕЛЬ|ЛИЦЕНЗ/;
 
+function editDistance(a: string, b: string): number {
+  const rows = a.length + 1;
+  const cols = b.length + 1;
+  const dp = Array.from({ length: rows }, () => new Array<number>(cols).fill(0));
+  for (let i = 0; i < rows; i++) dp[i][0] = i;
+  for (let j = 0; j < cols; j++) dp[0][j] = j;
+  for (let i = 1; i < rows; i++) {
+    for (let j = 1; j < cols; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      dp[i][j] = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost);
+    }
+  }
+  return dp[a.length][b.length];
+}
+
+function patronymicStem(middle: string): string | null {
+  const up = middle.toUpperCase();
+  if (!/(ОВИЧ|ЕВИЧ)$/.test(up) || up.length < 6) return null;
+  return up.slice(0, -2);
+}
+
+function surnameLooksDamaged(last: string, stem: string): boolean {
+  const a = last.toUpperCase();
+  const b = stem.toUpperCase();
+  if (!a || a === b) return false;
+  // Обрезанный хвост фамилии: БЕКОВ вместо ЖОЛДОШБЕКОВ.
+  if (a.length >= 5 && b.length > a.length && b.endsWith(a)) return true;
+  if (b.endsWith(a) && a.length >= b.length - 3) return true;
+  if (editDistance(a, b) <= 2) return true;
+  const loose = b.replace(/Б/g, "Е");
+  if (a.length >= 5 && loose.endsWith(a)) return true;
+  if (a.length >= b.length - 3 && loose.endsWith(a.slice(1))) return true;
+  return editDistance(a, loose) <= 2;
+}
+
+function betterFirstName(current: string, next: string): string {
+  if (!current) return next;
+  if (!next || current === next) return current;
+  if (next.endsWith(current) && next.length > current.length) return next;
+  if (current.endsWith(next) && current.length > next.length) return current;
+  if (current.length === next.length && current.slice(1) === next.slice(1)) {
+    if (next.startsWith("Э")) return next;
+    if (current.startsWith("Э")) return current;
+  }
+  return next.length > current.length ? next : current;
+}
+
 function pickName(text: string): { lastName?: string; firstName?: string; middleName?: string } {
-  const lines = text.split(/\n+/).map((l) => l.replace(/[^А-ЯЁа-яё\s-]/g, " ").replace(/\s+/g, " ").trim()).filter(Boolean);
+  const lines = text.toUpperCase().split(/\n+/).map((l) => l.replace(/[^А-ЯЁ\s-]/g, " ").replace(/\s+/g, " ").trim()).filter(Boolean);
   const caps = lines.filter((l) => /^[А-ЯЁ-]{3,}(?:\s+[А-ЯЁ-]{2,}){0,2}$/.test(l) && !NAME_STOP.test(l));
+  const candidates: Array<{ last: string; first: string; middle: string }> = [];
   for (let i = 0; i < caps.length; i++) {
     const given = caps[i].split(" ");
     if (given.length < 2) continue;
@@ -172,15 +267,36 @@ function pickName(text: string): { lastName?: string; firstName?: string; middle
     for (let j = i - 1; j >= 0; j--) {
       const sur = caps[j].split(" ");
       if (sur.length === 1) {
-        return {
-          lastName: titleCase(sur[0]),
-          firstName: titleCase(given[0]),
-          middleName: titleCase(given.slice(1).join(" ")),
-        };
+        candidates.push({ last: sur[0], first: given[0], middle: given.slice(1).join(" ") });
+        break;
       }
     }
   }
-  return {};
+  if (!candidates.length) return {};
+  let best = candidates[0];
+  for (const cand of candidates) {
+    const stem = patronymicStem(cand.middle);
+    const bestStem = patronymicStem(best.middle);
+    const candGood = !!stem && (cand.last === stem || surnameLooksDamaged(cand.last, stem));
+    const bestGood = !!bestStem && (best.last === bestStem || surnameLooksDamaged(best.last, bestStem));
+    if (candGood && !bestGood) best = cand;
+    else if (candGood === bestGood) {
+      const first = betterFirstName(best.first, cand.first);
+      if (first === cand.first && cand.first !== best.first) best = { ...cand, last: bestGood ? best.last : cand.last };
+      else if (cand.last.length > best.last.length && !bestGood) best = cand;
+    }
+  }
+  const stem = patronymicStem(best.middle);
+  const last = stem && surnameLooksDamaged(best.last, stem) ? stem : best.last;
+  let first = best.first;
+  for (const cand of candidates) {
+    if (cand.middle === best.middle) first = betterFirstName(first, cand.first);
+  }
+  return {
+    lastName: titleCase(last),
+    firstName: titleCase(first),
+    middleName: titleCase(best.middle),
+  };
 }
 
 function pickBrandModel(text: string): { brand?: string; model?: string } {
