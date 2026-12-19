@@ -3212,6 +3212,32 @@ async function onMessage(msg: any) {
   }
 
   // --- уже работаю: телефон Яндекс Про текстом + OTP ---
+  if (dialog?.step === "pending_app_inn" && msg.text && !msg.text.startsWith("/")) {
+    const appId = String(dialog.payload.app_id || "");
+    const inn = normalizePersonInn(String(msg.text));
+    if (!inn) {
+      return send(chat, "Нужен ИНН из <b>12 цифр</b>. Номер телефона не записываю. Пришлите ИНН ещё раз:");
+    }
+    const { data: app } = await sb.from("imperia_park_applications")
+      .select("id, payload, status, telegram_id")
+      .eq("id", appId)
+      .eq("telegram_id", tgId)
+      .eq("status", "pending")
+      .maybeSingle();
+    if (!app) {
+      await clearDialog(tgId);
+      return send(chat, "Заявка уже обработана. Напишите /start.");
+    }
+    const prev = app.payload && typeof app.payload === "object" ? app.payload as Record<string, unknown> : {};
+    const { error } = await sb.from("imperia_park_applications")
+      .update({ payload: { ...prev, inn } })
+      .eq("id", appId)
+      .eq("status", "pending");
+    if (error) return send(chat, "Не удалось сохранить ИНН. Пришлите его ещё раз:");
+    await clearDialog(tgId);
+    return send(chat, "ИНН получил. В парк добавим после проверки, отдельно напишем.");
+  }
+
   if (dialog?.step === "exist_yandex_phone" && msg.text && !msg.text.startsWith("/")) {
     const p = await park();
     return handleYandexPhoneInput(chat, tgId, String(msg.text), true, staff, p);
