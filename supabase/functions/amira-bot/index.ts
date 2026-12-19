@@ -1329,9 +1329,12 @@ async function clearDialog(tgId: number) {
 }
 
 async function setDialog(tgId: number, step: string, payload: Record<string, unknown> = {}) {
-  await sb.from("amira_dialog").upsert({
+  // У amira_dialog нет PRIMARY KEY, только уникальный индекс. Без onConflict
+  // повторная запись шага превращается в INSERT и анкета не двигается.
+  const { error } = await sb.from("amira_dialog").upsert({
     telegram_id: tgId, step, payload, updated_at: new Date().toISOString(),
-  });
+  }, { onConflict: "telegram_id" });
+  if (error) throw error;
 }
 
 async function getDialog(tgId: number): Promise<{ step: string; payload: Record<string, unknown> } | null> {
@@ -5826,8 +5829,18 @@ async function onCallback(cq: any) {
 
   if (data === "DIC|k" || data === "DIC|c" || data === "DIC|s") {
     const dialog = await getDialog(cq.from.id);
-    if (!dialog || dialog.step !== "new_invite_code") {
-      return answer(cq.id, "Начните с /start", true);
+    const fio = String(dialog?.payload?.full_name || "").trim();
+    const fioReady = fio.split(/\s+/).filter(Boolean).length >= 2;
+    // Экран кода мог остаться, если шаг не сохранился. ФИО уже есть — продолжаем анкету.
+    const onInvite = !!dialog && (
+      dialog.step === "new_invite_code" || (dialog.step === "new_fio" && fioReady)
+    );
+    if (!onInvite) {
+      await answer(cq.id);
+      if (!dialog || dialog.step === "new_fio" || dialog.step === "path_choice") {
+        return beginNewDriver(chat, cq.from.id);
+      }
+      return send(chat, "Продолжите анкету с текущего шага.");
     }
     await answer(cq.id);
     if (data === "DIC|s") {
