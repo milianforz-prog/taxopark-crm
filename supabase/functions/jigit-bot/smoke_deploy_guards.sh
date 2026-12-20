@@ -24,6 +24,8 @@ need staff.ts 'СПб · 6%'
 need index.ts 'Санкт-Петербург · 6%'
 need index.ts 'Москва · 8%'
 need index.ts 'const MIN_DAYS = 6'
+need index.ts 'asksPriorityMinus'
+need index.ts 'Тип занятости не подтверждён'
 need index.ts '.eq("source", "bot")'
 
 if grep -aF -q '42d1e30f-0b0b-48f5-9135-ec4a825a22b4' "$ROOT/index.ts"; then

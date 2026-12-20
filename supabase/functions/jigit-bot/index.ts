@@ -2799,8 +2799,46 @@ async function sendDispatchFirstAck(row: {
   return { ok: true, reply_id: out.id };
 }
 
+const PRIORITY_MINUS_HEAD =
+  "Приоритет −15 снижает шанс получить заказ. Парк эти баллы сам не снимает: их снимает Яндекс после подтверждения занятости.\n" +
+  "Чаще всего −15 в Яндекс Про — строка «Тип занятости не подтверждён».";
+const PRIORITY_MINUS_STEPS =
+  "Что сделать:\n" +
+  "1. В кабинете бота нажмите «📄 Трудовой договор» и заполните анкету.\n" +
+  "2. После подписи работодателем ООО «АВТОСИЛА» запись о приёме появится на Госуслугах.\n" +
+  "3. В Яндекс Про подтвердите занятость выпиской СТД-СФР.\n" +
+  "Если на экране Приоритет другая строка с −15, пришлите скрин — разберём точнее.";
+const PRIORITY_MINUS_NO_CONTRACT =
+  PRIORITY_MINUS_HEAD + "\nТрудового договора в боте Джигит пока нет.\n" + PRIORITY_MINUS_STEPS;
+const PRIORITY_MINUS_ISSUED =
+  PRIORITY_MINUS_HEAD + "\nДоговор уже сформирован и ждёт подписи сотрудника.\n" + PRIORITY_MINUS_STEPS;
+const PRIORITY_MINUS_SIGNED =
+  PRIORITY_MINUS_HEAD + "\n" +
+  "Договор в боте уже подписан. В Яндекс Про подтвердите занятость выпиской СТД-СФР.\n" +
+  "Если на экране Приоритет другая строка с −15, пришлите скрин — разберём точнее.";
+
+function asksPriorityMinus(body: string): boolean {
+  const t = body.toLowerCase().replace(/ё/g, "е");
+  if (/баланс/.test(t) && !/приоритет|приаритет|priority/.test(t)) return false;
+  if (/приоритет|приаритет|priority/.test(t)) return true;
+  return /(убрать|снять|убери|уберите).{0,24}((-|−|–)\s*15|минус\s*15)/.test(t) ||
+    /((-|−|–)\s*15|минус\s*15).{0,24}(убрать|снять|что делать|почему)/.test(t);
+}
+
+async function priorityMinusReply(driverId?: string | null): Promise<string> {
+  if (!driverId) return PRIORITY_MINUS_NO_CONTRACT;
+  const { data } = await sb.from("jigit_contracts")
+    .select("status, signed_at")
+    .eq("driver_id", driverId)
+    .maybeSingle();
+  if (data?.signed_at || String(data?.status || "") === "signed") return PRIORITY_MINUS_SIGNED;
+  if (data) return PRIORITY_MINUS_ISSUED;
+  return PRIORITY_MINUS_NO_CONTRACT;
+}
+
 function dispatcherHelp(body: string, photo: boolean): string {
   const t = body.toLowerCase().replace(/ё/g, "е");
+  if (asksPriorityMinus(body)) return PRIORITY_MINUS_NO_CONTRACT;
   if (/смен/.test(t) && !/(выключ|отключ|заверш|стоп)/.test(t)) {
     return "Смена в парке Джигит: Санкт-Петербург 6%, Москва 8%. Пока она включена, оплата списывается каждый день в 23:58. Выключить смену нельзя, пока не прошло 6 списаний. После 6 дней выключить можно в любой день. Деньги, класс и тариф меняются только после подтверждения сотрудника.";
   }
@@ -2827,6 +2865,8 @@ async function sendDispatcherFollowUp(row: {
   const lang = await readLanguage(sb, targetTg);
   const text = kinds.length
     ? APPROVAL_PENDING_SAFE_REPLY
+    : asksPriorityMinus(row.body)
+    ? await priorityMinusReply(row.driver_id)
     : dispatcherHelp(row.body, !!row.photo_file_id);
   const out = await insertMessage(sb, {
     thread_key: row.thread_key,
