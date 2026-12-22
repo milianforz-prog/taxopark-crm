@@ -51,6 +51,9 @@ export const APPROVAL_CONFIRM_SHIFT_OFF_TEXT =
 export const APPROVAL_CONFIRM_PRICING_TEXT =
   "Запрос согласован. Диспетчер выполняет — сообщим результат здесь.";
 
+export const APPROVAL_CONFIRM_CASHLESS_TEXT =
+  "Запрос согласован: оплата наличными отключена. Принимаются только заказы с картой.";
+
 export const APPROVAL_CONFIRM_GENERIC_TEXT =
   "Запрос согласован. Диспетчер уже выполняет.";
 
@@ -79,6 +82,72 @@ const fmt = (iso: string) =>
     minute: "2-digit",
   }).format(new Date(iso)).replace(",", "");
 const btn = (text: string, data: string): Btn => ({ text, callback_data: data });
+
+/**
+ * Запрос про наличные / способ оплаты («отключите наличные», «только карта»).
+ * Это операция Fleet — только через ✅ сотрудника.
+ */
+export function isCashPaymentRequest(body: string): boolean {
+  const t = body.toLowerCase().replace(/ё/g, "е");
+  if (
+    /наличн|безнал|безналич|cashless|card\s*only|payment\s*method|способ\s*оплат/i
+      .test(t)
+  ) {
+    return true;
+  }
+  if (/только\s*(с\s*)?(карт|безнал)/i.test(t)) return true;
+  if (/оплат\w*.{0,40}(налич|безнал|карт)/i.test(t)) return true;
+  if (/(налич|безнал|карт)\w*.{0,40}оплат/i.test(t)) return true;
+  return false;
+}
+
+/**
+ * Разница списания / частичный возврат. Ждёт ✅ сотрудника.
+ * Ловит «Можна абират 500», «верните разницу», «можно обратно 500».
+ */
+export function isChargeDifferenceRequest(body: string): boolean {
+  const t = body.toLowerCase().replace(/ё/g, "е");
+  const diffLike = /разниц|переплат|недоплат|лишн(ее|ие|юю|их)/i.test(t);
+  const giveBackLike =
+    /верн(ите|уть|и|ул)|возврат|возвращ|обратн|абират|абрат|аберн|забер(и|ите|ать)|отдай(те)?|refund/i
+      .test(t);
+  const amountLike =
+    /\b(100|200|300|400|500|700|800|1000|1500|2000|2200|2500|3000|4000|4500)\b/
+      .test(t) ||
+    /\d{2,5}\s*(₽|р\b|руб)/i.test(t);
+  const moneyContext =
+    /деньг|баланс|смен|спис|снял|сним|тариф|эконом|комфорт|₽|руб/i.test(t);
+  if (diffLike && (amountLike || moneyContext || giveBackLike || /смен|спис|снял/i.test(t))) {
+    return true;
+  }
+  if (diffLike && t.trim().length <= 80) return true;
+  if (giveBackLike && amountLike) return true;
+  if (
+    giveBackLike && moneyContext &&
+    /можн|прош|пожалуйст|надо|нужно|верните/i.test(t)
+  ) {
+    return true;
+  }
+  if (/абират|абрат/.test(t) && (amountLike || moneyContext)) return true;
+  return false;
+}
+
+/** Признаки цены/класса/денег, кроме одного только способа оплаты. */
+export function hasNonCashPricingSignals(body: string): boolean {
+  const t = body.toLowerCase().replace(/ё/g, "е");
+  const comfortLike =
+    /комфорт|comfort|кафрот|камфорт|комфот|комфор|comfot|comfrot|komfort|к\s*\+|к\s*плюс/i
+      .test(t);
+  const economLike = /эконом|econom|економ/i.test(t);
+  const tariffLike =
+    /цен[аыуе]|тариф|класс|категори|комисси|баланс|долг|переплат|refund/i.test(t);
+  const chargeLike =
+    /списан|списал|списыва|спиш|снима(ет|ют|й|йте)|снял[аи]?|снимет|удерж|верн(ите|уть|и)|возврат/i
+      .test(t);
+  const amountLike = /\b(1500|2000|2200|2500|3000|4000)\b/.test(t);
+  return comfortLike || economLike || tariffLike || chargeLike || amountLike ||
+    isChargeDifferenceRequest(body);
+}
 
 /** Heuristic: important requests that need staff Confirm before money/ops. */
 export function classifyDriverRequest(body: string): ApprovalKind[] {
@@ -120,13 +189,17 @@ export function classifyDriverRequest(body: string): ApprovalKind[] {
       comfortLike ||
       economLike ||
       /(р\.?|руб)/i.test(t));
+  const cashLike = isCashPaymentRequest(t);
+  const chargeDiffLike = isChargeDifferenceRequest(t);
 
   if (
     comfortLike ||
     economLike ||
     tariffLike ||
     chargeLike ||
-    amountWithCharge
+    amountWithCharge ||
+    cashLike ||
+    chargeDiffLike
   ) {
     kinds.push("pricing");
   }
@@ -139,9 +212,19 @@ export function shouldDeferAgentWake(kinds: ApprovalKind[]): boolean {
   return kinds.length > 0;
 }
 
-/** After Confirm, wake Automation only when pricing/class/money still needs agent ops. */
-export function shouldWakeAgentAfterConfirm(kinds: ApprovalKind[]): boolean {
-  return kinds.includes("pricing");
+/**
+ * After Confirm, wake Automation only when pricing/class/money still needs agent ops.
+ * Запрос только про наличные бот закрывает сам на ✅ — Automation не будим.
+ */
+export function shouldWakeAgentAfterConfirm(
+  kinds: ApprovalKind[],
+  body?: string,
+): boolean {
+  if (!kinds.includes("pricing")) return false;
+  if (body && isCashPaymentRequest(body) && !hasNonCashPricingSignals(body)) {
+    return false;
+  }
+  return true;
 }
 
 /**
@@ -171,6 +254,14 @@ export function textClaimsPrematureOps(text: string): boolean {
       .test(t) ||
     /(comfort\+|комфорт\+|comfort\s*\+|комфорт\s*\+)\w*.{0,20}(постав|смен|исправ|сделал|готов)/i
       .test(t)
+  ) {
+    return true;
+  }
+  if (
+    /(отключаю|отключил|выключаю|выключил|убрал|поставил|ставлю|включи|сделал)\w*.{0,48}(наличн|безнал|только\s*(с\s*)?карт)/i
+      .test(t) ||
+    /(наличн|безнал)\w*.{0,24}(отключ|выключ|убрал|готово)/i.test(t) ||
+    /только\s*(с\s*)?карт\w*.{0,24}(постав|готов|включ|сделал)/i.test(t)
   ) {
     return true;
   }
@@ -533,6 +624,9 @@ export function driverConfirmText(kinds: ApprovalKind[], exec?: {
   shiftEnded?: boolean;
   shiftAlreadyOff?: boolean;
   shiftError?: string | null;
+  cashlessSet?: boolean;
+  cashlessError?: string | null;
+  cashRequest?: boolean;
 }): string {
   const parts: string[] = [];
   if (kinds.includes("contact")) parts.push(APPROVAL_CONFIRM_CONTACT_TEXT);
@@ -548,7 +642,16 @@ export function driverConfirmText(kinds: ApprovalKind[], exec?: {
       parts.push("Запрос на отключение смены согласован. Диспетчер выполняет.");
     }
   }
-  if (kinds.includes("pricing")) parts.push(APPROVAL_CONFIRM_PRICING_TEXT);
+  if (kinds.includes("pricing")) {
+    if (exec?.cashlessSet) parts.push(APPROVAL_CONFIRM_CASHLESS_TEXT);
+    else if (exec?.cashlessError) {
+      parts.push("Запрос согласован, но наличные не удалось отключить автоматически. Диспетчер разберётся.");
+    } else if (exec?.cashRequest) {
+      parts.push("Запрос на отключение наличных согласован. Диспетчер выполняет.");
+    } else {
+      parts.push(APPROVAL_CONFIRM_PRICING_TEXT);
+    }
+  }
   if (!parts.length) parts.push(APPROVAL_CONFIRM_GENERIC_TEXT);
   return [...new Set(parts)].join("\n\n");
 }

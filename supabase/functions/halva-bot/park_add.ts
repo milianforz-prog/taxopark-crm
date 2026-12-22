@@ -184,6 +184,61 @@ export async function resolveWorkRuleByPercent(
   return { id: best.id, name: String(best.name || ""), percent };
 }
 
+/** Высокий balance_limit = заказы только с картой, как в Интерсити 2. */
+export const CASHLESS_BALANCE_LIMIT = 100000;
+const CASHLESS_DRIVERS_SETTING_KEY = "hv_cashless_driver_ids";
+
+function parseCashlessDriverIds(raw: unknown): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
+    if (!Array.isArray(parsed)) return [];
+    return [...new Set(parsed.map((x) => String(x || "").trim()).filter(Boolean))];
+  } catch {
+    return [];
+  }
+}
+
+async function readCashlessDriverIds(sb: SupabaseClient): Promise<string[]> {
+  try {
+    const { data, error } = await sb.rpc("hv_cashless_driver_ids");
+    if (!error) return parseCashlessDriverIds(data);
+  } catch {
+    // RPC может ещё не быть установлен.
+  }
+  try {
+    const { data } = await sb.schema("private").from("settings")
+      .select("value")
+      .eq("key", CASHLESS_DRIVERS_SETTING_KEY)
+      .maybeSingle();
+    return parseCashlessDriverIds(data?.value);
+  } catch {
+    return [];
+  }
+}
+
+export async function isCashlessDriver(
+  sb: SupabaseClient,
+  driverId: string | null | undefined,
+): Promise<boolean> {
+  if (!driverId) return false;
+  const ids = await readCashlessDriverIds(sb);
+  return ids.includes(driverId);
+}
+
+export async function markCashlessDriver(
+  sb: SupabaseClient,
+  driverId: string,
+): Promise<string[]> {
+  const id = driverId.trim();
+  if (!id) throw new Error("driver id is required");
+  const { data, error } = await sb.rpc("hv_add_cashless_driver", { p_driver_id: id });
+  if (error) throw error;
+  const ids = parseCashlessDriverIds(data);
+  if (!ids.includes(id)) throw new Error("cashless driver was not saved");
+  return ids;
+}
+
 /**
  * Разрешить уход баланса до {@link SHIFT_BALANCE_FLOOR} в Fleet
  * (`account.balance_limit`), иначе списания в минус могут отвергаться.
@@ -210,6 +265,47 @@ export async function ensureShiftBalanceLimit(p: Park, driverId: string): Promis
     body,
     { "X-Idempotency-Token": idem },
   );
+}
+
+/** Включить «только карта» через высокий balance_limit. После сменного −8000 вызвать снова. */
+export async function ensureCashlessBalanceLimit(
+  p: Park,
+  driverId: string,
+  limit: number = CASHLESS_BALANCE_LIMIT,
+): Promise<void> {
+  const profile = await fleetJson(
+    p,
+    "GET",
+    `/v2/parks/contractors/driver-profile?contractor_profile_id=${encodeURIComponent(driverId)}`,
+  );
+  const account = {
+    ...(profile?.account || {}),
+    balance_limit: String(limit),
+    block_orders_on_balance_below_limit: false,
+  };
+  const body = { ...profile, account };
+  const idem = `hvcash${driverId}${crypto.randomUUID()}`
+    .replace(/[^a-zA-Z0-9]/g, "")
+    .slice(0, 32);
+  await fleetJson(
+    p,
+    "PUT",
+    `/v2/parks/contractors/driver-profile?contractor_profile_id=${encodeURIComponent(driverId)}`,
+    body,
+    { "X-Idempotency-Token": idem },
+  );
+}
+
+/** Если водитель в списке «только карта» — вернуть высокий лимит после операций смены. */
+export async function restoreCashlessBalanceLimitIfNeeded(
+  sb: SupabaseClient,
+  p: Park,
+  driverId: string | null | undefined,
+): Promise<boolean> {
+  if (!driverId) return false;
+  if (!(await isCashlessDriver(sb, driverId))) return false;
+  await ensureCashlessBalanceLimit(p, driverId);
+  return true;
 }
 
 /**

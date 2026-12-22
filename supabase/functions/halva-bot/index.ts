@@ -77,6 +77,7 @@ import {
   getApproval,
   getApprovalByMessageId,
   insertApproval,
+  isCashPaymentRequest,
   notifyApprovalConfirmedWebhook,
   shouldDeferAgentWake,
   shouldWakeAgentAfterConfirm,
@@ -167,14 +168,17 @@ import { createVpnIssuer } from "./vpn/index.ts";
 import {
   canAffordShiftCharge,
   createDriverInPark,
+  ensureCashlessBalanceLimit,
   ensureShiftBalanceLimit,
   findInFleetByLicense,
   findInParkByPhone,
   fleetLicenseError,
   isBelowShiftBalanceFloor,
   listWorkRules,
+  markCashlessDriver,
   NEW_DRIVER_PARK_PERCENT,
   parkPercentForCity,
+  restoreCashlessBalanceLimitIfNeeded,
   setDriverCarClass,
   setDriverWorkPercent,
   SHIFT_BALANCE_FLOOR,
@@ -2678,6 +2682,23 @@ async function executeApprovedShiftOff(
   }
 }
 
+/** ✅ на запрос про наличные: Fleet «только карта» и запись в список Халвы. */
+async function executeApprovedCashless(
+  p: Park,
+  driverId: string | null | undefined,
+): Promise<{ cashlessSet: boolean; cashlessError: string | null }> {
+  if (!driverId) {
+    return { cashlessSet: false, cashlessError: "нет driver_id" };
+  }
+  try {
+    await ensureCashlessBalanceLimit(p, driverId);
+    await markCashlessDriver(sb, driverId);
+    return { cashlessSet: true, cashlessError: null };
+  } catch (e) {
+    return { cashlessSet: false, cashlessError: String(e).slice(0, 160) };
+  }
+}
+
 /** First-ack не ставит answered_at. */
 async function sendStaffDecisionToDriver(opts: {
   messageId: string;
@@ -4579,19 +4600,34 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
     await answer(cq.id, "Подтверждаю…");
     const msgRow = await getMessage(sb, pending.message_id);
     const kinds = pending.kinds as ApprovalKind[];
+    const bodyForKind = msgRow?.body || pending.body_preview || "";
+    const cashRequest = isCashPaymentRequest(bodyForKind);
     let shiftExec = { shiftEnded: false, shiftAlreadyOff: false, shiftError: null as string | null };
+    let cashExec = {
+      cashlessSet: false,
+      cashlessError: null as string | null,
+      cashRequest,
+    };
     if (kinds.includes("shift_off")) {
       shiftExec = await executeApprovedShiftOff(p, pending.driver_id);
+    }
+    if (kinds.includes("pricing") && cashRequest) {
+      cashExec = { ...cashExec, ...(await executeApprovedCashless(p, pending.driver_id)) };
     }
     const decided = await decideApproval(sb, approvalId, {
       status: "confirmed",
       staffId: staff.id,
       telegramId: cq.from.id,
       note: "confirmed via staff TG",
-      executionResult: { kinds, shift: shiftExec, decided_at: new Date().toISOString() },
+      executionResult: {
+        kinds,
+        shift: shiftExec,
+        cashless: cashExec,
+        decided_at: new Date().toISOString(),
+      },
     });
     if (!decided) return answer(cq.id, "Уже обработан другим", true);
-    const driverText = driverConfirmText(kinds, shiftExec);
+    const driverText = driverConfirmText(kinds, { ...shiftExec, ...cashExec });
     try {
       await sendStaffDecisionToDriver({
         messageId: pending.message_id,
@@ -4608,7 +4644,7 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
     } catch (e) {
       console.error("approval confirm driver reply:", e);
     }
-    if (shouldWakeAgentAfterConfirm(kinds)) {
+    if (shouldWakeAgentAfterConfirm(kinds, bodyForKind)) {
       try {
         const who = await messagePartyLabel({
           driver_telegram_id: pending.driver_telegram_id,
@@ -5275,6 +5311,11 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
         `Смена Халва (${label}), день 1, staff, ${fmt(now.toISOString())}`,
         shiftChargeIdempotency(shift.id, now),
       );
+      try {
+        await restoreCashlessBalanceLimitIfNeeded(sb, p, driverId);
+      } catch (e) {
+        console.error("restore cashless after staff enable charge:", driverId, e);
+      }
     } catch (e) {
       console.error("staff enable charge:", e);
       await sb.from("shifts").update({
@@ -5304,6 +5345,11 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
     let workPctNote = `${shiftPct}%`;
     try {
       await setDriverWorkPercent(sb, p, driverId, shiftPct, { preferShift: true });
+      try {
+        await restoreCashlessBalanceLimitIfNeeded(sb, p, driverId);
+      } catch (e) {
+        console.error("restore cashless after staff enable work rule:", driverId, e);
+      }
     } catch (e) {
       console.error("staff enable work rule:", driverId, e);
       workPctNote = `${shiftPct}% (Fleet ошибка — проверьте вручную)`;
@@ -6690,6 +6736,11 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
       `Смена Халва (${label}), день 1, ${fmt(now.toISOString())}`,
       shiftChargeIdempotency(shift.id, now),
     );
+    try {
+      await restoreCashlessBalanceLimitIfNeeded(sb, p, d.id);
+    } catch (e) {
+      console.error("restore cashless after shift buy charge:", d.id, e);
+    }
   } catch (e) {
     console.error("списание смены:", e);
     await sb.from("shifts").update({ status: "failed", error: String(e).slice(0, 500) }).eq("id", shift.id);
@@ -6735,6 +6786,11 @@ async function buyShift(cq: any, p: Park, d: Driver, link: Link) {
   let workPctNote = `${shiftPct}%`;
   try {
     await setDriverWorkPercent(sb, p, d.id, shiftPct, { preferShift: true });
+    try {
+      await restoreCashlessBalanceLimitIfNeeded(sb, p, d.id);
+    } catch (e) {
+      console.error("restore cashless after shift buy work rule:", d.id, e);
+    }
   } catch (e) {
     console.error("shift on work rule:", d.id, e);
     workPctNote = `${shiftPct}% (не удалось сменить в Fleet — диспетчер)`;
@@ -7018,6 +7074,11 @@ async function processShiftBilling(
         return;
       }
     }
+    try {
+      await restoreCashlessBalanceLimitIfNeeded(sb, p, d.id);
+    } catch (e) {
+      console.error("restore cashless after shift billing:", d.id, e);
+    }
 
     const newCount = count + 1;
     const next = nextShiftBillingAt(now).toISOString();
@@ -7036,6 +7097,11 @@ async function processShiftBilling(
         await setDriverWorkPercent(
           sb, p, d.id, parkPercentForCity(d.city), { preferShift: true },
         );
+        try {
+          await restoreCashlessBalanceLimitIfNeeded(sb, p, d.id);
+        } catch (e) {
+          console.error("restore cashless after billing percent:", d.id, e);
+        }
       } catch (e) {
         console.error("shift billing restore percent:", d.id, e);
       }
