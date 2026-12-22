@@ -2819,10 +2819,12 @@ const PRIORITY_MINUS_SIGNED =
 
 function asksPriorityMinus(body: string): boolean {
   const t = body.toLowerCase().replace(/ё/g, "е");
-  if (/баланс/.test(t) && !/приоритет|приаритет|priority/.test(t)) return false;
-  if (/приоритет|приаритет|priority/.test(t)) return true;
-  return /(убрать|снять|убери|уберите).{0,24}((-|−|–)\s*15|минус\s*15)/.test(t) ||
-    /((-|−|–)\s*15|минус\s*15).{0,24}(убрать|снять|что делать|почему)/.test(t);
+  const minus15 = /(?:[-−–]|минус)\s*15(?!\d|[.,]\d)/g;
+  const priority = /приоритет|приаритет|priority/.test(t);
+  if (!priority && /баланс/.test(t)) return false;
+  return Array.from(t.matchAll(minus15)).some(({ index, 0: match }) =>
+    priority || /(?:убрать|снять|убери|уберите).{0,24}$/.test(t.slice(0, index)) ||
+    /^.{0,24}(?:убрать|снять|что делать|почему)/.test(t.slice(index + match.length)));
 }
 
 async function priorityMinusReply(driverId?: string | null): Promise<string> {
