@@ -8,7 +8,7 @@ import type { VpnCreateInput, VpnCredentials, VpnEnv, VpnIssuer } from "./types.
  * - VPN_PANEL_URL      базовый URL панели, например https://vpn.example.com
  * - VPN_PANEL_API_KEY  API-ключ / proxy-path proxy
  * - VPN_INBOUND_ID     (опционально) id профиля/inbound
- * - VPN_REMARK_PREFIX  (опционально) префикс имени клиента
+ * - HALVA_VPN_REMARK_PREFIX  (опционально) префикс имени клиента
  */
 export class HiddifyVpnIssuer implements VpnIssuer {
   readonly name = "hiddify";
@@ -33,7 +33,7 @@ export class HiddifyVpnIssuer implements VpnIssuer {
   }
 
   async createUser(input: VpnCreateInput): Promise<VpnCredentials> {
-    const remark = `${this.env.remarkPrefix || "i2"}-${input.driverId.slice(0, 8)}`;
+    const remark = `${this.env.remarkPrefix || "mb"}-${input.driverId.slice(0, 8)}`;
     const body: Record<string, unknown> = {
       name: remark,
       comment: `tg:${input.telegramId};driver:${input.driverId}`,
