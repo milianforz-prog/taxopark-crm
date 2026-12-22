@@ -217,20 +217,6 @@ async function readCashlessDriverIds(sb: SupabaseClient): Promise<string[]> {
   }
 }
 
-async function writeCashlessDriverIds(sb: SupabaseClient, ids: string[]): Promise<void> {
-  const uniq = [...new Set(ids.map((x) => String(x || "").trim()).filter(Boolean))];
-  const payload = JSON.stringify(uniq);
-  const { error: rpcError } = await sb.rpc("hv_set_cashless_driver_ids", { p_value: payload });
-  if (!rpcError) return;
-  const { error } = await sb.schema("private").from("settings").upsert({
-    key: CASHLESS_DRIVERS_SETTING_KEY,
-    value: payload,
-  });
-  if (error) {
-    throw new Error(rpcError.message || error.message || "cashless settings upsert failed");
-  }
-}
-
 export async function isCashlessDriver(
   sb: SupabaseClient,
   driverId: string | null | undefined,
@@ -244,9 +230,12 @@ export async function markCashlessDriver(
   sb: SupabaseClient,
   driverId: string,
 ): Promise<string[]> {
-  const ids = await readCashlessDriverIds(sb);
-  if (!ids.includes(driverId)) ids.push(driverId);
-  await writeCashlessDriverIds(sb, ids);
+  const id = driverId.trim();
+  if (!id) throw new Error("driver id is required");
+  const { data, error } = await sb.rpc("hv_add_cashless_driver", { p_driver_id: id });
+  if (error) throw error;
+  const ids = parseCashlessDriverIds(data);
+  if (!ids.includes(id)) throw new Error("cashless driver was not saved");
   return ids;
 }
 
