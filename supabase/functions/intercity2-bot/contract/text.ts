@@ -1,20 +1,27 @@
-import { EMPLOYER, fmtRuDate, type ContractFields } from "./employer.ts";
-
-/** Полный текст трудового договора по шаблону с подстановкой полей работника. */
-function cityDateRu(iso: string): string {
+import { EMPLOYER, fmtRuDate } from "./employer.ts";
+/** Полный текст трудового договора по шаблону с подстановкой полей работника. */ function cityDateRu(iso) {
   const months = [
-    "", "января", "февраля", "марта", "апреля", "мая", "июня",
-    "июля", "августа", "сентября", "октября", "ноября", "декабря",
+    "",
+    "января",
+    "февраля",
+    "марта",
+    "апреля",
+    "мая",
+    "июня",
+    "июля",
+    "августа",
+    "сентября",
+    "октября",
+    "ноября",
+    "декабря"
   ];
   const [y, m, d] = iso.slice(0, 10).split("-");
   return `Москва ${Number(d)} ${months[Number(m)]} ${y} г.`;
 }
-
-export function contractPlainText(f: ContractFields): string {
+export function contractPlainText(f) {
   const start = fmtRuDate(f.contract_start);
   const end = fmtRuDate(f.contract_end);
   const cityDate = cityDateRu(f.contract_start);
-
   return `ТРУДОВОЙ ДОГОВОР
 ${cityDate}
 
@@ -83,8 +90,7 @@ __________ ${EMPLOYER.director}
 ________ ${f.full_name}
 `;
 }
-
-export function contractPreviewLines(f: ContractFields): string[] {
+export function contractPreviewLines(f) {
   return [
     "ТРУДОВОЙ ДОГОВОР",
     `Работодатель: ${EMPLOYER.name}`,
@@ -98,6 +104,6 @@ export function contractPreviewLines(f: ContractFields): string[] {
     `Адрес: ${f.address}`,
     "",
     "Подпись и печать в боте не ставятся.",
-    "Статус после выдачи: выдан → подписан (диспетчер).",
+    "Статус после выдачи: выдан → подписан (диспетчер)."
   ];
 }
