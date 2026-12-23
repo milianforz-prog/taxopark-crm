@@ -1,3 +1,6 @@
+import { buildDecision, decisionCard, needsStaff, requestKind } from "./decision.ts";
+import { classifyDriverRequest, insertApproval } from "./approvals.ts";
+import { askDispatcherGrok, buildDecision, driverReply, needsStaff } from "./dispatcher.ts";
 import { factAnswer, factTopic } from "./dispatcher_facts.ts";
 import { refundDuplicateCharge } from "./refund.ts";
 import { checkPrice } from "./price_check.ts";
@@ -3139,6 +3142,73 @@ async function helpReply(chat, body, kind, lang) {
   }
   return pick("Где возник вопрос — в боте или в Яндекс Про? Напишите, что хотели сделать и что видите на экране. Если уже всё описали, повторять не нужно.", "Muammo botdami yoki Yandex Pro’dami? Qaysi bosqichda to‘xtadingiz va ekranda nima yozilgan? Shaxsiy ma’lumotlarni yubormang.", "Мушкил дар бот аст ё дар Яндекс Про? Дар кадом қадам ва дар экран чӣ навишта шудааст? Маълумоти шахсиро нафиристед.", "Маселе боттобу же Яндекс Про тиркемесиндеби? Кайсы кадамда токтодуңуз жана экранда эмне жазылган? Жеке маалыматтарды жибербеңиз.");
 }
+
+async function loadDispatchFacts(chat, body) {
+  const p = await park();
+  const link = p ? (await sb.from("imperia_telegram").select("driver_id").eq("telegram_id", chat).maybeSingle()).data : null;
+  const driverId = link?.driver_id || "";
+  const driver = driverId && p ? (await sb.from("drivers").select("car_class").eq("id", driverId).eq("park_id", p.id).maybeSingle()).data : null;
+  const shift = driverId && p ? (await sb.from("shifts").select("price,status").eq("driver_id", driverId).eq("park_id", p.id).eq("status", "active").maybeSingle()).data : null;
+  const car = driverId && p ? await driverBoundCar(p, driverId) : null;
+  const carClass = driver?.car_class || "";
+  const priceRow = carClass ? (await sb.from("imperia_shift_class_prices").select("price").eq("car_class", carClass).maybeSingle()).data : null;
+  const correctPrice = priceRow ? Number(priceRow.price) : null;
+  const shiftPrice = shift?.price == null ? null : Number(shift.price);
+  let transactions = [];
+  if (p && driverId) {
+    try {
+      const until = new Date();
+      const from = new Date(until.getTime() - 16 * 86400000);
+      const resp = await fleet(p, "/v2/parks/driver-profiles/transactions/list", {
+        query: { park: { id: p.fleet_park_id, driver_profile: { id: driverId }, transaction: { event_at: { from: from.toISOString(), to: until.toISOString() } } } },
+        limit: 200
+      });
+      transactions = Array.isArray(resp?.transactions) ? resp.transactions : [];
+    } catch (e) {
+      console.error("dispatch fleet list:", e);
+    }
+  }
+  let bonusLine = "";
+  if ("" && driverId) {
+    const { data } = await sb.from("").select("status, amount").eq("inviter_driver_id", driverId).limit(200);
+    const rows = data || [];
+    const paid = rows.filter((r)=>r.status === "paid");
+    bonusLine = "Приглашено записей: " + rows.length + ". Выплачено: " + paid.length + ".";
+  } else if (driverId) bonusLine = "Отдельной таблицы реферальных бонусов у этого парка нет.";
+  const charges = transactions.filter((t)=>Number(t.amount) < 0 && /смена|списание/i.test(String(t.description || ""))).sort((a, b)=>Date.parse(a.event_at) - Date.parse(b.event_at)).slice(-6).map((t)=>String(t.event_at).slice(0, 16) + " — " + (-Number(t.amount)) + " ₽, " + String(t.description || "списание"));
+  const cats = car?.category || [];
+  return {
+    park: p,
+    driverId,
+    carClass,
+    correctPrice,
+    shiftPrice,
+    shiftActive: !!shift,
+    transactions,
+    car,
+    carLine: car ? [car.brand, car.model, car.year].filter(Boolean).join(", ") : "",
+    classLabel: "",
+    charges,
+    bonusLine,
+    expressOn: cats.some((c)=>String(c).toLowerCase() === "express" || /express/i.test(String(c))),
+    body
+  };
+}
+async function saveDecisionPlan(approvalId, plan) {
+  if (!approvalId) return;
+  const table = "imperia_staff_approvals";
+  if (!table) return;
+  await sb.from(table).update({
+    execution_result: { protocol: "decision-v2", stage: "planned", plan }
+  }).eq("id", approvalId).eq("status", "pending").is("execution_result", null);
+}
+
+async function getApprovalByMessageIdSafe(chat, body) {
+  try {
+    const { data } = await sb.from("imperia_staff_approvals").select("id, body_preview").eq("driver_telegram_id", chat).eq("status", "pending").order("created_at", { ascending: false }).limit(1).maybeSingle();
+    return data || null;
+  } catch { return null; }
+}
 async function cloudDispatch(chat, event, body, pilot, staffOnly, handoff, canSend, record, preset) {
   const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(chat + ":" + event));
   const event_key = Array.from(new Uint8Array(hash), (v)=>v.toString(16).padStart(2, "0")).join("");
@@ -3166,79 +3236,65 @@ async function cloudDispatch(chat, event, body, pilot, staffOnly, handoff, canSe
   const eligible = enabled && !kind && !staffOnly && !preset && !!safeQuestion(body);
   const respond = async ()=>{
     let reply = "", topic = null;
-    let grokReply = false;
-    if (!pilot && !preset && factTopic(body)) {
+    let source = "template";
+    let hold = false;
+    if (!pilot && !preset) {
       try {
-        const factPark = await park();
-        const link = factPark ? (await sb.from("imperia_telegram").select("driver_id").eq("telegram_id", chat).maybeSingle()).data : null;
-        const car = link?.driver_id && factPark ? await driverBoundCar(factPark, link.driver_id) : null;
-        const fact = factPark && link?.driver_id ? await factAnswer({
-          db: sb,
-          park: factPark,
-          driverId: link.driver_id,
+        const facts = await loadDispatchFacts(chat, body);
+        const plan = buildDecision({
           body,
-          fleet,
-          car,
-          referralTable: ""
+          transactions: facts.transactions,
+          carClass: facts.carClass,
+          correctPrice: facts.correctPrice,
+          shiftPrice: facts.shiftPrice,
+          car: facts.car,
+          driverLabel: "Водитель"
+        });
+        hold = needsStaff(plan.kind) || (plan.kind === "refund" && !plan.statusOnly);
+        const local = driverReply(plan, facts, lang);
+        let history = [];
+        try {
+          const prev = await sb.from("imperia_messages").select("body,direction").eq("driver_telegram_id", chat).order("created_at", { ascending: false }).limit(6);
+          history = (prev.data || []).map((r)=>r.body).reverse();
+        } catch {}
+        const grok = enabled ? await askDispatcherGrok({
+          config: grokConfig(dispatchPark),
+          language: lang,
+          body,
+          history,
+          facts: { class: facts.carClass, price: facts.correctPrice, shift: facts.shiftPrice, charges: facts.charges, car: facts.carLine, express: facts.expressOn, bonus: facts.bonusLine }
         }) : "";
-        if (fact) {
-          reply = fact;
-          topic = 0;
-          grokReply = true;
+        reply = grok || local;
+        source = grok ? "grok" : "template";
+        topic = hold ? null : 0;
+        if (hold) {
+          const approval = await getApprovalByMessageIdSafe(chat, body);
+          if (approval?.id) await saveDecisionPlan(approval.id, plan);
         }
       } catch (e) {
-        console.error("dispatcher facts:", e);
+        console.error("dispatcher:", e);
+        source = "error";
       }
     }
-    if (enabled && !reply) {
-      if (eligible && await canSend()) {
-        const result = await askGrok(sb, dispatchPark, claim.id, chat, event, body, lang);
-        if (result) {
-          reply = result.text;
-          topic = result.topic;
-          grokReply = true;
-        }
-      }
-    } else if (!kind && !staffOnly && !preset && body.length <= 200) {
-      try {
-        const res = await fetch(Deno.env.get("SUPABASE_URL") + "/functions/v1/park-dispatch-ai", {
-          method: "POST",
-          redirect: "error",
-          signal: AbortSignal.timeout(9000),
-          headers: {
-            Authorization: "Bearer " + Deno.env.get("SUPABASE_SERVICE_ROLE_KEY"),
-            "Content-Type": "application/json"
-          },
-          body: JSON.stringify({
-            text: dispatchModelInput(body)
-          })
-        });
-        const ai = res.ok ? await res.json() : null;
-        if (ai?.status === "answer" && ai.model === "gte-small" && Number.isInteger(ai.topic) && ai.topic >= 0 && ai.topic < 8 && typeof ai.text === "string" && ai.text.trim() && ai.text.length < 500) {
-          reply = ai.text;
-          topic = ai.topic;
-        }
-      } catch  {
-        console.warn("dispatch model unavailable");
-      }
-    }
-    const resolved = topic !== null;
+    if (enabled && await driverRepliesPaused(sb)) return finish("suppressed");
+    const resolved = topic !== null && !hold;
     if (pilot && !resolved) return finish("pilot_failed");
     const ready = resolved || await handoff(claim.id);
-    const advice = !resolved && !preset && !pilot ? await helpReply(chat, body, kind, lang) : "";
     if (!await canSend()) return finish("suppressed");
-    const text = grokReply ? reply : dispatchText(reply || preset || advice + "\n\n" + (ready && lang === "ru" ? "Сообщение отправлено сотруднику." : dispatchText(ready ? "Обращение передано сотруднику. Ответ придёт в этот чат." : "Обращение записано. Уведомить сотрудника пока не удалось.")));
+    if (!reply) reply = "Напишите вопрос ещё раз. Если нужно действие сотрудника, я передам готовое решение.";
+    const text = dispatchText(reply);
     const mid = await dispatchTelegram(chat, text);
     if (!mid) {
-      if (resolved && !pilot) await handoff(claim.id);
-      return finish("unconfirmed");
+      if (!pilot) await handoff(claim.id);
+      return finish("unconfirmed", { model: "unconfirmed" });
     }
-    await finish(resolved ? "delivered" : ready ? "staff" : "pending", {
+    await finish(hold ? "staff" : "delivered", {
       topic,
-      model: resolved ? grokReply ? "grok-build-4.7" : "gte-small" : null,
+      model: hold ? "approval" : source,
       sent_id: mid
     });
     await record(text, mid, resolved);
+
     if (!pilot) {
       await logDispatch(chat, text, "out", mid, claim.id);
       await copyDispatch(chat, resolved ? "Водитель · TG " + chat + "\n" + body + "\n\nОтвет бота\n" + text : "Ответ бота · TG " + chat + "\n" + text);
@@ -3415,6 +3471,30 @@ async function dispatchCommand(msg, chat) {
       body
     });
     if (error) throw Error("dispatch inbox");
+    const kinds = classifyDriverRequest(body);
+    if (kinds.length) {
+      try {
+        const link = (await sb.from("imperia_telegram").select("driver_id").eq("telegram_id", chat).maybeSingle()).data;
+        const approval = await insertApproval(sb, {
+          message_id: id,
+          thread_key: "tg:" + chat,
+          driver_telegram_id: chat,
+          driver_id: link?.driver_id ?? null,
+          application_id: null,
+          kinds,
+          body
+        });
+        const facts = await loadDispatchFacts(chat, body);
+        const plan = buildDecision({ body, transactions: facts.transactions, carClass: facts.carClass, correctPrice: facts.correctPrice, shiftPrice: facts.shiftPrice, car: facts.car, driverLabel: "Водитель" });
+        await saveDecisionPlan(approval.id, plan);
+        for (const to of new Set(await listStaffTelegramIds(sb))) {
+          if (to === chat) continue;
+          await dispatchTelegram(to, decisionCard(plan));
+        }
+      } catch (e) {
+        console.error("imperia approval:", e);
+      }
+    }
     let notified = false;
     for (const to of new Set(await listStaffTelegramIds(sb))){
       if (to === chat) continue;
@@ -4138,12 +4218,18 @@ async function runApprovedAction(p, driverId, target, body, created) {
   if (!link || !(await driver()).data) return manualReview("Не совпадает привязка водителя к парку или Telegram.");
   if (action.type === "refund") {
     try {
+      const facts = await loadDispatchFacts(target, body);
+      const plan = buildDecision({ body, transactions: facts.transactions, carClass: facts.carClass, correctPrice: facts.correctPrice, shiftPrice: facts.shiftPrice, car: facts.car, driverLabel: "Водитель" });
+      if (!plan?.executable || plan.action !== "refund") return manualReview((plan?.reason || "Сумма возврата не подтверждена.") + " Деньги не менялись.");
       return await refundDuplicateCharge({
         park: p,
         driverId,
         body,
         fleet,
-        idem: fleetIdempotencyToken
+        idem: fleetIdempotencyToken,
+        correctPrice: facts.correctPrice,
+        shiftPrice: facts.shiftPrice,
+        expected: { amount: plan.amount, txId: plan.txId }
       });
     } catch {
       return manualReview("Не удалось проверить повторное списание. Деньги не менялись.");
@@ -4188,6 +4274,9 @@ async function runApprovedAction(p, driverId, target, body, created) {
   }
   if (action.type === "cashless") {
     return manualReview("Проверьте способ оплаты вручную. Настройки не изменены.");
+  }
+  if (action.type === "express") {
+    return manualReview("Экспресс сам не подключаю в этом шаге. Класс и цена смены не менялись.");
   }
   const cls = action.cls;
   const price = await classShiftPrice(cls);
@@ -4238,7 +4327,35 @@ async function onStaffCallback(cq, staff, alsoDriver) {
     const id = data.slice(5);
     const inbox = ()=>sb.from("imperia_dispatch_inbox");
     const { data: request } = await inbox().select("*").eq("id", id).eq("status", "pending").maybeSingle();
-    if (!request) return answer(cq.id, "Уже в работе или закрыто", true);
+    if (!request) {
+      const { data: approval } = await sb.from("imperia_staff_approvals").select("*").eq("id", id).eq("status", "pending").maybeSingle();
+      if (!approval || approval.execution_result?.protocol !== "decision-v2" || approval.execution_result?.stage !== "planned") {
+        return answer(cq.id, "Старая карточка. Автоматически деньги и настройки не меняю.", true);
+      }
+      const claim = await sb.from("imperia_staff_approvals").update({
+        execution_result: { protocol: "decision-v2", stage: "running", plan: approval.execution_result.plan }
+      }).eq("id", id).eq("status", "pending").eq("execution_result->>stage", "planned").select("id").maybeSingle();
+      if (!claim.data) return answer(cq.id, "Запрос уже в работе", true);
+      const plan = approval.execution_result.plan || {};
+      let outcome;
+      try {
+        if (plan.action === "refund" && plan.executable) {
+          const p2 = await park();
+          outcome = await runApprovedAction(p2, approval.driver_id, Number(approval.driver_telegram_id), (await sb.from("imperia_messages").select("body").eq("id", approval.message_id).maybeSingle()).data?.body || "", approval.created_at);
+        } else outcome = manualReview("Это действие сотрудник завершает вручную. Автоматически настройки не менял.");
+      } catch {
+        outcome = manualReview("Результат не подтверждён. Деньги не менялись.");
+      }
+      const mid2 = outcome.reply ? await dispatchTelegram(Number(approval.driver_telegram_id), outcome.reply) : null;
+      await sb.from("imperia_staff_approvals").update({
+        status: outcome.complete && mid2 ? "confirmed" : "pending",
+        execution_result: { protocol: "decision-v2", stage: outcome.complete && mid2 ? "done" : "review", plan, summary: outcome.summary }
+      }).eq("id", id);
+      await answer(cq.id, outcome.complete ? "Готово" : "Проверьте карточку", !outcome.complete);
+      return;
+    }
+    await answer(cq.id, "Старая карточка. Автоматически деньги и настройки не меняю.", true);
+    return;
     const target = Number(request.chat_id);
     const { data: msg } = await sb.from("imperia_messages").select("driver_id,body").eq("id", id).eq("direction", "in").eq("driver_telegram_id", target).single();
     if (!msg?.driver_id || msg.body !== request.body) return answer(cq.id, "Проверьте привязку водителя", true);

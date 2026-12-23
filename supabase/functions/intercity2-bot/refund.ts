@@ -1,53 +1,75 @@
 const MONTHS = {
-  января: 1,
-  январ: 1,
-  февраля: 2,
-  феврал: 2,
-  марта: 3,
-  апреля: 4,
-  апрел: 4,
-  мая: 5,
-  июня: 6,
-  июля: 7,
-  августа: 8,
-  август: 8,
-  сентября: 9,
-  сентябр: 9,
-  октября: 10,
-  октябр: 10,
-  ноября: 11,
-  ноябр: 11,
-  декабря: 12,
-  декабр: 12
+  января: 1, январ: 1, февраля: 2, феврал: 2, марта: 3, апреля: 4, апрел: 4, мая: 5,
+  июня: 6, июля: 7, августа: 8, август: 8, сентября: 9, сентябр: 9, октября: 10, октябр: 10,
+  ноября: 11, ноябр: 11, декабря: 12, декабр: 12
 };
+function norm(body) {
+  return String(body || "").toLowerCase().replace(/ё/g, "е").replace(/\u00a0/g, " ");
+}
 export function isRefundRequest(body) {
-  const x = String(body || "").toLowerCase().replace(/ё/g, "е");
-  const ask = /верн|возврат|возмест|кайтар|кайтарып|баргардон|qaytar|qaytarib/.test(x);
-  const charge = /спис|снял|сним|смен|деньг|два раза|2 раза|повтор/.test(x);
-  return ask && charge;
+  const x = norm(body);
+  const ask = /верн|возврат|возмест|разниц|кайтар|кайтарып|баргардон|qaytar|qaytarib|акчаны кайтар/.test(x);
+  const charge = /спис|снял|сним|смен|деньг|два раза|2 раза|дважды|повтор|разниц|акча|pul|пул|\d/.test(x);
+  return ask && charge || /верните разниц|кайтарып бери|pulni qaytar/.test(x);
+}
+export function parseAmounts(body) {
+  const x = norm(body);
+  const found = [];
+  const re = /(\d{1,3}(?:[ \u00a0]\d{3})+|\d{2,5})(?:[.,](\d{1,2}))?\s*(₽|руб(?:лей|ля|ль)?|р\b)?/g;
+  let m;
+  while ((m = re.exec(x))) {
+    const raw = m[1].replace(/[ \u00a0]/g, "");
+    const whole = Number(raw);
+    const frac = m[2] ? Number("0." + m[2]) : 0;
+    const value = Math.round((whole + frac) * 100) / 100;
+    const currency = !!m[3];
+    const before = x.slice(Math.max(0, m.index - 18), m.index);
+    const yearLike = whole >= 2010 && whole <= 2035 && !currency && !m[2];
+    const dateLike = whole <= 31 && !currency && !m[2] && /(?:^|\s)$/.test(before) && /^\s*(?:январ|феврал|март|апрел|ма[йя]|июн|июл|август|сентябр|октябр|ноябр|декабр|\.|\/)/.test(x.slice(m.index + m[0].length));
+    if (!Number.isFinite(value) || value < 50 || value > 20000 || yearLike || dateLike) continue;
+    found.push({
+      value,
+      currency,
+      index: m.index,
+      refundNear: /верн|возврат|возмест|разниц|кайтар|qaytar/.test(before),
+      chargeNear: /спис|снял|сним|удерж|сняли|почему/.test(before)
+    });
+  }
+  return found;
 }
 export function requestedAmount(body) {
-  const x = String(body || "").toLowerCase().replace(/ё/g, "е").replace(/\u00a0/g, " ");
-  const found = [];
-  const money = x.matchAll(/(\d{2,5})(?:[.,]\d{1,2})?\s*(?:₽|руб(?:лей|ля|ль)?|р\b)/g);
-  for (const m of money) found.push(Number(m[1]));
-  const asked = x.match(/(?:верн\w*|возврат\w*|возмест\w*)\D{0,28}(\d{2,5})(?:[.,]\d{1,2})?/);
-  if (asked) found.push(Number(asked[1]));
-  const uniq = [...new Set(found.filter((n)=>Number.isFinite(n) && n >= 50 && n <= 20000))];
-  return uniq.length === 1 ? uniq[0] : null;
+  const ask = refundAsk(body);
+  return ask.refundAmount;
+}
+export function refundAsk(body) {
+  const x = norm(body);
+  const amounts = parseAmounts(body);
+  const difference = /разниц|переплат|айырма|farq/.test(x);
+  const duplicate = /дважды|два раза|2 раза|повторн|кайра|qayta|эки жолу|ikki marta/.test(x);
+  const status = /уже вернул|вернули ли|мне уже вернули|кайтарылдыбы|qaytarildimi/.test(x);
+  const refundAmounts = amounts.filter((a)=>a.refundNear || a.currency && /верн|возврат|возмест/.test(x));
+  const chargeAmounts = amounts.filter((a)=>a.chargeNear);
+  let refundAmount = null;
+  if (!difference && refundAmounts.length === 1) refundAmount = refundAmounts[0].value;
+  else if (!difference && amounts.length === 1 && /верн|возврат|возмест|кайтар|qaytar/.test(x)) refundAmount = amounts[0].value;
+  const chargeAmount = chargeAmounts.length === 1 ? chargeAmounts[0].value : (amounts.length === 1 && /спис/.test(x) && refundAmount == null ? amounts[0].value : null);
+  const ambiguousAmounts = !difference && refundAmounts.length > 1;
+  return {
+    difference,
+    duplicate,
+    status,
+    refundAmount: ambiguousAmounts ? null : refundAmount,
+    chargeAmount,
+    ambiguousAmounts,
+    wantsRefund: isRefundRequest(body) || difference || status
+  };
 }
 export function requestedDay(body) {
-  const x = String(body || "").toLowerCase().replace(/ё/g, "е");
+  const x = norm(body);
   const named = x.match(/(\d{1,2})\s*(января|январ|февраля|феврал|марта|апреля|апрел|мая|июня|июля|августа|август|сентября|сентябр|октября|октябр|ноября|ноябр|декабря|декабр)/);
-  if (named) return {
-    day: Number(named[1]),
-    month: MONTHS[named[2]]
-  };
+  if (named) return { day: Number(named[1]), month: MONTHS[named[2]] };
   const dotted = x.match(/(\d{1,2})[./](\d{1,2})/);
-  if (dotted) return {
-    day: Number(dotted[1]),
-    month: Number(dotted[2])
-  };
+  if (dotted) return { day: Number(dotted[1]), month: Number(dotted[2]) };
   return null;
 }
 function msk(iso) {
@@ -55,6 +77,7 @@ function msk(iso) {
   return {
     day: d.getUTCDate(),
     month: d.getUTCMonth() + 1,
+    year: d.getUTCFullYear(),
     label: String(d.getUTCDate()).padStart(2, "0") + "." + String(d.getUTCMonth() + 1).padStart(2, "0") + " " + String(d.getUTCHours()).padStart(2, "0") + ":" + String(d.getUTCMinutes()).padStart(2, "0")
   };
 }
@@ -67,11 +90,14 @@ function isShiftDebit(t) {
 function isScheduleDebit(t) {
   return Number(t.amount) < 0 && /списание\s*№/i.test(String(t.description || ""));
 }
-function isRefundCredit(t, amount) {
-  if (Number(t.amount) !== amount) return false;
+function isRefundCredit(t) {
   const desc = String(t.description || "");
   const cat = String(t.category_name || t.category_id || "");
-  return /возврат|возмест/i.test(desc) || /бонус|partner/i.test(cat) || /перевод от партнера/i.test(desc);
+  return Number(t.amount) > 0 && (/возврат|возмест|разниц/i.test(desc) || /бонус|partner/i.test(cat) || /перевод от партнера/i.test(desc));
+}
+function sameMskDay(a, b) {
+  const x = msk(a), y = msk(b);
+  return x.day === y.day && x.month === y.month && x.year === y.year;
 }
 export function findDuplicateExtras(transactions) {
   const debits = transactions.filter((t)=>Number(t.amount) < 0 && t.id && t.event_at).sort((a, b)=>Date.parse(a.event_at) - Date.parse(b.event_at));
@@ -87,19 +113,15 @@ export function findDuplicateExtras(transactions) {
       if (gap > 15 * 60000) break;
       if (-Number(second.amount) !== amount) continue;
       if (!isScheduleDebit(second) && !isShiftDebit(second)) continue;
-      extras.push({
-        first,
-        extra: second,
-        amount,
-        at: Date.parse(second.event_at)
-      });
+      const closeMidnight = gap <= 15 * 60000;
+      if (!sameMskDay(first.event_at, second.event_at) && !closeMidnight) continue;
+      extras.push({ first, extra: second, amount, at: Date.parse(second.event_at) });
       break;
     }
   }
   return extras;
 }
-export function unreimbursedExtras(transactions) {
-  const extras = findDuplicateExtras(transactions);
+function coveredIds(transactions, extras) {
   const credits = transactions.filter((t)=>Number(t.amount) > 0 && t.event_at).sort((a, b)=>Date.parse(a.event_at) - Date.parse(b.event_at));
   const covered = new Set();
   for (const extra of extras) {
@@ -113,58 +135,135 @@ export function unreimbursedExtras(transactions) {
     for (const extra of extras) {
       const txId = String(extra.extra.id);
       if (covered.has(txId) || extra.amount !== amount || extra.at > at) continue;
-      if (!isRefundCredit(credit, amount) && !String(credit.description || "").includes(txId)) continue;
+      if (!isRefundCredit(credit) && !String(credit.description || "").includes(txId)) continue;
       if (!pick || extra.at > pick.at) pick = extra;
     }
     if (pick) covered.add(String(pick.extra.id));
   }
+  return covered;
+}
+export function unreimbursedExtras(transactions) {
+  const extras = findDuplicateExtras(transactions);
+  const covered = coveredIds(transactions, extras);
   return extras.filter((extra)=>!covered.has(String(extra.extra.id)));
 }
-export function chooseRefund(transactions, body) {
-  const amount = requestedAmount(body);
-  if (amount == null) return {
-    ok: false,
-    reason: "В запросе нет одной суммы возврата. Деньги не двигаю."
-  };
-  const open = unreimbursedExtras(transactions).filter((extra)=>extra.amount === amount);
-  const want = requestedDay(body);
-  const matched = want ? open.filter((extra)=>{
-    const a = msk(extra.first.event_at);
-    const b = msk(extra.extra.event_at);
-    return a.day === want.day && a.month === want.month || b.day === want.day && b.month === want.month;
-  }) : open;
-  if (matched.length === 1) return {
-    ok: true,
-    extra: matched[0]
-  };
-  if (matched.length === 0) return {
-    ok: false,
-    reason: "Сумма " + amount + " ₽ не совпадает с непогашенным повторным списанием."
-  };
-  return {
-    ok: false,
-    reason: "Повторных списаний на " + amount + " ₽ несколько. Нужна дата, иначе возврат не делаю."
-  };
+function shiftDebits(transactions) {
+  return transactions.filter((t)=>isShiftDebit(t) && t.id && t.event_at).sort((a, b)=>Date.parse(b.event_at) - Date.parse(a.event_at));
+}
+function alreadyRefunded(transactions, txId, amount) {
+  return transactions.some((t)=>Number(t.amount) === amount && (String(t.description || "").includes(String(txId)) || isRefundCredit(t) && String(t.description || "").includes(String(txId))));
+}
+function fail(reason, extra = {}) {
+  return { ok: false, executable: false, reason, ...extra };
+}
+export function planRefund(transactions, body, ctx = {}) {
+  const ask = refundAsk(body);
+  const price = Number(ctx.correctPrice);
+  const shiftPrice = ctx.shiftPrice == null ? null : Number(ctx.shiftPrice);
+  if (ask.status) {
+    const credits = transactions.filter((t)=>isRefundCredit(t)).sort((a, b)=>Date.parse(b.event_at) - Date.parse(a.event_at));
+    if (!credits.length) return fail("Возврата в истории Fleet не видно.", { statusOnly: true, already: false });
+    const last = credits[0];
+    return fail("Последний возврат " + money(last.amount) + " ₽, " + msk(last.event_at).label + " МСК.", { statusOnly: true, already: true, amount: Number(last.amount) });
+  }
+  if (!ask.wantsRefund && !/почему списал|почему снял/.test(norm(body))) {
+    return fail("Это не запрос на возврат.");
+  }
+  if (ask.ambiguousAmounts) return fail("В сообщении несколько сумм возврата. Деньги не двигаю.");
+  if (shiftPrice != null && Number.isFinite(price) && Math.abs(shiftPrice - price) > 0.009) {
+    return fail("Цена активной смены и цена класса не совпадают. Деньги не двигаю.");
+  }
+  const wantDay = requestedDay(body);
+  const debits = shiftDebits(transactions).filter((t)=>{
+    if (!wantDay) return true;
+    const d = msk(t.event_at);
+    return d.day === wantDay.day && d.month === wantDay.month;
+  });
+  if (ask.duplicate || /дважды|два раза|2 раза/.test(norm(body))) {
+    const open = unreimbursedExtras(transactions).filter((extra)=>{
+      if (!wantDay) return true;
+      const a = msk(extra.first.event_at), b = msk(extra.extra.event_at);
+      return a.day === wantDay.day && a.month === wantDay.month || b.day === wantDay.day && b.month === wantDay.month;
+    });
+    if (open.length !== 1) return fail(open.length ? "Повторных списаний несколько. Нужна дата." : "Непогашенного повторного списания в Fleet нет.");
+    const extra = open[0];
+    if (ask.refundAmount != null && ask.refundAmount !== extra.amount) return fail("Запрошено " + money(ask.refundAmount) + " ₽, а повторное списание " + money(extra.amount) + " ₽.");
+    if (alreadyRefunded(transactions, extra.extra.id, extra.amount)) return fail("Этот повтор уже возвращён.", { already: true });
+    return {
+      ok: true,
+      executable: true,
+      kind: "duplicate",
+      amount: extra.amount,
+      charged: extra.amount,
+      correct: 0,
+      txId: String(extra.extra.id),
+      date: msk(extra.extra.event_at).label,
+      reason: "Повторное списание той же суммы в течение 15 минут."
+    };
+  }
+  const mentioned = ask.chargeAmount;
+  const charge = (mentioned != null ? debits.find((t)=>Math.abs(-Number(t.amount) - mentioned) < 0.009) : null) || debits[0];
+  if (!charge) return fail("Списание смены в Fleet не найдено.");
+  const charged = -Number(charge.amount);
+  if (!Number.isFinite(price) || price <= 0) return fail("Правильная стоимость смены не подтверждена. Деньги не двигаю.");
+  const diff = Math.round((charged - price) * 100) / 100;
+  if (ask.difference || /почему списал/.test(norm(body)) || (ask.refundAmount != null && diff > 0 && Math.abs(ask.refundAmount - diff) < 0.009)) {
+    if (diff <= 0) return fail("Списано " + money(charged) + " ₽, правильная стоимость " + money(price) + " ₽. Разницы к возврату нет.");
+    if (ask.refundAmount != null && Math.abs(ask.refundAmount - diff) > 0.009) {
+      return fail("Запрошено " + money(ask.refundAmount) + " ₽, а разница между списанием " + money(charged) + " ₽ и ценой " + money(price) + " ₽ равна " + money(diff) + " ₽.");
+    }
+    if (ask.refundAmount != null && Math.abs(ask.refundAmount - charged) < 0.009 && Math.abs(charged - diff) > 0.009) {
+      return fail("Сумма списания не является суммой возврата.");
+    }
+    if (transactions.some((t)=>String(t.description || "").includes(String(charge.id)) && Number(t.amount) === diff)) {
+      return fail("Разница по этому списанию уже возвращена.", { already: true });
+    }
+    return {
+      ok: true,
+      executable: true,
+      kind: "difference",
+      amount: diff,
+      charged,
+      correct: price,
+      txId: String(charge.id),
+      date: msk(charge.event_at).label,
+      reason: "Списано больше подтверждённой цены класса."
+    };
+  }
+  if (ask.refundAmount != null && Math.abs(ask.refundAmount - charged) < 0.009 && diff > 0.009) {
+    return fail("В сообщении сумма списания " + money(charged) + " ₽, а не сумма возврата. Разница была бы " + money(diff) + " ₽. Деньги не двигаю.");
+  }
+  if (ask.refundAmount != null) {
+    const open = unreimbursedExtras(transactions).filter((extra)=>extra.amount === ask.refundAmount);
+    if (open.length === 1 && (diff <= 0 || Math.abs(ask.refundAmount - charged) > 0.009)) {
+      const extra = open[0];
+      return {
+        ok: true,
+        executable: true,
+        kind: "duplicate",
+        amount: extra.amount,
+        charged: extra.amount,
+        correct: 0,
+        txId: String(extra.extra.id),
+        date: msk(extra.extra.event_at).label,
+        reason: "Запрошенная сумма совпадает с непогашенным повтором."
+      };
+    }
+    return fail("Сумма " + money(ask.refundAmount) + " ₽ не совпадает ни с разницей, ни с непогашенным повтором.");
+  }
+  return fail("Сумма возврата неясна. Деньги не двигаю.");
+}
+export function chooseRefund(transactions, body, ctx) {
+  const plan = planRefund(transactions, body, ctx || {});
+  if (!plan.ok) return { ok: false, reason: plan.reason };
+  return { ok: true, extra: { amount: plan.amount, extra: { id: plan.txId, event_at: plan.date } }, plan };
 }
 async function listTransactions(fleet, park, driverId, fromIso, toIso) {
   const out = [];
   let cursor;
   for (let page = 0; page < 6; page++) {
     const payload = {
-      query: {
-        park: {
-          id: park.fleet_park_id,
-          driver_profile: {
-            id: driverId
-          },
-          transaction: {
-            event_at: {
-              from: fromIso,
-              to: toIso
-            }
-          }
-        }
-      },
+      query: { park: { id: park.fleet_park_id, driver_profile: { id: driverId }, transaction: { event_at: { from: fromIso, to: toIso } } } },
       limit: 500
     };
     if (cursor) payload.cursor = cursor;
@@ -182,61 +281,39 @@ async function listTransactions(fleet, park, driverId, fromIso, toIso) {
 }
 async function fleetBalance(fleet, park, driverId) {
   const resp = await fleet(park, "/v1/parks/driver-profiles/list", {
-    query: {
-      park: {
-        id: park.fleet_park_id,
-        driver_profile: {
-          id: [
-            driverId
-          ]
-        }
-      }
-    },
-    fields: {
-      driver_profile: [
-        "id"
-      ],
-      account: [
-        "balance"
-      ]
-    },
+    query: { park: { id: park.fleet_park_id, driver_profile: { id: [driverId] } } },
+    fields: { driver_profile: ["id"], account: ["balance"] },
     limit: 1
   });
   const item = resp?.driver_profiles?.[0];
-  const acc = (item?.accounts || [
-    item?.account || {}
-  ])[0] || {};
+  const acc = (item?.accounts || [item?.account || {}])[0] || {};
   const balance = Number(acc.balance);
   if (!item || item.driver_profile?.id !== driverId || !Number.isFinite(balance)) throw Error("balance");
   return balance;
 }
 export async function refundDuplicateCharge(opts) {
-  const { park, driverId, body, fleet, idem } = opts;
+  const { park, driverId, body, fleet, idem, correctPrice, shiftPrice, expected } = opts;
   const until = new Date();
   const from = new Date(until.getTime() - 16 * 86400000);
   const transactions = await listTransactions(fleet, park, driverId, from.toISOString(), until.toISOString());
-  const choice = chooseRefund(transactions, body);
-  if (!choice.ok) return {
-    summary: choice.reason + " Деньги не менялись.",
-    reply: "",
-    complete: false
-  };
-  const extra = choice.extra;
-  const txId = String(extra.extra.id);
-  const amount = extra.amount;
+  const plan = planRefund(transactions, body, { correctPrice, shiftPrice });
+  if (!plan.ok || !plan.executable) return { summary: (plan.reason || "Возврат не выполнен.") + " Деньги не менялись.", reply: "", complete: false, plan };
+  if (expected && (Number(expected.amount) !== plan.amount || String(expected.txId) !== String(plan.txId))) {
+    return { summary: "Перед возвратом Fleet показал другую сумму или другое списание. Деньги не менялись.", reply: "", complete: false, plan };
+  }
+  const txId = String(plan.txId);
+  const amount = plan.amount;
   const already = transactions.find((t)=>Number(t.amount) === amount && String(t.description || "").includes(txId));
   const before = await fleetBalance(fleet, park, driverId);
   if (!already) {
-    const description = "Возврат повторного списания " + amount + ", tx " + txId;
+    const description = (plan.kind === "difference" ? "Возврат разницы " : "Возврат повторного списания ") + amount + ", tx " + txId;
     await fleet(park, "/v2/parks/driver-profiles/transactions", {
       park_id: park.fleet_park_id,
       driver_profile_id: driverId,
       amount: amount.toFixed(4),
       category_id: "partner_service_manual",
       description
-    }, {
-      "X-Idempotency-Token": idem("rf" + txId)
-    });
+    }, { "X-Idempotency-Token": idem("rf" + txId.slice(0, 28)) });
   }
   let after = before;
   let posted = already;
@@ -247,18 +324,12 @@ export async function refundDuplicateCharge(opts) {
     after = await fleetBalance(fleet, park, driverId);
     if (posted && (already || Math.abs(after - before - amount) < 0.05)) break;
   }
-  if (!posted || !already && Math.abs(after - before - amount) >= 0.05) return {
-    summary: "Возврат не подтвердился в Fleet. Повторно не нажимайте, сверьте баланс.",
-    reply: "",
-    complete: false
-  };
-  const when = msk(extra.extra.event_at);
-  const reply = already ? "Повторное списание " + money(amount) + " ₽ уже было возвращено. Сейчас на балансе " + money(after) + " ₽." : "Вернули " + money(amount) + " ₽ за повторное списание " + when.label + " МСК. Сейчас на балансе " + money(after) + " ₽.";
-  return {
-    summary: reply,
-    reply,
-    complete: true,
-    refund_tx: String(posted.id || ""),
-    amount
-  };
+  if (!posted || !already && Math.abs(after - before - amount) >= 0.05) {
+    return { summary: "Возврат не подтвердился в Fleet. Повторно не нажимайте, сверьте баланс.", reply: "", complete: false };
+  }
+  const reply = already ? "Повторно не возвращал: " + money(amount) + " ₽ уже были на балансе. Сейчас на балансе " + money(after) + " ₽." : "Вернули " + money(amount) + " ₽. Списание " + plan.date + " МСК. Сейчас на балансе " + money(after) + " ₽.";
+  return { summary: reply, reply, complete: true, refund_tx: String(posted.id || ""), amount, plan };
+}
+export function refundMoney(n) {
+  return money(n);
 }

@@ -1,3 +1,4 @@
+import { decisionButtons, decisionCard, isDecisionV2 } from "./decision.ts";
 import { approvalButton, isPriceCheck, approvalIntent, approvalPreview, receipt } from "./approval_actions.ts";
 import { clipBody, loadDispatchWebhookConfig, threadExcerpt } from "./messages.ts";
 const TABLE = "finik_staff_approvals";
@@ -56,7 +57,7 @@ const btn = (text, data)=>({
   const chargeLike = /списан|списал|списыва|спиш|снима(ет|ют|й|йте)|снял[аи]?|снимет|удерж|верн(ите|уть|и)|возврат/i.test(t);
   const amountLike = /\b(1500|2000|2200|2500|3000|4000)\b/.test(t);
   const amountWithCharge = amountLike && (chargeLike || /смен/i.test(t) || comfortLike || economLike || /(р\.?|руб)/i.test(t));
-  if (comfortLike || economLike || tariffLike || chargeLike || amountWithCharge) {
+  if (comfortLike || economLike || tariffLike || chargeLike || amountWithCharge || /экспресс|express|разниц|верните|возврат/.test(t)) {
     kinds.push("pricing");
   }
   if (isPriceCheck(body)) kinds.push("pricing");
@@ -142,7 +143,7 @@ export async function decideApproval(sb, id, decision) {
     decided_at: new Date().toISOString(),
     decision_note: decision.note ?? null,
     execution_result: decision.executionResult ?? null
-  }).eq("id", id).eq("status", "pending").is("execution_result->>stage", null).select("*").maybeSingle();
+  }).eq("id", id).eq("status", "pending").select("*").maybeSingle();
   if (error) throw new Error(error.message);
   return data ? normalizeApproval(data) : null;
 }
@@ -196,8 +197,8 @@ export function staffApprovalNotifyText(who, body, kinds, meta) {
 export function staffApprovalNotifyKb(approvalId, messageId, opts) {
   const kb = [
     [
-      btn(approvalButton(opts?.requestBody ?? "", opts?.requestKinds ?? []), `SAPC|${approvalId}`),
-      btn("❌ Отклонить", `SAPR|${approvalId}`)
+      btn("📋 Открыть решение", `SAPI|${approvalId}`),
+      btn("🔴 Отклонить", `SAPR|${approvalId}`)
     ],
     [
       btn("↩️ Ответить", `MSR|${messageId}`),
@@ -280,6 +281,7 @@ export async function staffApprovalCard(sb, approvalId) {
     `создан: ${fmt(row.created_at)}`,
     row.decided_at ? `решение: ${fmt(row.decided_at)}` : "",
     "",
+    row.execution_result?.plan ? esc(decisionCard(row.execution_result.plan)) : "",
     esc(row.body_preview),
     "",
     row.execution_result?.stage ? "" : "<b>Переписка</b>"
@@ -296,15 +298,17 @@ export async function staffApprovalCard(sb, approvalId) {
       btn("🔎 Проверить списания и ответить", "SAPQ|" + row.id)
     ]);
     if (row.status === "pending" && row.execution_result.delivery === "none" && approvalIntent(row.body_preview).type === "refund") kb.push([
-      btn("✅ Подтвердить возврат", "SAPC|" + row.id)
+      btn("🟢 Вернуть сумму из решения", "SAPC|" + row.id)
     ]);
     kb.push([
       btn("Завершил вручную · закрыть", "SAPM|" + row.id)
     ]);
-  } else if (row.status === "pending" && !row.execution_result?.stage) {
+  } else if (row.status === "pending" && (!row.execution_result?.stage || row.execution_result?.stage === "planned")) {
+    const buttons = decisionButtons(row.execution_result?.plan || {});
+    if (buttons?.confirm) kb.push([btn(buttons.confirm, `SAPC|${row.id}`)]);
+    if (buttons?.change) kb.push([btn(buttons.change, `SAPN|${row.id}`)]);
     kb.push([
-      btn(approvalButton(row.body_preview, row.kinds), `SAPC|${row.id}`),
-      btn("❌ Отклонить", `SAPR|${row.id}`)
+      btn("🔴 Отклонить", `SAPR|${row.id}`)
     ]);
   }
   kb.push([
