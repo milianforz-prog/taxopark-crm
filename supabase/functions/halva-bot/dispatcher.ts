@@ -4,6 +4,89 @@ import { refundAsk } from "./refund.ts";
 const CLASS_LABEL = {
   econom: "Эконом", comfort: "Комфорт", comfort_plus: "Комфорт+", business: "Бизнес", premier: "Премьер", ultima: "Ультима", minivan: "Минивэн"
 };
+const CLASS_LABEL_I18N = {
+  econom: { ru: "Эконом", ky: "Эконом", uz: "Ekonom", tg: "Эконом" },
+  comfort: { ru: "Комфорт", ky: "Комфорт", uz: "Komfort", tg: "Комфорт" },
+  comfort_plus: { ru: "Комфорт+", ky: "Комфорт+", uz: "Komfort+", tg: "Комфорт+" },
+  business: { ru: "Бизнес", ky: "Бизнес", uz: "Biznes", tg: "Бизнес" },
+  premier: { ru: "Премьер", ky: "Премьер", uz: "Premier", tg: "Премьер" },
+  ultima: { ru: "Ультима", ky: "Ультима", uz: "Ultima", tg: "Ультима" },
+  minivan: { ru: "Минивэн", ky: "Минивэн", uz: "Miniven", tg: "Минивэн" }
+};
+function pick(lang, ru, ky, uz, tg) {
+  if (lang === "ky") return ky;
+  if (lang === "uz") return uz;
+  if (lang === "tg") return tg;
+  return ru;
+}
+function normText(body) {
+  return String(body || "").toLowerCase().replace(/ё/g, "е").replace(/[’‘ʻʼ]/g, "'");
+}
+export function detectReplyLanguage(body, saved) {
+  const s = normText(body);
+  if (/[өүң]|кантип|жатат|болбой|тушунтур|түшүндүр|акчаны|кушом|чечип|саламатсыз|эмнеге|кыргыз/.test(s)) return "ky";
+  if (/\b(qanday|qancha|yechib|yechildi|bo'lmayapti|kartani|iltimos|rahmat|assalomu|tushuntir)\b/.test(s)) return "uz";
+  if (/[ӣӯҳқҷ]|барои чӣ|чӣ тавр|пул гирифт/.test(s)) return "tg";
+  if (saved === "ky" || saved === "uz" || saved === "tg" || saved === "ru") return saved;
+  return "ru";
+}
+export function answerMatchesLanguage(text, lang) {
+  const s = String(text || "");
+  if (!s) return false;
+  if (!lang || lang === "ru") return !/[өүң]/.test(s) && !/\b(qanday|uchun|bo'ladi|yubormang)\b/i.test(s);
+  if (lang === "ky") return /[өүң]|жатат|кылыңыз|жазыңыз|чыгар|картаны|акча|суроо|текшер|саламат|жардам|кантип|кызматкер/i.test(s);
+  if (lang === "uz") return /\b(uchun|qiling|yozing|karta|pul|savol|bo'lsa|yubormang|yordam|assalomu)\b/i.test(s) || /o['‘]/.test(s);
+  if (lang === "tg") return /[ӣӯҳқҷ]|кунед|нависед|корт|пул|салом|кумак/i.test(s);
+  return true;
+}
+export function emptyDriverReply(lang) {
+  return pick(lang,
+    "Напишите, что именно не получается и что видно на экране. Номер карты и коды не присылайте. Деньги, класс и смену сам не меняю.",
+    "Эмне болбой жатканын жана экранда эмне көрүнүп турганын жазыңыз. Картанын номерин жана кодду жибербеңиз. Акчаны, классты жана сменаны өзүм өзгөртпөйм.",
+    "Nima ishlamayotganini va ekranda nima ko‘rinayotganini yozing. Karta raqami va kodni yubormang. Pul, klass va smenani o‘zim o‘zgartirmayman.",
+    "Нависед, чӣ кор намекунад ва дар экран чӣ мебинед. Рақами корт ва рамзро нафиристед. Пул, класс ва бастро худам иваз намекунам."
+  );
+}
+function classLabel(facts, lang) {
+  const code = facts.carClass || "";
+  const row = CLASS_LABEL_I18N[code];
+  if (row) return row[lang] || row.ru;
+  return facts.classLabel || CLASS_LABEL[code] || pick(lang, "не указан", "көрсөтүлгөн эмес", "ko‘rsatilmagan", "нишон дода нашудааст");
+}
+function money(value) {
+  return String(value).replace(".", ",");
+}
+function withdrawAsk(text) {
+  const x = normText(text);
+  return /вывод|вывест|выплат|снять деньг|карт[аыуе]|чеч|чыгар|акча|кушом|картан|yech|kart|pul yech|наличк/.test(x);
+}
+function followUpAsk(text) {
+  const x = normText(text);
+  return /кантип|чечем|тушунтур|түшүндүр|как |почему|qanday|tushuntir|чӣ тавр/.test(x);
+}
+function greetingAsk(text) {
+  const x = normText(text).replace(/[.!?…]+$/u, "").trim();
+  return /^(здравствуй(те)?|привет|салам|саламатсызбы|саламатсыңбы|salom|assalomu alaykum|ассалому алайкум)$/u.test(x);
+}
+function thanksAsk(text) {
+  const x = normText(text).replace(/[.!?…]+$/u, "").trim();
+  return /^(спасибо|рахмат|чоң рахмат|rahmat|katta rahmat)$/u.test(x);
+}
+function withdrawReply(lang) {
+  return pick(lang,
+    "Чтобы вывести деньги из Яндекс Про, сначала нужна карта. Откройте баланс, добавьте карту или выберите способ выплаты и нажмите вывод. Номер карты и коды в этот чат не присылайте. Если вывести не получается, попробуйте в 12-ю минуту каждого часа. Если на экране ошибка, напишите её текст. Сам деньги не вывожу.",
+    "Яндекс Продон акча чыгаруу үчүн адегенде карта керек. Балансты ачып, карта кошуңуз же төлөм ыкмасын тандаңыз, анан чыгарууну басыңыз. Картанын номерин жана кодду бул чатка жибербеңиз. Чыгара албасаңыз, ар бир сааттын 12-мүнөтүндө кайра аракет кылыңыз. Экранда ката чыкса, текстин жазыңыз. Акчаны өзүм чыгарбайм.",
+    "Yandex Pro’dan pul yechish uchun avval karta kerak. Balansni oching, karta qo‘shing yoki to‘lov usulini tanlang, keyin yechishni bosing. Karta raqami va kodni bu chatga yubormang. Pul yechilmasa, har soatning 12-daqiqasida qayta urinib ko‘ring. Ekranda xato chiqsa, matnini yozing. Pulni o‘zim yechmayman.",
+    "Барои гирифтани пул аз Яндекс Про аввал корт лозим аст. Балансро кушоед, корт илова кунед ё усули пардохтро интихоб кунед, баъд гирифтанро пахш кунед. Рақами корт ва рамзро ба ин чат нафиристед. Агар гирифта натавонед, дар дақиқаи 12-уми ҳар соат дубора кӯшиш кунед. Агар хато бошад, матнашро нависед. Пулро худам намегирам."
+  );
+}
+function chatReply(body, history, lang) {
+  const prev = (history || []).join(" ");
+  if (greetingAsk(body)) return pick(lang, "Здравствуйте! Чем помочь?", "Саламатсызбы! Кантип жардам бере алам?", "Assalomu alaykum! Qanday yordam bera olaman?", "Салом! Чӣ кумак лозим аст?");
+  if (thanksAsk(body)) return pick(lang, "Пожалуйста! Если появятся вопросы, напишите нам.", "Ар дайым жардам берүүгө даярбыз! Суроолоруңуз болсо, бизге жазыңыз.", "Arzimaydi! Savollar bo‘lsa, bizga yozing.", "Марҳамат! Агар саволе дошта бошед, ба мо нависед.");
+  if (withdrawAsk(body) || (followUpAsk(body) && withdrawAsk(prev))) return withdrawReply(lang);
+  return emptyDriverReply(lang);
+}
 export function depersonalize(text) {
   return String(text || "")
     .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, "[почта]")
@@ -30,45 +113,74 @@ function depersonalizeFacts(facts) {
     bonus: depersonalize(String(src.bonus || ""))
   };
 }
-export function driverReply(plan, facts, lang) {
-  const cls = facts.classLabel || CLASS_LABEL[facts.carClass] || "не указан";
-  const price = facts.correctPrice != null ? String(facts.correctPrice).replace(".", ",") : "";
+export function driverReply(plan, facts, lang, body, history) {
+  const language = lang === "ky" || lang === "uz" || lang === "tg" ? lang : "ru";
+  const cls = classLabel(facts, language);
+  const price = facts.correctPrice != null ? money(facts.correctPrice) : "";
   const lines = [];
   if (plan.kind === "refund_status") {
-    lines.push(plan.already ? plan.reason : "В истории Fleet возврата пока не видно.");
-    lines.push("Новый возврат без подтверждения сотрудника не делаю.");
+    lines.push(plan.already ? plan.reason : pick(language, "В истории Fleet возврата пока не видно.", "Fleet тарыхында кайтаруу азырынча көрүнбөйт.", "Fleet tarixida qaytarish hozircha ko‘rinmayapti.", "Дар таърихи Fleet баргардонидан ҳоло дида намешавад."));
+    lines.push(pick(language, "Новый возврат без подтверждения сотрудника не делаю.", "Кызматкер ырастамайынча жаңы кайтаруу жасабайм.", "Xodim tasdiqlamaguncha yangi qaytarish qilmayman.", "Бе тасдиқи корманд баргардонии нав намекунам."));
   } else if (plan.kind === "refund") {
-    lines.push("Посмотрел списания в Fleet. Сейчас класс «" + cls + "»" + (price ? ", смена " + price + " ₽ в день." : "."));
-    if (plan.charged != null && plan.correct != null) lines.push("Смена списывалась по " + String(plan.charged).replace(".", ",") + " ₽, по классу должно быть " + String(plan.correct).replace(".", ",") + " ₽.");
-    if (plan.executable) lines.push("К возврату " + String(plan.amount).replace(".", ",") + " ₽. Сам деньги не двигаю: сначала решение сотрудника.");
-    else lines.push(plan.reason || "Сумма возврата неясна. Деньги не двигаю.");
+    lines.push(pick(language,
+      "Посмотрел списания в Fleet. Сейчас класс «" + cls + "»" + (price ? ", смена " + price + " ₽ в день." : "."),
+      "Fleetтеги кармоолорду карадым. Азыр класс «" + cls + "»" + (price ? ", смена күнүнө " + price + " ₽." : "."),
+      "Fleetdagi yechimlarni ko‘rdim. Hozir klass «" + cls + "»" + (price ? ", smena kuniga " + price + " ₽." : "."),
+      "Пардохтҳои Fleet-ро дидам. Ҳоло класс «" + cls + "»" + (price ? ", баст дар як рӯз " + price + " ₽." : ".")
+    ));
+    if (plan.charged != null && plan.correct != null) lines.push(pick(language,
+      "Смена списывалась по " + money(plan.charged) + " ₽, по классу должно быть " + money(plan.correct) + " ₽.",
+      "Смена " + money(plan.charged) + " ₽ден кармалган, класс боюнча " + money(plan.correct) + " ₽ болушу керек.",
+      "Smena " + money(plan.charged) + " ₽ dan yechildi, klass bo‘yicha " + money(plan.correct) + " ₽ bo‘lishi kerak.",
+      "Баст " + money(plan.charged) + " ₽ гирифта шудааст, аз рӯи класс бояд " + money(plan.correct) + " ₽ бошад."
+    ));
+    if (plan.executable) lines.push(pick(language,
+      "К возврату " + money(plan.amount) + " ₽. Сам деньги не двигаю: сначала решение сотрудника.",
+      "Кайтарууга " + money(plan.amount) + " ₽. Акчаны өзүм жылдырбайм: адегенде кызматкер чечет.",
+      "Qaytarishga " + money(plan.amount) + " ₽. Pulni o‘zim o‘tkazmayman: avval xodim qaror qiladi.",
+      "Барои баргардонидан " + money(plan.amount) + " ₽. Пулро худам намегузаронам: аввал корманд қарор мекунад."
+    ));
+    else lines.push(plan.reason || pick(language, "Сумма возврата неясна. Деньги не двигаю.", "Кайтаруу суммасы так эмес. Акчаны жылдырбайм.", "Qaytarish summasi aniq emas. Pulni o‘tkazmayman.", "Маблағи баргардонидан норавшан аст. Пулро намегузаронам."));
   } else if (plan.kind === "class") {
-    lines.push("Сейчас в парке класс «" + cls + "»" + (price ? ", смена " + price + " ₽." : "."));
-    if (facts.carLine) lines.push("Машина: " + facts.carLine + ".");
-    lines.push(plan.executable ? "Могу передать сотруднику решение поставить «" + plan.targetLabel + "». Сам класс не меняю." : "Напишите, какой класс нужен.");
+    lines.push(pick(language,
+      "Сейчас в парке класс «" + cls + "»" + (price ? ", смена " + price + " ₽." : "."),
+      "Азыр паркта класс «" + cls + "»" + (price ? ", смена " + price + " ₽." : "."),
+      "Hozir parkda klass «" + cls + "»" + (price ? ", smena " + price + " ₽." : "."),
+      "Ҳоло дар парк класс «" + cls + "»" + (price ? ", баст " + price + " ₽." : ".")
+    ));
+    if (facts.carLine) lines.push(pick(language, "Машина: " + facts.carLine + ".", "Машина: " + facts.carLine + ".", "Mashina: " + facts.carLine + ".", "Мошин: " + facts.carLine + "."));
+    lines.push(plan.executable
+      ? pick(language, "Могу передать сотруднику решение поставить «" + plan.targetLabel + "». Сам класс не меняю.", "Кызматкерге «" + plan.targetLabel + "» коюу чечимин өткөрө алам. Классты өзүм өзгөртпөйм.", "Xodimga «" + plan.targetLabel + "» qo‘yish qarorini bera olaman. Klassni o‘zim o‘zgartirmayman.", "Ба корманд қарори гузоштани «" + plan.targetLabel + "»-ро дода метавонам. Классро худам иваз намекунам.")
+      : pick(language, "Напишите, какой класс нужен.", "Кайсы класс керек экенин жазыңыз.", "Qaysi klass kerakligini yozing.", "Кадом класс лозим аст, нависед."));
   } else if (plan.kind === "express") {
-    lines.push(facts.expressOn ? "Экспресс на машине уже есть." : "Экспресс на этой машине сейчас не включён.");
-    lines.push("Подключение только после подтверждения сотрудника. Класс и цена смены от этого не меняются.");
+    lines.push(facts.expressOn
+      ? pick(language, "Экспресс на машине уже есть.", "Машинада Экспресс мурунтан бар.", "Mashinada Ekspress allaqachon bor.", "Дар мошин Экспресс аллакай ҳаст.")
+      : pick(language, "Экспресс на этой машине сейчас не включён.", "Бул машинада Экспресс азыр күйгүзүлгөн эмес.", "Bu mashinada Ekspress hozir yoqilmagan.", "Дар ин мошин Экспресс ҳоло фурӯзон нест."));
+    lines.push(pick(language, "Подключение только после подтверждения сотрудника. Класс и цена смены от этого не меняются.", "Туташтыруу кызматкер ырастагандан кийин гана болот. Класс жана смена баасы өзгөрбөйт.", "Ulash faqat xodim tasdiqlagandan keyin bo‘ladi. Klass va smena narxi o‘zgarmaydi.", "Пайваст танҳо пас аз тасдиқи корманд мешавад. Класс ва нархи баст иваз намешаванд."));
   } else if (plan.kind === "shift_off") {
-    lines.push(facts.shiftActive ? "Смена сейчас активна." : "Активной смены сейчас нет.");
-    lines.push("Отключить смену может сотрудник после подтверждения. Само сообщение смену не выключает.");
+    lines.push(facts.shiftActive
+      ? pick(language, "Смена сейчас активна.", "Смена азыр активдүү.", "Smena hozir faol.", "Баст ҳоло фаъол аст.")
+      : pick(language, "Активной смены сейчас нет.", "Азыр активдүү смена жок.", "Hozir faol smena yo‘q.", "Ҳоло басти фаъол нест."));
+    lines.push(pick(language, "Отключить смену может сотрудник после подтверждения. Само сообщение смену не выключает.", "Сменаны кызматкер ырастагандан кийин өчүрө алат. Билдирүү өзү сменаны өчүрбөйт.", "Smenani xodim tasdiqdan keyin o‘chira oladi. Xabarning o‘zi smenani o‘chirmaydi.", "Бастро корманд пас аз тасдиқ хомӯш карда метавонад. Худи паём бастро хомӯш намекунад."));
   } else if (plan.kind === "cashless") {
-    lines.push("Способ оплаты сам не меняю. Запрос уйдёт сотруднику.");
+    lines.push(pick(language, "Способ оплаты сам не меняю. Запрос уйдёт сотруднику.", "Төлөм ыкмасын өзүм өзгөртпөйм. Сурам кызматкерге кетет.", "To‘lov usulini o‘zim o‘zgartirmayman. So‘rov xodimga ketadi.", "Усули пардохтро худам иваз намекунам. Дархост ба корманд меравад."));
   } else if (plan.kind === "info") {
-    lines.push("Сейчас класс «" + cls + "»" + (price ? ", смена " + price + " ₽ в день." : "."));
+    lines.push(pick(language,
+      "Сейчас класс «" + cls + "»" + (price ? ", смена " + price + " ₽ в день." : "."),
+      "Азыр класс «" + cls + "»" + (price ? ", смена күнүнө " + price + " ₽." : "."),
+      "Hozir klass «" + cls + "»" + (price ? ", smena kuniga " + price + " ₽." : "."),
+      "Ҳоло класс «" + cls + "»" + (price ? ", баст дар як рӯз " + price + " ₽." : ".")
+    ));
     if (facts.charges?.length) {
       const last = facts.charges[facts.charges.length - 1];
-      lines.push("Последнее списание смены: " + last + ".");
+      lines.push(pick(language, "Последнее списание смены: " + last + ".", "Сменанын акыркы кармоосу: " + last + ".", "Smenaning oxirgi yechilishi: " + last + ".", "Охирин пардохти баст: " + last + "."));
     }
     if (facts.bonusLine) lines.push(facts.bonusLine);
-    lines.push("Деньги и класс без решения сотрудника не меняю.");
+    lines.push(pick(language, "Деньги и класс без решения сотрудника не меняю.", "Акчаны жана классты кызматкердин чечимисиз өзгөртпөйм.", "Pul va klassni xodim qarorisiz o‘zgartirmayman.", "Пул ва классро бе қарори корманд иваз намекунам."));
   } else {
-    lines.push("Напишите вопрос одним сообщением. Если речь о списании, тарифе или смене, сверю Fleet и передам решение сотруднику. Сам деньги не двигаю.");
+    return chatReply(body || facts.body || "", history, language);
   }
-  const text = lines.join("\n");
-  if (lang === "ky") return text;
-  if (lang === "uz") return text;
-  return text;
+  return lines.join("\n");
 }
 export function grokSafeAnswer(text) {
   const s = String(text || "").trim();

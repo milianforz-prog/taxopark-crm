@@ -1,4 +1,4 @@
-import { askDispatcherGrok, buildDecision, driverReply, needsStaff, photoBurstSkip } from "./dispatcher.ts";
+import { answerMatchesLanguage, askDispatcherGrok, buildDecision, detectReplyLanguage, driverReply, emptyDriverReply, needsStaff, photoBurstSkip } from "./dispatcher.ts";
 import { factAnswer, factTopic } from "./dispatcher_facts.ts";
 import { refundDuplicateCharge } from "./refund.ts";
 import { checkPrice } from "./price_check.ts";
@@ -3759,7 +3759,7 @@ async function cloudDispatch(chat, event, body, pilot, staffOnly, handoff, canSe
     }).eq("id", claim.id);
     if (error) console.error("dispatch audit failed");
   };
-  const lang = currentLanguage() ?? "ru";
+  const lang = detectReplyLanguage(body, currentLanguage() ?? "ru");
   const enabled = !pilot && !!grokConfig(dispatchPark);
   const kind = pilot || preset ? "" : helpTopic(body);
   const eligible = enabled && !kind && !staffOnly && !preset && !!safeQuestion(body);
@@ -3780,7 +3780,6 @@ async function cloudDispatch(chat, event, body, pilot, staffOnly, handoff, canSe
           driverLabel: "Водитель"
         });
         hold = needsStaff(plan.kind) || (plan.kind === "refund" && !plan.statusOnly);
-        const local = driverReply(plan, facts, lang);
         if (/^📷/.test(String(body || ""))) {
           try {
             const prevPhotos = await sb.from("hv_messages").select("id, body").eq("driver_telegram_id", chat).eq("direction", "in").order("created_at", { ascending: false }).limit(8);
@@ -3794,7 +3793,8 @@ async function cloudDispatch(chat, event, body, pilot, staffOnly, handoff, canSe
           const prev = await sb.from("hv_messages").select("body,direction").eq("driver_telegram_id", chat).order("created_at", { ascending: false }).limit(6);
           history = (prev.data || []).map((r)=>r.body).reverse();
         } catch {}
-        const grok = enabled ? await askDispatcherGrok({
+        const local = driverReply(plan, facts, lang, body, history);
+        const grokRaw = enabled ? await askDispatcherGrok({
           config: grokConfig(dispatchPark),
           language: lang,
           body,
@@ -3803,6 +3803,7 @@ async function cloudDispatch(chat, event, body, pilot, staffOnly, handoff, canSe
           sb,
           requestId: claim.id
         }) : "";
+        const grok = grokRaw && answerMatchesLanguage(grokRaw, lang) ? grokRaw : "";
         reply = grok || local;
         source = grok ? "grok" : "template";
         topic = hold ? null : 0;
@@ -3820,8 +3821,8 @@ async function cloudDispatch(chat, event, body, pilot, staffOnly, handoff, canSe
     if (pilot && !resolved) return finish("pilot_failed");
     const ready = resolved || await handoff(claim.id);
     if (!await canSend()) return finish("suppressed");
-    if (!reply) reply = "Напишите вопрос ещё раз. Если нужно действие сотрудника, я передам готовое решение.";
-    const text = dispatchText(reply);
+    if (!reply) reply = emptyDriverReply(lang);
+    const text = withLanguage(lang, ()=>dispatchText(reply));
     const mid = await dispatchTelegram(chat, text);
     if (!mid) {
       if (!pilot) await handoff(claim.id);
