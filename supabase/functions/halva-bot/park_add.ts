@@ -627,6 +627,7 @@ export type CreateDriverInput = {
   /** НДС для УСН/УСНП: true/false */
   valueAddedTax?: boolean;
   inn?: string;
+  email?: string;
   /** Город регистрации: spb / msk / other */
   city?: "spb" | "msk" | "other";
   /** % условий работы; новые водители по умолчанию 3% */
@@ -677,6 +678,13 @@ export async function createDriverInPark(
   } else if (input.employmentType === "individual_entrepreneur") {
     if (!input.taxSystem) throw new Error("Укажите систему налогообложения ИП");
     if (!input.idDocAddress?.trim()) throw new Error("Для ИП нужен адрес регистрации");
+    const innDigits = String(input.inn || "").replace(/\D/g, "");
+    if (innDigits.length !== 10 && innDigits.length !== 12) {
+      throw new Error("Для ИП нужен ИНН: Fleet не создаёт профиль без tax_identification_number.");
+    }
+    if (!String(input.email || "").includes("@")) {
+      throw new Error("Для ИП нужен email: Fleet не создаёт профиль без contact_info.email.");
+    }
     employment = { type: "individual_entrepreneur", tax_system: input.taxSystem };
   } else {
     employment = { type: "park_employee" };
@@ -690,7 +698,11 @@ export async function createDriverInPark(
       first_name: fio.first_name,
       ...(fio.middle_name ? { middle_name: fio.middle_name } : {}),
     },
-    contact_info: { phone, address },
+    contact_info: {
+      phone,
+      address,
+      ...(input.email?.trim() ? { email: input.email.trim() } : {}),
+    },
     driver_license: {
       country,
       number: input.licenseNumber.replace(/\s/g, ""),
@@ -711,7 +723,11 @@ export async function createDriverInPark(
     (input.taxSystem === "USN" || input.taxSystem === "USNP") &&
     typeof input.valueAddedTax === "boolean"
   ) {
-    person.value_added_tax = input.valueAddedTax;
+    // Fleet принимает строку со ставкой. Из ответа «да» нельзя выбрать 5, 7 или 22%.
+    if (input.valueAddedTax) {
+      throw new Error("Для ИП с НДС нужно уточнить ставку: 5%, 7% или 22%.");
+    }
+    person.value_added_tax = "0";
   }
 
   const body = {
