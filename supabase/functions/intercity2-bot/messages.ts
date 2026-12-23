@@ -579,3 +579,20 @@ export async function inboxItemWithWho(sb, row) {
     has_photo: !!row.telegram_file_id
   };
 }
+
+/** Пауза ответов водителю Интерсити 2. Пока ключа нет — ответы включены. */
+export async function driverRepliesPaused(sb) {
+  const env = Deno.env.get("I2_DRIVER_REPLIES")?.trim().toLowerCase() || Deno.env.get("INTERCITY2_DRIVER_REPLIES")?.trim().toLowerCase();
+  if (env) return env === "off" || env === "0" || env === "false";
+  let setting = "";
+  try {
+    const { data, error } = await sb.rpc("i2_driver_replies_setting");
+    if (!error && data != null) setting = String(data).trim().toLowerCase();
+  } catch {
+    setting = "";
+  }
+  if (!setting) {
+    setting = (await readPrivateSetting(sb, "intercity2_driver_replies") || await readPrivateSetting(sb, "i2_driver_replies") || "").toLowerCase();
+  }
+  return setting === "off" || setting === "0" || setting === "false";
+}

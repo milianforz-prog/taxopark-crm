@@ -47,7 +47,7 @@ const btn = (text, data)=>({
  */ export function isChargeDifferenceRequest(body) {
   const t = body.toLowerCase().replace(/ё/g, "е");
   const diffLike = /разниц|переплат|недоплат|лишн(ее|ие|юю|их)/i.test(t);
-  const giveBackLike = /верн(ите|уть|и|ул)|возврат|возвращ|обратн|абират|абрат|аберн|забер(и|ите|ать)|отдай(те)?|refund/i.test(t);
+  const giveBackLike = /верн(ите|уть|и|ул)|возврат|возвращ|обратн|абират|абрат|аберн|забер(и|ите|ать)|отдай(те)?|refund|кайтар|qaytar|qaytaring/i.test(t);
   const amountLike = /\b(100|200|300|400|500|700|800|1000|1500|2000|2200|2500|3000|4000|4500)\b/.test(t) || /\d{2,5}\s*(₽|р\b|руб)/i.test(t);
   const moneyContext = /деньг|баланс|смен|спис|снял|сним|тариф|эконом|комфорт|₽|руб/i.test(t);
   if (diffLike && (amountLike || moneyContext || giveBackLike || /смен|спис|снял/i.test(t))) {
@@ -66,7 +66,7 @@ const btn = (text, data)=>({
   const comfortLike = /комфорт|comfort|кафрот|камфорт|комфот|комфор|comfot|comfrot|komfort|к\s*\+|к\s*плюс/i.test(t);
   const economLike = /эконом|econom|економ/i.test(t);
   const tariffLike = /цен[аыуе]|тариф|класс|категори|комисси|баланс|долг|переплат|refund/i.test(t);
-  const chargeLike = /списан|спиш|снима(ет|ют|й|йте)|снял[аи]?|снимет|удерж|верн(ите|уть|и)|возврат/i.test(t);
+  const chargeLike = /списан|спиш|снима(ет|ют|й|йте)|снял[аи]?|снимет|удерж|верн(ите|уть|и)|возврат|кайтар|qaytar|yechildi|чегерил/i.test(t);
   const amountLike = /\b(1500|2000|2200|2500|3000|4000)\b/.test(t);
   return comfortLike || economLike || tariffLike || chargeLike || amountLike || isChargeDifferenceRequest(body);
 }
@@ -90,14 +90,14 @@ const btn = (text, data)=>({
   const comfortLike = /комфорт|comfort|кафрот|камфорт|комфот|комфор|comfot|comfrot|komfort|к\s*\+|к\s*плюс/i.test(t);
   const economLike = /эконом|econom|економ/i.test(t);
   const tariffLike = /цен[аыуе]|тариф|класс|категори|комисси|баланс|долг|переплат|refund/i.test(t);
-  const chargeLike = /списан|спиш|снима(ет|ют|й|йте)|снял[аи]?|снимет|удерж|верн(ите|уть|и)|возврат/i.test(t);
+  const chargeLike = /списан|спиш|снима(ет|ют|й|йте)|снял[аи]?|снимет|удерж|верн(ите|уть|и)|возврат|кайтар|qaytar|yechildi|чегерил/i.test(t);
   const amountLike = /\b(1500|2000|2200|2500|3000|4000)\b/.test(t);
   const amountWithCharge = amountLike && (chargeLike || /смен/i.test(t) || comfortLike || economLike || /(р\.?|руб)/i.test(t));
   // TP-136: cash / payment method («отключите наличные», «только карта»).
   const cashLike = isCashPaymentRequest(t);
   // Charge difference / «абират 500» — money, staff Confirm required.
   const chargeDiffLike = isChargeDifferenceRequest(t);
-  if (comfortLike || economLike || tariffLike || chargeLike || amountWithCharge || cashLike || chargeDiffLike || /экспресс|express|верните|возврат/.test(t)) {
+  if (comfortLike || economLike || tariffLike || chargeLike || amountWithCharge || cashLike || chargeDiffLike || /экспресс|express|верните|возврат|кайтар|qaytar|qaytaring/.test(t)) {
     kinds.push("pricing");
   }
   if (isPriceCheck(body)) kinds.push("pricing");

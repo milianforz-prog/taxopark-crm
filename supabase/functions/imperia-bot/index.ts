@@ -1,6 +1,6 @@
 import { buildDecision, decisionCard, needsStaff, requestKind } from "./decision.ts";
-import { classifyDriverRequest, insertApproval } from "./approvals.ts";
-import { askDispatcherGrok, buildDecision, driverReply, needsStaff } from "./dispatcher.ts";
+import { classifyDriverRequest, getApproval, getApprovalByMessageId, insertApproval } from "./approvals.ts";
+import { askDispatcherGrok, driverReply, photoBurstSkip } from "./dispatcher.ts";
 import { factAnswer, factTopic } from "./dispatcher_facts.ts";
 import { refundDuplicateCharge } from "./refund.ts";
 import { checkPrice } from "./price_check.ts";
@@ -8,6 +8,18 @@ import { isPriceCheck } from "./approval_actions.ts";
 import { askGrok, config as grokConfig } from "./bridge.ts";
 import { safeQuestion } from "./protocol.ts";
 import { approvalIntent, approvalPreview, receipt } from "./approval_actions.ts";
+async function driverRepliesPaused(sb) {
+  const env = Deno.env.get("IMPERIA_DRIVER_REPLIES")?.trim().toLowerCase();
+  if (env) return env === "off" || env === "0" || env === "false";
+  try {
+    const { data, error } = await sb.rpc("imperia_driver_replies_setting");
+    if (!error && data != null) {
+      const setting = String(data).trim().toLowerCase();
+      return setting === "off" || setting === "0" || setting === "false";
+    }
+  } catch {}
+  return false;
+}
 // Telegram-бот парка «Империя».
 // Клон intercity2-bot: заявка, кабинет, смена, авто, трудовой договор ООО «БЕКЕТ».
 // Таблицы и RPC — imperia_*. Бот «Интерсити 2» этим кодом не вызывается.
@@ -19,7 +31,7 @@ import { BTN_LANGUAGE, isLanguage, currentLanguage, languageButton, languageKeyb
 import { addStaffMember, buildShiftReport, BTN_ADMIN, BTN_DRIVER, BTN_STAFF_HOME, BTN_STAFF_TEAM, CAR_CLASS_LABEL, CAR_CLASSES, CITY_LABEL, EMP_LABEL, listStaffTelegramIds, loadStaff, PARK_PERCENTS, parseWorkRulePercent, removeStaffMember, SB_ROW_PAGE, setClassPrice, staffAppCard, staffAppsPage, staffBotRegsPage, staffBulkDriversPage, staffDriverCard, staffDriverCarClassConfirm, staffDriverCarClassPicker, staffDriverEnableShiftCity, staffDriverEnableShiftConfirm, staffDriverEndShiftConfirm, staffDriverThreadPage, staffDriverWorkRuleConfirm, staffEndShiftByDriver, STAFF_WORK_RULE_PERCENTS, staffDriverSearch, staffDriversPage, staffEndShift, staffHome, staffKeyboard, staffPricesPage, staffReferralPage, staffReportPeriodPage, staffReportsHome, staffSection, staffOnShiftPage, staffTgDriversHome, staffContractsPage, markContractSignedWithFile, contractInfo, staffTariffDriversPage, staffTariffsHome, staffTeamPage, staffVpnPage, staffWorkingPage, isFleetOnline, summarizeOnline } from "./staff.ts";
 import { buildReportXlsx, REPORT_KIND_LABEL, REPORT_PERIOD_LABEL } from "./reports_xlsx.ts";
 import { createVpnIssuer } from "./vpn/index.ts";
-import { canAffordShiftCharge, createDriverInPark, ensureShiftBalanceLimit, findInParkByPhone, isBelowShiftBalanceFloor, listWorkRules, NEW_DRIVER_PARK_PERCENT, parkPercentForCity, resolveWorkRuleByPercent, setDriverCarClass, setDriverWorkPercent, SHIFT_BALANCE_FLOOR, SHIFT_OFF_PARK_PERCENT, SHIFT_ON_PARK_PERCENT, toFleetPhone, normalizePersonInn, normalizeFleetAddress } from "./park_add.ts";
+import { canAffordShiftCharge, createDriverInPark, ensureShiftBalanceLimit, findInParkByPhone, isBelowShiftBalanceFloor, listWorkRules, NEW_DRIVER_PARK_PERCENT, parkPercentForCity, resolveWorkRuleByPercent, setDriverCarClass, enableExpressCategory, setDriverWorkPercent, SHIFT_BALANCE_FLOOR, SHIFT_OFF_PARK_PERCENT, SHIFT_ON_PARK_PERCENT, toFleetPhone, normalizePersonInn, normalizeFleetAddress } from "./park_add.ts";
 import { issueOtp, smsAuthDisabled, smsConfigured, verifyOtp } from "./sms_otp.ts";
 import { catalogMeta, classForYear, formatCatalogClass, listCatalogBrands, listModelsForBrand, normalizeCarToken, resolveClassFromCar, seedCarCatalog } from "./car_catalog.ts";
 import { CAR_COLORS, createCarInFleet, FUEL_TYPES, fuelLabel, isValidSts, isValidVin, normalizePlate, normalizeSts, normalizeVin, parseCarYear, TRANSMISSIONS, transmissionLabel } from "./car_create.ts";
@@ -3203,9 +3215,17 @@ async function saveDecisionPlan(approvalId, plan) {
   }).eq("id", approvalId).eq("status", "pending").is("execution_result", null);
 }
 
-async function getApprovalByMessageIdSafe(chat, body) {
+async function getApprovalByMessageIdSafe(chat, event) {
   try {
-    const { data } = await sb.from("imperia_staff_approvals").select("id, body_preview").eq("driver_telegram_id", chat).eq("status", "pending").order("created_at", { ascending: false }).limit(1).maybeSingle();
+    const tgId = Number(event);
+    let messageId = "";
+    if (Number.isSafeInteger(tgId) && tgId > 0) {
+      const found = await sb.from("imperia_messages").select("id").eq("driver_telegram_id", chat).eq("driver_tg_message_id", tgId).eq("direction", "in").order("created_at", { ascending: false }).limit(1).maybeSingle();
+      messageId = found.data?.id ? String(found.data.id) : "";
+    }
+    if (!messageId && event) messageId = String(event);
+    if (!messageId) return null;
+    const { data } = await sb.from("imperia_staff_approvals").select("id, body_preview, message_id").eq("message_id", messageId).eq("status", "pending").maybeSingle();
     return data || null;
   } catch { return null; }
 }
@@ -3252,6 +3272,14 @@ async function cloudDispatch(chat, event, body, pilot, staffOnly, handoff, canSe
         });
         hold = needsStaff(plan.kind) || (plan.kind === "refund" && !plan.statusOnly);
         const local = driverReply(plan, facts, lang);
+        if (/^📷/.test(String(body || ""))) {
+          try {
+            const prevPhotos = await sb.from("imperia_messages").select("id, body").eq("driver_telegram_id", chat).eq("direction", "in").order("created_at", { ascending: false }).limit(8);
+            const rows = prevPhotos.data || [];
+            const previousBodies = rows.slice(1).map((r)=>r.body);
+            if (photoBurstSkip(previousBodies, body)) return finish("photo_burst");
+          } catch {}
+        }
         let history = [];
         try {
           const prev = await sb.from("imperia_messages").select("body,direction").eq("driver_telegram_id", chat).order("created_at", { ascending: false }).limit(6);
@@ -3268,7 +3296,7 @@ async function cloudDispatch(chat, event, body, pilot, staffOnly, handoff, canSe
         source = grok ? "grok" : "template";
         topic = hold ? null : 0;
         if (hold) {
-          const approval = await getApprovalByMessageIdSafe(chat, body);
+          const approval = await getApprovalByMessageIdSafe(chat, event);
           if (approval?.id) await saveDecisionPlan(approval.id, plan);
         }
       } catch (e) {
@@ -3500,7 +3528,7 @@ async function dispatchCommand(msg, chat) {
       if (to === chat) continue;
       const intent = approvalIntent(body);
       const audit = isPriceCheck(body);
-      const automatic = audit || intent.type === "class" || intent.type === "off" || intent.type === "refund";
+      const automatic = audit || intent.type === "class" || intent.type === "off" || intent.type === "refund" || intent.type === "express";
       const r = await tg("sendMessage", {
         chat_id: to,
         text: "Обращение водителя · TG " + chat + "\n\n" + body + "\n\n" + (automatic ? approvalPreview(body) + "\n" : "") + "Для ручного ответа\n/dispatch_reply " + id + " текст ответа",
@@ -3512,7 +3540,8 @@ async function dispatchCommand(msg, chat) {
                   text: audit ? "🔎 Проверить списания и ответить" : "✅ Подтвердить",
                   callback_data: "SAPC|" + id
                 }
-              ]
+              ],
+              ...intent.type === "refund" ? [[{ text: "🔵 Изменить сумму", callback_data: "SAPN|" + id }]] : []
             ]
           }
         } : {}
@@ -3621,6 +3650,12 @@ async function onMessage(msg) {
   // staff по TG или по телефону привязанного водителя (owner +996… и т.п.)
   let staff = await loadStaff(sb, tgId, linked?.link.phone || linked?.driver.phone);
   const dialog = await getDialog(tgId);
+  if (staff && dialog?.step === "staff_refund_amount" && msg.text && !String(msg.text).startsWith("/")) {
+    return acceptStaffRefundAmount(chat, tgId, staff, dialog.payload || {}, String(msg.text));
+  }
+  if (Array.isArray(msg.photo) && msg.photo.length && (dialog?.step === "dispatch_compose" || linked)) {
+    return acceptImperiaDispatchPhoto(chat, tgId, msg, linked?.driver?.id || null);
+  }
   const menuText = canonicalMenu(String(msg.text || ""));
   const isStart = msg.text === "/start" || String(msg.text || "").startsWith("/start ");
   // Смена языка — один тап и не сбрасывает открытый диалог.
@@ -4209,7 +4244,7 @@ function manualReview(summary) {
     complete: false
   };
 }
-async function runApprovedAction(p, driverId, target, body, created) {
+async function runApprovedAction(p, driverId, target, body, created, savedPlan) {
   const action = approvalIntent(body);
   if (action.type === "manual") return manualReview("Нужно решение сотрудника. Автоматических изменений нет. Ответьте вручную.");
   if (!driverId || !Number.isSafeInteger(target) || target <= 0) return manualReview("Нет подтверждённой привязки водителя.");
@@ -4218,9 +4253,14 @@ async function runApprovedAction(p, driverId, target, body, created) {
   if (!link || !(await driver()).data) return manualReview("Не совпадает привязка водителя к парку или Telegram.");
   if (action.type === "refund") {
     try {
+      const saved = savedPlan && savedPlan.amount != null && savedPlan.txId ? savedPlan : null;
+      if (!saved) return manualReview("Нет сохранённой суммы возврата. Деньги не менялись.");
       const facts = await loadDispatchFacts(target, body);
-      const plan = buildDecision({ body, transactions: facts.transactions, carClass: facts.carClass, correctPrice: facts.correctPrice, shiftPrice: facts.shiftPrice, car: facts.car, driverLabel: "Водитель" });
+      const plan = typeof pendingPlan === "function" ? pendingPlan(body, facts) : buildDecision({ body, transactions: facts.transactions, carClass: facts.carClass, correctPrice: facts.correctPrice, shiftPrice: facts.shiftPrice, car: facts.car, driverLabel: "Водитель" });
       if (!plan?.executable || plan.action !== "refund") return manualReview((plan?.reason || "Сумма возврата не подтверждена.") + " Деньги не менялись.");
+      if (Number(plan.amount) !== Number(saved.amount) || String(plan.txId) !== String(saved.txId)) {
+        return manualReview("Сумма или списание изменились относительно согласованной карточки. Нужно новое согласование. Деньги не менялись.");
+      }
       return await refundDuplicateCharge({
         park: p,
         driverId,
@@ -4229,7 +4269,7 @@ async function runApprovedAction(p, driverId, target, body, created) {
         idem: fleetIdempotencyToken,
         correctPrice: facts.correctPrice,
         shiftPrice: facts.shiftPrice,
-        expected: { amount: plan.amount, txId: plan.txId }
+        expected: { amount: saved.amount, txId: saved.txId }
       });
     } catch {
       return manualReview("Не удалось проверить повторное списание. Деньги не менялись.");
@@ -4276,7 +4316,19 @@ async function runApprovedAction(p, driverId, target, body, created) {
     return manualReview("Проверьте способ оплаты вручную. Настройки не изменены.");
   }
   if (action.type === "express") {
-    return manualReview("Экспресс сам не подключаю в этом шаге. Класс и цена смены не менялись.");
+    const car = await driverBoundCar(p, driverId);
+    if (!car?.id) return manualReview("Не найдено привязанное авто в Fleet.");
+    try {
+      const change = await enableExpressCategory(sb, p, driverId);
+      if (change.vehicleId !== car.id) throw Error("vehicle changed");
+      return {
+        summary: change.already ? "Экспресс на машине уже был. Класс и цена смены не менялись." : "Экспресс подключён. Класс и цена смены не менялись.",
+        reply: change.already ? "Экспресс на вашей машине уже подключён. Класс и цена смены не менялись." : "Экспресс подключён на вашей машине. Класс и цена смены не менялись.",
+        complete: true
+      };
+    } catch {
+      return manualReview("Не удалось подтвердить подключение Экспресса. Класс и цена смены не менялись.");
+    }
   }
   const cls = action.cls;
   const price = await classShiftPrice(cls);
@@ -4317,71 +4369,103 @@ async function reviewShiftCharge(p, driver, target, message, created, text) {
     postList: (payload)=>fleet(p, "/v2/parks/driver-profiles/transactions/list", payload)
   });
 }
+async function acceptImperiaDispatchPhoto(chat, tgId, msg, driverId) {
+  const caption = String(msg.caption || "").trim();
+  const body = caption ? "📷 " + caption : "📷 Фото";
+  let photoBurst = false;
+  try {
+    const prev = await sb.from("imperia_messages").select("body").eq("driver_telegram_id", tgId).eq("direction", "in").order("created_at", { ascending: false }).limit(6);
+    photoBurst = photoBurstSkip((prev.data || []).map((r)=>r.body), body);
+  } catch {}
+  const mode = await dispatchMode();
+  if (mode !== "live" && mode !== "pilot") {
+    await send(chat, "Сейчас фото диспетчеру не принимаются.");
+    return;
+  }
+  await cloudDispatch(chat, String(msg.message_id), body, mode === "pilot", false, async (id)=>{
+    const { error } = await sb.from("imperia_dispatch_inbox").insert({ id, chat_id: chat, body });
+    if (error) throw Error("dispatch inbox");
+    let notified = false;
+    for (const to of new Set(await listStaffTelegramIds(sb))) {
+      if (to === chat) continue;
+      if (await dispatchTelegram(to, "Фото водителя · TG " + chat + "\n\n" + body + "\n\n/dispatch_reply " + id + " текст ответа")) notified = true;
+    }
+    return notified;
+  }, async ()=>true, async ()=>{});
+  if (photoBurst || await driverRepliesPaused(sb)) return;
+  await send(chat, "Фото отправлено диспетчеру.");
+}
+async function acceptStaffRefundAmount(chat, tgId, staff, payload, raw) {
+  const approvalId = String(payload?.approval_id || "");
+  const amount = Number(String(raw || "").replace(",", ".").replace(/[^\d.]/g, ""));
+  if (!approvalId || !Number.isFinite(amount) || amount < 50 || amount > 20000) {
+    await send(chat, "Нужна сумма от 50 до 20000. Деньги не менялись.");
+    return;
+  }
+  const pending = await getApproval(sb, approvalId) || await getApprovalByMessageId(sb, approvalId);
+  if (!pending || pending.status !== "pending" || pending.execution_result?.stage !== "planned") {
+    await clearDialog(tgId);
+    await send(chat, "Карточка уже не открыта. Деньги не менялись.");
+    return;
+  }
+  const body = (await sb.from("imperia_messages").select("body").eq("id", pending.message_id).maybeSingle()).data?.body || "";
+  const facts = await loadDispatchFacts(pending.driver_telegram_id, body);
+  const plan = buildDecision({ body, transactions: facts.transactions, carClass: facts.carClass, correctPrice: facts.correctPrice, shiftPrice: facts.shiftPrice, car: facts.car, driverLabel: "Водитель" });
+  if (!plan?.executable || plan.action !== "refund" || Number(plan.amount) !== amount) {
+    await send(chat, "Эта сумма не совпадает с текущим расчётом Fleet. Карточка не изменена, деньги не двигались.");
+    return;
+  }
+  await sb.from("imperia_staff_approvals").update({
+    execution_result: { protocol: "decision-v2", stage: "planned", plan }
+  }).eq("id", pending.id).eq("status", "pending").eq("execution_result->>stage", "planned");
+  await clearDialog(tgId);
+  await send(chat, "Сумма на карточке теперь " + String(amount).replace(".", ",") + " ₽. Подтвердите её отдельно. Деньги пока не двигались.");
+}
 async function onStaffCallback(cq, staff, alsoDriver) {
   const chat = cq.message.chat.id;
   const msgId = cq.message.message_id;
   const data = String(cq.data || "");
   const p = await park();
   if (!p) return answer(cq.id, "Парк недоступен");
+  if (data.startsWith("SAPN|")) {
+    const approvalId = data.slice(5);
+    const pending = await getApproval(sb, approvalId) || await getApprovalByMessageId(sb, approvalId);
+    if (!pending || pending.status !== "pending" || pending.execution_result?.protocol !== "decision-v2" || pending.execution_result?.stage !== "planned") {
+      return answer(cq.id, "Сумму можно менять только у новой открытой карточки.", true);
+    }
+    if (pending.execution_result?.plan?.action !== "refund") return answer(cq.id, "Эта карточка не про возврат.", true);
+    await setDialog(cq.from.id, "staff_refund_amount", { approval_id: approvalId });
+    await answer(cq.id, "Напишите новую сумму");
+    await send(chat, "Напишите новую сумму возврата в рублях. Деньги не двинутся, пока снова не подтвердите карточку. Отмена: /cancel.");
+    return;
+  }
   if (data.startsWith("SAPC|")) {
     const id = data.slice(5);
-    const inbox = ()=>sb.from("imperia_dispatch_inbox");
-    const { data: request } = await inbox().select("*").eq("id", id).eq("status", "pending").maybeSingle();
-    if (!request) {
-      const { data: approval } = await sb.from("imperia_staff_approvals").select("*").eq("id", id).eq("status", "pending").maybeSingle();
-      if (!approval || approval.execution_result?.protocol !== "decision-v2" || approval.execution_result?.stage !== "planned") {
-        return answer(cq.id, "Старая карточка. Автоматически деньги и настройки не меняю.", true);
-      }
-      const claim = await sb.from("imperia_staff_approvals").update({
-        execution_result: { protocol: "decision-v2", stage: "running", plan: approval.execution_result.plan }
-      }).eq("id", id).eq("status", "pending").eq("execution_result->>stage", "planned").select("id").maybeSingle();
-      if (!claim.data) return answer(cq.id, "Запрос уже в работе", true);
-      const plan = approval.execution_result.plan || {};
-      let outcome;
-      try {
-        if (plan.action === "refund" && plan.executable) {
-          const p2 = await park();
-          outcome = await runApprovedAction(p2, approval.driver_id, Number(approval.driver_telegram_id), (await sb.from("imperia_messages").select("body").eq("id", approval.message_id).maybeSingle()).data?.body || "", approval.created_at);
-        } else outcome = manualReview("Это действие сотрудник завершает вручную. Автоматически настройки не менял.");
-      } catch {
-        outcome = manualReview("Результат не подтверждён. Деньги не менялись.");
-      }
-      const mid2 = outcome.reply ? await dispatchTelegram(Number(approval.driver_telegram_id), outcome.reply) : null;
-      await sb.from("imperia_staff_approvals").update({
-        status: outcome.complete && mid2 ? "confirmed" : "pending",
-        execution_result: { protocol: "decision-v2", stage: outcome.complete && mid2 ? "done" : "review", plan, summary: outcome.summary }
-      }).eq("id", id);
-      await answer(cq.id, outcome.complete ? "Готово" : "Проверьте карточку", !outcome.complete);
-      return;
+    let approval = (await sb.from("imperia_staff_approvals").select("*").eq("id", id).eq("status", "pending").maybeSingle()).data;
+    if (!approval) approval = (await sb.from("imperia_staff_approvals").select("*").eq("message_id", id).eq("status", "pending").maybeSingle()).data;
+    if (!approval || approval.execution_result?.protocol !== "decision-v2" || approval.execution_result?.stage !== "planned") {
+      return answer(cq.id, "Старая карточка. Автоматически деньги и настройки не меняю.", true);
     }
-    await answer(cq.id, "Старая карточка. Автоматически деньги и настройки не меняю.", true);
-    return;
-    const target = Number(request.chat_id);
-    const { data: msg } = await sb.from("imperia_messages").select("driver_id,body").eq("id", id).eq("direction", "in").eq("driver_telegram_id", target).single();
-    if (!msg?.driver_id || msg.body !== request.body) return answer(cq.id, "Проверьте привязку водителя", true);
-    const claim = await inbox().update({
-      status: "sending"
-    }).eq("id", id).eq("status", "pending").select("id").maybeSingle();
+    const claim = await sb.from("imperia_staff_approvals").update({
+      execution_result: { protocol: "decision-v2", stage: "running", plan: approval.execution_result.plan }
+    }).eq("id", approval.id).eq("status", "pending").eq("execution_result->>stage", "planned").select("id").maybeSingle();
     if (!claim.data) return answer(cq.id, "Запрос уже в работе", true);
-    await answer(cq.id, "Проверяю…").catch(()=>{});
+    const plan = approval.execution_result.plan || {};
+    const body = (await sb.from("imperia_messages").select("body").eq("id", approval.message_id).maybeSingle()).data?.body || "";
     let outcome;
     try {
-      outcome = isPriceCheck(msg.body) ? await reviewShiftCharge(p, msg.driver_id, target, id, request.created_at, msg.body) : await runApprovedAction(p, msg.driver_id, target, msg.body, request.created_at);
-    } catch  {
-      outcome = manualReview("Результат не подтверждён. Проверьте вручную.");
+      if (plan.executable && (plan.action === "refund" || plan.action === "class" || plan.action === "shift_off" || plan.action === "express")) {
+        outcome = await runApprovedAction(p, approval.driver_id, Number(approval.driver_telegram_id), body, approval.created_at, plan);
+      } else outcome = manualReview("Это действие сотрудник завершает вручную. Автоматически настройки не менял.");
+    } catch {
+      outcome = manualReview("Результат не подтверждён. Деньги не менялись.");
     }
-    const mid = outcome.reply ? await dispatchTelegram(target, outcome.reply) : null;
-    const delivery = mid ? "sent" : outcome.reply ? "unconfirmed" : "none";
-    const saved = await inbox().update({
-      status: mid && outcome.complete ? "sent" : "review"
-    }).eq("id", id).eq("status", "sending").select("id").single();
-    if (mid) await logDispatch(target, outcome.reply, "out", mid, id, chat).catch(()=>{});
-    const note = "Обращение\n" + esc(request.body.slice(0, 320)) + "\n\n" + esc(receipt({
-      ...outcome,
-      delivery
-    })) + (saved.error ? "\n⚠️ Проверьте запись результата." : "") + (mid && outcome.complete ? "" : "\nПроверьте вручную. Для ответа\n/dispatch_reply " + id + " текст ответа");
-    const edited = await edit(chat, msgId, note, []).catch(()=>null);
-    if (!edited?.ok) await send(chat, note);
+    const mid2 = outcome.reply ? await dispatchTelegram(Number(approval.driver_telegram_id), outcome.reply) : null;
+    await sb.from("imperia_staff_approvals").update({
+      status: outcome.complete && mid2 ? "confirmed" : "pending",
+      execution_result: { protocol: "decision-v2", stage: outcome.complete && mid2 ? "done" : "review", plan, summary: outcome.summary }
+    }).eq("id", approval.id);
+    await answer(cq.id, outcome.complete ? "Готово" : "Проверьте карточку", !outcome.complete);
     return;
   }
   if (data === "S") {

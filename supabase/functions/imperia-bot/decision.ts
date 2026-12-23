@@ -41,7 +41,7 @@ export function requestKind(body) {
   const ask = refundAsk(body);
   if (ask.status) return "refund_status";
   if (ask.wantsRefund || /почему списал/.test(x)) return "refund";
-  if (/почему списал|списан|тариф|класс|бонус|пригла/.test(x)) return "info";
+  if (/почему списал|списан|тариф|класс|бонус|пригла|yechildi|чегерил|кайтар|qaytar/.test(x)) return "info";
   return "chat";
 }
 export function needsStaff(kind) {

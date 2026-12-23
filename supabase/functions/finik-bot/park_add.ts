@@ -299,6 +299,37 @@ async function putFleetVehicle(p, vehicleId, body) {
     "X-Idempotency-Token": idem
   });
 }
+
+/** Подключить Экспресс, не меняя класс и цену смены. */
+export async function enableExpressCategory(sb, p, driverId) {
+  const { data: driver } = await sb.from("drivers").select("id").eq("id", driverId).eq("park_id", p.id).maybeSingle();
+  if (!driver) throw new Error("Водитель не найден в CRM этого парка");
+  const vehicleId = await fleetBoundCarId(p, driverId);
+  if (!vehicleId) throw new Error("У водителя нет привязанного авто в Fleet");
+  const vehicle = await getFleetVehicle(p, vehicleId);
+  const parkProfile = { ...vehicle.park_profile || {} };
+  const before = Array.isArray(parkProfile.categories) ? parkProfile.categories.map(String) : [];
+  if (!Array.isArray(parkProfile.categories)) throw Error("categories unavailable");
+  if (before.some((c)=>String(c).toLowerCase() === "express")) return { vehicleId, already: true, categories: before };
+  const after = [ ...before, "express" ];
+  const body = { ...vehicle, park_profile: { ...parkProfile, categories: after } };
+  const licenses = { ...body.vehicle_licenses || {} };
+  const sts = String(licenses.registration_certificate || "").trim();
+  const vin = String((body.vehicle_specifications || {}).vin || "").trim();
+  if (!sts) {
+    if (!vin) throw new Error("Fleet: пустые СТС и VIN — нельзя обновить categories авто");
+    licenses.registration_certificate = vin;
+    body.vehicle_licenses = licenses;
+  }
+  await putFleetVehicle(p, vehicleId, body);
+  const verify = await getFleetVehicle(p, vehicleId);
+  const verified = Array.isArray(verify.park_profile?.categories) ? verify.park_profile.categories.map(String) : [];
+  if (!verified.some((c)=>String(c).toLowerCase() === "express")) throw new Error("Fleet не подтвердил Экспресс");
+  for (const cat of before) {
+    if (!verified.map((c)=>c.toLowerCase()).includes(String(cat).toLowerCase())) throw new Error("После Экспресса пропала прежняя категория");
+  }
+  return { vehicleId, already: false, categories: verified };
+}
 /**
  * Staff: сменить класс/тариф авто (Эконом…Ультима).
  * Fleet park_profile.categories (cap) + CRM car_class/catalog + active shift.price sync.

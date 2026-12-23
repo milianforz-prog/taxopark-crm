@@ -1,4 +1,4 @@
-import { askDispatcherGrok, buildDecision, driverReply, needsStaff } from "./dispatcher.ts";
+import { askDispatcherGrok, buildDecision, driverReply, needsStaff, photoBurstSkip } from "./dispatcher.ts";
 import { factAnswer, factTopic } from "./dispatcher_facts.ts";
 import { refundDuplicateCharge } from "./refund.ts";
 import { checkPrice } from "./price_check.ts";
@@ -20,7 +20,7 @@ import { DRIVER_REFERRAL_FLEET_AMOUNT, normalizeInviteCode } from "./driver_refe
 import { buildReportXlsx, REPORT_KIND_LABEL, REPORT_PERIOD_LABEL } from "./reports_xlsx.ts";
 import { clipBody, composePromptDriver, composePromptStaff, DISPATCH_FIRST_ACK_TEXT, getMessage, insertMessage, listStaleUnansweredNeedingAck, listThreadMessages, listUnansweredInbox, recentPhotoFileIds, driverRepliesPaused, loadDispatchAutoAckConfig, markThreadAnswered, notifyAgentWebhook, staffOutboundNotifyKb, staffOutboundNotifyText, threadHasRecentFirstAck, resolveApplicationTarget, resolveDriverTelegram, staffDriverThreadCard, staffInboundNotifyKb, staffInboundNotifyText, staffMessageCard, staffMessagesPage, threadKeyForApplication, threadKeyForDriverTg, updateMessageDriverTgId, updateMessageNotifyId } from "./messages.ts";
 import { createVpnIssuer } from "./vpn/index.ts";
-import { canAffordShiftCharge, createDriverInPark, ensureCashlessBalanceLimit, ensureShiftBalanceLimit, findInFleetByLicense, findInParkByPhone, fleetLicenseError, isBelowShiftBalanceFloor, listWorkRules, markCashlessDriver, NEW_DRIVER_PARK_PERCENT, parkPercentForCity, restoreCashlessBalanceLimitIfNeeded, setDriverCarClass, isCashlessDriver, setDriverWorkPercent, SHIFT_BALANCE_FLOOR, SHIFT_OFF_PARK_PERCENT, resolveWorkRuleByPercent, SHIFT_ON_PARK_PERCENT, toFleetPhone, upsertCrmDriverFromFleet } from "./park_add.ts";
+import { canAffordShiftCharge, createDriverInPark, ensureCashlessBalanceLimit, ensureShiftBalanceLimit, findInFleetByLicense, findInParkByPhone, fleetLicenseError, isBelowShiftBalanceFloor, listWorkRules, markCashlessDriver, NEW_DRIVER_PARK_PERCENT, parkPercentForCity, restoreCashlessBalanceLimitIfNeeded, setDriverCarClass, enableExpressCategory, isCashlessDriver, setDriverWorkPercent, SHIFT_BALANCE_FLOOR, SHIFT_OFF_PARK_PERCENT, resolveWorkRuleByPercent, SHIFT_ON_PARK_PERCENT, toFleetPhone, upsertCrmDriverFromFleet } from "./park_add.ts";
 import { issueOtp, smsAuthDisabled, smsConfigured, verifyOtp } from "./sms_otp.ts";
 import { catalogMeta, classForYear, formatCatalogClass, listCatalogBrands, listModelsForBrand, normalizeCarToken, resolveClassFromCar, seedCarCatalog } from "./car_catalog.ts";
 import { CAR_COLORS, createCarInFleet, FUEL_TYPES, fuelLabel, isValidSts, isValidVin, normalizePlate, normalizeSts, normalizeVin, parseCarYear, TRANSMISSIONS, transmissionLabel } from "./car_create.ts";
@@ -2774,6 +2774,11 @@ async function acceptDriverDispatchText(chat, tgId, raw, linkedDriverId, quiet =
 async function acceptDriverDispatchPhoto(chat, tgId, fileId, caption, linkedDriverId, driverTgMessageId, quiet = false) {
   const note = caption.trim();
   const body = clipBody(note ? `📷 ${note}` : "📷 Фото");
+  let photoBurst = false;
+  try {
+    const prev = await sb.from("hv_messages").select("body").eq("driver_telegram_id", tgId).eq("direction", "in").order("created_at", { ascending: false }).limit(6);
+    photoBurst = photoBurstSkip((prev.data || []).map((r)=>r.body), body);
+  } catch {}
   let applicationId = null;
   const { data: app } = await sb.from("hv_park_applications").select("id").eq("telegram_id", tgId).eq("status", "pending").order("created_at", {
     ascending: false
@@ -2792,7 +2797,7 @@ async function acceptDriverDispatchPhoto(chat, tgId, fileId, caption, linkedDriv
   });
   await clearDialog(tgId);
   if (await notifyStaffDriverMessage(row)) return;
-  if (quiet || await driverRepliesPaused(sb)) return;
+  if (quiet || photoBurst || await driverRepliesPaused(sb)) return;
   await send(chat, "✅ Фото отправлено диспетчеру. Ответ придёт в этот чат.", driverKb(!!await loadStaff(sb, tgId)));
 }
 async function showThreadPhotos(chat, threadKey) {
@@ -3720,9 +3725,17 @@ async function saveDecisionPlan(approvalId, plan) {
   }).eq("id", approvalId).eq("status", "pending").is("execution_result", null);
 }
 
-async function getApprovalByMessageIdSafe(chat, body) {
+async function getApprovalByMessageIdSafe(chat, event) {
   try {
-    const { data } = await sb.from("hv_staff_approvals").select("id, body_preview").eq("driver_telegram_id", chat).eq("status", "pending").order("created_at", { ascending: false }).limit(1).maybeSingle();
+    const tgId = Number(event);
+    let messageId = "";
+    if (Number.isSafeInteger(tgId) && tgId > 0) {
+      const found = await sb.from("hv_messages").select("id").eq("driver_telegram_id", chat).eq("driver_tg_message_id", tgId).eq("direction", "in").order("created_at", { ascending: false }).limit(1).maybeSingle();
+      messageId = found.data?.id ? String(found.data.id) : "";
+    }
+    if (!messageId && event) messageId = String(event);
+    if (!messageId) return null;
+    const { data } = await sb.from("hv_staff_approvals").select("id, body_preview, message_id").eq("message_id", messageId).eq("status", "pending").maybeSingle();
     return data || null;
   } catch { return null; }
 }
@@ -3768,6 +3781,14 @@ async function cloudDispatch(chat, event, body, pilot, staffOnly, handoff, canSe
         });
         hold = needsStaff(plan.kind) || (plan.kind === "refund" && !plan.statusOnly);
         const local = driverReply(plan, facts, lang);
+        if (/^📷/.test(String(body || ""))) {
+          try {
+            const prevPhotos = await sb.from("hv_messages").select("id, body").eq("driver_telegram_id", chat).eq("direction", "in").order("created_at", { ascending: false }).limit(8);
+            const rows = prevPhotos.data || [];
+            const previousBodies = rows.slice(1).map((r)=>r.body);
+            if (photoBurstSkip(previousBodies, body)) return finish("photo_burst");
+          } catch {}
+        }
         let history = [];
         try {
           const prev = await sb.from("hv_messages").select("body,direction").eq("driver_telegram_id", chat).order("created_at", { ascending: false }).limit(6);
@@ -3784,7 +3805,7 @@ async function cloudDispatch(chat, event, body, pilot, staffOnly, handoff, canSe
         source = grok ? "grok" : "template";
         topic = hold ? null : 0;
         if (hold) {
-          const approval = await getApprovalByMessageIdSafe(chat, body);
+          const approval = await getApprovalByMessageIdSafe(chat, event);
           if (approval?.id) await saveDecisionPlan(approval.id, plan);
         }
       } catch (e) {
@@ -4020,6 +4041,9 @@ async function onMessage(msg) {
     await clearDialog(tgId);
   } else if (dialog?.step === "dispatch_compose" && msg.text && !msg.text.startsWith("/")) {
     return acceptDriverDispatchText(chat, tgId, String(msg.text), linked?.driver.id || null, false, msg.message_id);
+  }
+  if (staff && dialog?.step === "staff_refund_amount" && msg.text && !msg.text.startsWith("/")) {
+    return acceptStaffRefundAmount(chat, tgId, staff, dialog.payload || {}, String(msg.text));
   }
   if (staff && dialog?.step === "staff_msg_compose" && msg.text && !msg.text.startsWith("/")) {
     return acceptStaffComposeText(chat, tgId, staff, dialog.payload || {}, String(msg.text));
@@ -4546,7 +4570,7 @@ function manualReview(summary) {
 function pendingPlan(body, facts) {
   return buildDecision({ body, transactions: facts.transactions, carClass: facts.carClass, correctPrice: facts.correctPrice, shiftPrice: facts.shiftPrice, car: facts.car, driverLabel: "Водитель" });
 }
-async function runApprovedAction(p, driverId, target, body, created) {
+async function runApprovedAction(p, driverId, target, body, created, savedPlan) {
   const action = approvalIntent(body);
   if (action.type === "manual") return manualReview("Нужно решение сотрудника. Автоматических изменений нет. Ответьте вручную.");
   if (!driverId || !Number.isSafeInteger(target) || target <= 0) return manualReview("Нет подтверждённой привязки водителя.");
@@ -4555,9 +4579,14 @@ async function runApprovedAction(p, driverId, target, body, created) {
   if (!link || !(await driver()).data) return manualReview("Не совпадает привязка водителя к парку или Telegram.");
   if (action.type === "refund") {
     try {
+      const saved = savedPlan && savedPlan.amount != null && savedPlan.txId ? savedPlan : null;
+      if (!saved) return manualReview("Нет сохранённой суммы возврата. Деньги не менялись.");
       const facts = await loadDispatchFacts(target, body);
-      const plan = pendingPlan(body, facts);
+      const plan = typeof pendingPlan === "function" ? pendingPlan(body, facts) : buildDecision({ body, transactions: facts.transactions, carClass: facts.carClass, correctPrice: facts.correctPrice, shiftPrice: facts.shiftPrice, car: facts.car, driverLabel: "Водитель" });
       if (!plan?.executable || plan.action !== "refund") return manualReview((plan?.reason || "Сумма возврата не подтверждена.") + " Деньги не менялись.");
+      if (Number(plan.amount) !== Number(saved.amount) || String(plan.txId) !== String(saved.txId)) {
+        return manualReview("Сумма или списание изменились относительно согласованной карточки. Нужно новое согласование. Деньги не менялись.");
+      }
       return await refundDuplicateCharge({
         park: p,
         driverId,
@@ -4566,7 +4595,7 @@ async function runApprovedAction(p, driverId, target, body, created) {
         idem: fleetIdempotencyToken,
         correctPrice: facts.correctPrice,
         shiftPrice: facts.shiftPrice,
-        expected: { amount: plan.amount, txId: plan.txId }
+        expected: { amount: saved.amount, txId: saved.txId }
       });
     } catch {
       return manualReview("Не удалось проверить повторное списание. Деньги не менялись.");
@@ -4610,7 +4639,19 @@ async function runApprovedAction(p, driverId, target, body, created) {
     }
   }
   if (action.type === "express") {
-    return manualReview("Экспресс сам не подключаю в этом шаге. Класс и цена смены не менялись.");
+    const car = await driverBoundCar(p, driverId);
+    if (!car?.id) return manualReview("Не найдено привязанное авто в Fleet.");
+    try {
+      const change = await enableExpressCategory(sb, p, driverId);
+      if (change.vehicleId !== car.id) throw Error("vehicle changed");
+      return {
+        summary: change.already ? "Экспресс на машине уже был. Класс и цена смены не менялись." : "Экспресс подключён. Класс и цена смены не менялись.",
+        reply: change.already ? "Экспресс на вашей машине уже подключён. Класс и цена смены не менялись." : "Экспресс подключён на вашей машине. Класс и цена смены не менялись.",
+        complete: true
+      };
+    } catch {
+      return manualReview("Не удалось подтвердить подключение Экспресса. Класс и цена смены не менялись.");
+    }
   }
   if (action.type === "cashless") {
     const x = await executeApprovedCashless(p, driverId);
@@ -4659,6 +4700,39 @@ async function reviewShiftCharge(p, driver, target, message, created, text) {
     language: await readLanguage(sb, target) ?? "ru",
     postList: (payload)=>fleet(p, "/v2/parks/driver-profiles/transactions/list", payload)
   });
+}
+
+async function acceptStaffRefundAmount(chat, tgId, staff, payload, raw) {
+  const approvalId = String(payload?.approval_id || "");
+  const amount = Number(String(raw || "").replace(",", ".").replace(/[^\d.]/g, ""));
+  if (!approvalId || !Number.isFinite(amount) || amount < 50 || amount > 20000) {
+    await send(chat, "Нужна сумма от 50 до 20000. Деньги не менялись.");
+    return;
+  }
+  const pending = await getApproval(sb, approvalId);
+  if (!pending || pending.status !== "pending" || pending.execution_result?.stage !== "planned") {
+    await clearDialog(tgId);
+    await send(chat, "Карточка уже не открыта. Деньги не менялись.");
+    return;
+  }
+  const msg = await getMessage(sb, pending.message_id);
+  const body = msg?.body || "";
+  const facts = await loadDispatchFacts(pending.driver_telegram_id, body);
+  const plan = buildDecision({ body, transactions: facts.transactions, carClass: facts.carClass, correctPrice: facts.correctPrice, shiftPrice: facts.shiftPrice, car: facts.car, driverLabel: "Водитель" });
+  if (!plan?.executable || plan.action !== "refund" || Number(plan.amount) !== amount) {
+    await send(chat, "Эта сумма не совпадает с текущим расчётом Fleet. Карточка не изменена, деньги не двигались.");
+    return;
+  }
+  const saved = pending.execution_result.plan || {};
+  if (saved.txId && plan.txId && String(saved.txId) !== String(plan.txId) && Number(saved.amount) === amount) {
+    await send(chat, "Списание в Fleet изменилось. Нужна новая карточка. Деньги не двигались.");
+    return;
+  }
+  await sb.from("hv_staff_approvals").update({
+    execution_result: { protocol: "decision-v2", stage: "planned", plan }
+  }).eq("id", approvalId).eq("status", "pending").eq("execution_result->>stage", "planned");
+  await clearDialog(tgId);
+  await send(chat, "Сумма на карточке теперь " + String(amount).replace(".", ",") + " ₽. Подтвердите её отдельно. Деньги пока не двигались.");
 }
 async function onStaffCallback(cq, staff, alsoDriver) {
   const chat = cq.message.chat.id;
@@ -4755,6 +4829,19 @@ async function onStaffCallback(cq, staff, alsoDriver) {
     const [text, kb] = await staffApprovalCard(sb, data.slice(5));
     return edit(chat, msgId, text, kb);
   }
+
+  if (data.startsWith("SAPN|")) {
+    const approvalId = data.slice(5);
+    const pending = await getApproval(sb, approvalId);
+    if (!pending || pending.status !== "pending" || pending.execution_result?.protocol !== "decision-v2" || pending.execution_result?.stage !== "planned") {
+      return answer(cq.id, "Сумму можно менять только у новой открытой карточки.", true);
+    }
+    if (pending.execution_result?.plan?.action !== "refund") return answer(cq.id, "Эта карточка не про возврат.", true);
+    await setDialog(cq.from.id, "staff_refund_amount", { approval_id: approvalId });
+    await answer(cq.id, "Напишите новую сумму");
+    await send(chat, "Напишите новую сумму возврата в рублях. Деньги не двинутся, пока снова не подтвердите карточку. Отмена: /cancel.");
+    return;
+  }
   if (data.startsWith("SAPC|") || data.startsWith("SAPM|") || data.startsWith("SAPQ|")) {
     const approvalId = data.slice(5);
     const table = ()=>sb.from("hv_staff_approvals");
@@ -4800,8 +4887,11 @@ async function onStaffCallback(cq, staff, alsoDriver) {
     const intent = approvalIntent(body);
     const audit = pending.kinds.join() === "pricing" && isPriceCheck(body);
     if (recheck && !audit) return answer(cq.id, "Нужно проверить обращение вручную", true);
+    const savedPlan = pending.execution_result?.plan || null;
     const started = {
+      protocol: "decision-v2",
       stage: "running",
+      plan: savedPlan,
       kinds: pending.kinds,
       action: audit ? "price_check" : intent.type
     };
@@ -4822,7 +4912,7 @@ async function onStaffCallback(cq, staff, alsoDriver) {
     let outcome;
     try {
       const eligible = !!msg.body && pending.kinds.length === 1 && pending.kinds[0] === (intent.type === "off" ? "shift_off" : "pricing");
-      outcome = audit ? await reviewShiftCharge(p, pending.driver_id, target, msg.id, msg.created_at, body) : eligible ? await runApprovedAction(p, pending.driver_id, target, body, msg.created_at) : manualReview("Нужно решение сотрудника. Автоматических изменений нет. Ответьте вручную.");
+      outcome = audit ? await reviewShiftCharge(p, pending.driver_id, target, msg.id, msg.created_at, body) : eligible ? await runApprovedAction(p, pending.driver_id, target, body, msg.created_at, pending.execution_result?.plan) : manualReview("Нужно решение сотрудника. Автоматических изменений нет. Ответьте вручную.");
     } catch  {
       outcome = manualReview("Не удалось проверить результат. Сверьте данные вручную.");
     }

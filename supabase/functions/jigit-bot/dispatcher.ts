@@ -6,10 +6,29 @@ const CLASS_LABEL = {
 };
 export function depersonalize(text) {
   return String(text || "")
+    .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, "[почта]")
+    .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, "[id]")
     .replace(/\+?\d[\d\s\-()]{8,}\d/g, "[телефон]")
+    .replace(/\b\d{10,12}\b/g, "[инн]")
     .replace(/\b\d{6,}\b/g, "[номер]")
-    .replace(/[A-ZА-Я]\d{3}[A-ZА-Я]{2}\d{2,3}/gi, "[госномер]")
+    .replace(/\b\d{4}\s?\d{6}\b/g, "[документ]")
+    .replace(/[A-HJ-NPR-Z0-9]{17}/gi, "[vin]")
+    .replace(/[A-ZА-Я]\s?\d{3}\s?[A-ZА-Я]{2}\s?\d{2,3}/gi, "[госномер]")
+    .replace(/\b\d{2}\s?[A-ZА-Я]{2}\s?\d{6}\b/gi, "[стс]")
     .slice(0, 500);
+}
+function depersonalizeFacts(facts) {
+  const src = facts && typeof facts === "object" ? facts : {};
+  const charges = Array.isArray(src.charges) ? src.charges.map((row)=>depersonalize(String(row || ""))) : [];
+  return {
+    class: src.class ?? null,
+    price: src.price ?? null,
+    shift: src.shift ?? null,
+    charges,
+    car: depersonalize(String(src.car || "")),
+    express: !!src.express,
+    bonus: depersonalize(String(src.bonus || ""))
+  };
 }
 export function driverReply(plan, facts, lang) {
   const cls = facts.classLabel || CLASS_LABEL[facts.carClass] || "не указан";
@@ -63,8 +82,10 @@ export function grokSafeAnswer(text) {
 export function photoBurstSkip(previousBodies, body) {
   const photo = /^📷/.test(String(body || ""));
   if (!photo) return false;
+  const caption = String(body || "").replace(/^📷\s*/, "").trim();
+  const captionless = !caption || /^фото$/i.test(caption);
   const recent = (previousBodies || []).filter((x)=>/^📷/.test(String(x || "")));
-  return recent.length >= 1 && !String(body || "").replace(/^📷\s*/, "").trim();
+  return recent.length >= 1 && captionless;
 }
 export async function askDispatcherGrok(opts) {
   const cfg = opts.config;
@@ -80,7 +101,7 @@ export async function askDispatcherGrok(opts) {
         language: opts.language || "ru",
         question: depersonalize(opts.body),
         history: (opts.history || []).map(depersonalize).slice(-6),
-        facts: opts.facts || {}
+        facts: depersonalizeFacts(opts.facts)
       })
     });
     if (!res.ok) return "";

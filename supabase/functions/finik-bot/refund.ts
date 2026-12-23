@@ -8,14 +8,14 @@ function norm(body) {
 }
 export function isRefundRequest(body) {
   const x = norm(body);
-  const ask = /верн|возврат|возмест|разниц|кайтар|кайтарып|баргардон|qaytar|qaytarib|акчаны кайтар/.test(x);
-  const charge = /спис|снял|сним|смен|деньг|два раза|2 раза|дважды|повтор|разниц|акча|pul|пул|\d/.test(x);
-  return ask && charge || /верните разниц|кайтарып бери|pulni qaytar/.test(x);
+  const ask = /верн|возврат|возмест|разниц|кайтар|кайтарып|кайтарыңыз|кайтарып бер|баргардон|qaytar|qaytarib|qaytaring|qaytarilsin|акчаны кайтар|pulni qaytar/.test(x);
+  const charge = /спис|снял|сним|смен|деньг|два раза|2 раза|дважды|повтор|разниц|акча|pul|пул|сом|yechildi|yechil|чегерил|ушлаб|\d/.test(x);
+  return ask && charge || /верните разниц|кайтарып бери|кайтарып бергиле|pulni qaytar|pulni qaytaring/.test(x);
 }
 export function parseAmounts(body) {
   const x = norm(body);
   const found = [];
-  const re = /(\d{1,3}(?:[ \u00a0]\d{3})+|\d{2,5})(?:[.,](\d{1,2}))?\s*(₽|руб(?:лей|ля|ль)?|р\b)?/g;
+  const re = /(\d{1,3}(?:[ \u00a0]\d{3})+|\d{2,5})(?:[.,](\d{1,2}))?\s*(₽|руб(?:лей|ля|ль)?|сом|som|р\b)?/g;
   let m;
   while ((m = re.exec(x))) {
     const raw = m[1].replace(/[ \u00a0]/g, "");
@@ -31,8 +31,8 @@ export function parseAmounts(body) {
       value,
       currency,
       index: m.index,
-      refundNear: /верн|возврат|возмест|разниц|кайтар|qaytar/.test(before),
-      chargeNear: /спис|снял|сним|удерж|сняли|почему/.test(before)
+      refundNear: /верн|возврат|возмест|разниц|кайтар|qaytar|qaytaring/.test(before),
+      chargeNear: /спис|снял|сним|удерж|сняли|почему|yechildi|чегерил/.test(before)
     });
   }
   return found;
@@ -44,14 +44,14 @@ export function requestedAmount(body) {
 export function refundAsk(body) {
   const x = norm(body);
   const amounts = parseAmounts(body);
-  const difference = /разниц|переплат|айырма|farq/.test(x);
-  const duplicate = /дважды|два раза|2 раза|повторн|кайра|qayta|эки жолу|ikki marta/.test(x);
-  const status = /уже вернул|вернули ли|мне уже вернули|кайтарылдыбы|qaytarildimi/.test(x);
+  const difference = /разниц|переплат|айырма|farq|фарк/.test(x);
+  const duplicate = /дважды|два раза|2 раза|повторн|кайра|qayta|эки жолу|ikki marta|ikki marta yechildi/.test(x);
+  const status = /уже вернул|вернули ли|мне уже вернули|кайтарылдыбы|кайтарылдыбы|qaytarildimi|qaytarildimi/.test(x);
   const refundAmounts = amounts.filter((a)=>a.refundNear || a.currency && /верн|возврат|возмест/.test(x));
   const chargeAmounts = amounts.filter((a)=>a.chargeNear);
   let refundAmount = null;
   if (!difference && refundAmounts.length === 1) refundAmount = refundAmounts[0].value;
-  else if (!difference && amounts.length === 1 && /верн|возврат|возмест|кайтар|qaytar/.test(x)) refundAmount = amounts[0].value;
+  else if (!difference && amounts.length === 1 && /верн|возврат|возмест|кайтар|qaytar|qaytaring/.test(x)) refundAmount = amounts[0].value;
   const chargeAmount = chargeAmounts.length === 1 ? chargeAmounts[0].value : (amounts.length === 1 && /спис/.test(x) && refundAmount == null ? amounts[0].value : null);
   const ambiguousAmounts = !difference && refundAmounts.length > 1;
   return {
@@ -93,7 +93,11 @@ function isScheduleDebit(t) {
 function isRefundCredit(t) {
   const desc = String(t.description || "");
   const cat = String(t.category_name || t.category_id || "");
-  return Number(t.amount) > 0 && (/возврат|возмест|разниц/i.test(desc) || /бонус|partner/i.test(cat) || /перевод от партнера/i.test(desc));
+  if (!(Number(t.amount) > 0)) return false;
+  if (/возврат|возмест|разниц|вернуть|вернули|ручн|корректир|компенс|кайтар|qaytar/i.test(desc)) return true;
+  if (/перевод от партнера/i.test(desc)) return true;
+  if (/partner_service_manual/i.test(cat) && !/реферал|приглас|referral/i.test(desc)) return true;
+  return false;
 }
 function sameMskDay(a, b) {
   const x = msk(a), y = msk(b);
@@ -113,8 +117,10 @@ export function findDuplicateExtras(transactions) {
       if (gap > 15 * 60000) break;
       if (-Number(second.amount) !== amount) continue;
       if (!isScheduleDebit(second) && !isShiftDebit(second)) continue;
-      const closeMidnight = gap <= 15 * 60000;
-      if (!sameMskDay(first.event_at, second.event_at) && !closeMidnight) continue;
+      const firstClock = msk(first.event_at);
+      const secondClock = msk(second.event_at);
+      const midnightPair = firstClock.day !== secondClock.day && ((firstClock.label.slice(-5) >= "23:45" && secondClock.label.slice(-5) <= "00:15") || (secondClock.label.slice(-5) >= "23:45" && firstClock.label.slice(-5) <= "00:15"));
+      if (!sameMskDay(first.event_at, second.event_at) && !midnightPair) continue;
       extras.push({ first, extra: second, amount, at: Date.parse(second.event_at) });
       break;
     }
@@ -151,7 +157,7 @@ function shiftDebits(transactions) {
   return transactions.filter((t)=>isShiftDebit(t) && t.id && t.event_at).sort((a, b)=>Date.parse(b.event_at) - Date.parse(a.event_at));
 }
 function alreadyRefunded(transactions, txId, amount) {
-  return transactions.some((t)=>Number(t.amount) === amount && (String(t.description || "").includes(String(txId)) || isRefundCredit(t) && String(t.description || "").includes(String(txId))));
+  return transactions.some((t)=>Number(t.amount) === amount && (String(t.description || "").includes(String(txId)) || isRefundCredit(t)));
 }
 function fail(reason, extra = {}) {
   return { ok: false, executable: false, reason, ...extra };

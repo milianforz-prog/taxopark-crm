@@ -668,6 +668,10 @@ async function applyDecision(sb, row, action, name, notify, credit, flagOn) {
     ]);
     return "other";
   }
+  if (row.status === "paid" || row.fleet_tx_id || row.paid_at) {
+    console.error("driver referral: repeat payout blocked", row.id);
+    return "other";
+  }
   if (!flagOn) {
     console.error("driver referral: pay blocked, flag off", row.id);
     return "other";

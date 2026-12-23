@@ -71,7 +71,7 @@ const btn = (text, data)=>({
   const comfortLike = /комфорт|comfort|кафрот|камфорт|комфот|комфор|comfot|comfrot|komfort|к\s*\+|к\s*плюс/i.test(t);
   const economLike = /эконом|econom|економ/i.test(t);
   const tariffLike = /цен[аыуе]|тариф|класс|категори|комисси|баланс|долг|переплат|refund/i.test(t);
-  const chargeLike = /списан|списал|списыва|спиш|снима(ет|ют|й|йте)|снял[аи]?|снимет|удерж|верн(ите|уть|и)|возврат/i.test(t);
+  const chargeLike = /списан|списал|списыва|спиш|снима(ет|ют|й|йте)|снял[аи]?|снимет|удерж|верн(ите|уть|и)|возврат|кайтар|qaytar|yechildi|чегерил/i.test(t);
   const amountLike = /\b(1500|2000|2200|2500|3000|4000)\b/.test(t);
   return comfortLike || economLike || tariffLike || chargeLike || amountLike || isChargeDifferenceRequest(body);
 }
@@ -97,7 +97,7 @@ const btn = (text, data)=>({
   const tariffLike = /цен[аыуе]|тариф|класс|категори|комисси|баланс|долг|переплат|refund/i.test(t);
   // «списали» / «списывают» не попадают в «списан|спиш» — иначе вопрос о списании
   // не становится pending и админ не получает карточку ✅/❌.
-  const chargeLike = /списан|списал|списыва|спиш|снима(ет|ют|й|йте)|снял[аи]?|снимет|удерж|верн(ите|уть|и)|возврат/i.test(t);
+  const chargeLike = /списан|списал|списыва|спиш|снима(ет|ют|й|йте)|снял[аи]?|снимет|удерж|верн(ите|уть|и)|возврат|кайтар|qaytar|yechildi|чегерил/i.test(t);
   const amountLike = /\b(1500|2000|2200|2500|3000|4000)\b/.test(t);
   const amountWithCharge = amountLike && (chargeLike || /смен/i.test(t) || comfortLike || economLike || /(р\.?|руб)/i.test(t));
   const cashLike = isCashPaymentRequest(t);
