@@ -21,6 +21,7 @@ export function validated(topic:unknown,raw:unknown):Answer|null {
   if(topic!=="answer" && !topics.includes(topic))return null;
   const text=raw.trim().normalize("NFKC");
   if(text.length<3||text.length>1200)return null;
+  if(/^(HTTP\s*)?[1-5]\d\d(\s+No Content)?$/i.test(text)||/^(ok|done|success)$/i.test(text))return null;
   if(leaksPii(text)||claimsDone(text))return null;
   if(topic==="sms_safety"&&!/никому не|никогда не|не сообщайте|не отправляйте|hech kimga|ҳеч кимга|ба касе|эч кимге/iu.test(text))return null;
   return {topic,text};

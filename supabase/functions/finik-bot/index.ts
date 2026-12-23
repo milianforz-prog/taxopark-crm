@@ -7751,7 +7751,13 @@ async function processDispatchProbe(body) {
   const dialogs = Array.isArray(body?.dialogs) ? body.dialogs.slice(0, 4) : [];
   const results = [];
   for (const dialog of dialogs) {
-    const requestId = crypto.randomUUID();
+    const probeKey = "probe-" + crypto.randomUUID();
+    const claim = await sb.from("park_dispatch_log").insert({ park: dispatchPark, event_key: probeKey, pilot: true }).select("id").single();
+    if (claim.error || !claim.data?.id) {
+      results.push({ language: dialog.language || "ru", grok: false, chars: 0, text: "", debug: { stage: "log" } });
+      continue;
+    }
+    const requestId = claim.data.id;
     const text = await askDispatcherGrok({
       config: grokConfig(dispatchPark),
       language: dialog.language || "ru",

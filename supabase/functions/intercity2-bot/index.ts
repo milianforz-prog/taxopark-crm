@@ -7717,8 +7717,14 @@ async function processDispatchProbe(body) {
   const dialogs = Array.isArray(body?.dialogs) ? body.dialogs.slice(0, 4) : [];
   const results = [];
   for (const dialog of dialogs) {
-    const requestId = crypto.randomUUID();
-    const text = await askDispatcherGrok({
+    const probeKey = "probe-" + crypto.randomUUID();
+    const claim = await sb.from("park_dispatch_log").insert({ park: dispatchPark, event_key: probeKey, pilot: true }).select("id").single();
+    if (claim.error || !claim.data?.id) {
+      results.push({ language: dialog.language || "ru", grok: false, chars: 0, text: "" });
+      continue;
+    }
+    const requestId = claim.data.id;
+    const opts = {
       config: grokConfig(dispatchPark),
       language: dialog.language || "ru",
       body: String(dialog.body || ""),
@@ -7726,7 +7732,8 @@ async function processDispatchProbe(body) {
       facts: dialog.facts && typeof dialog.facts === "object" ? dialog.facts : {},
       sb,
       requestId
-    });
+    };
+    const text = await askDispatcherGrok(opts);
     results.push({
       language: dialog.language || "ru",
       grok: !!text,

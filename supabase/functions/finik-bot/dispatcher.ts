@@ -249,6 +249,8 @@ export function grokSafeAnswer(text) {
   if (/https?:|www\.|\+?\d[\d\s\-()]{8,}\d|парол|код из смс|номер карты/i.test(s)) return "";
   if (/(я |мы )?(уже )?(вернул|вернули|возвращаю|отключил смену|поставил класс|подключил экспресс|готово, вернул)/i.test(s)) return "";
   if (/^(staff|topic|dispatch-v)/i.test(s)) return "";
+  if (/^(HTTP\s*)?[1-5]\d\d(\s+No Content)?$/i.test(s)) return "";
+  if (/^(ok|done|success|no content)$/i.test(s)) return "";
   return s;
 }
 export function photoBurstSkip(previousBodies, body) {
@@ -264,6 +266,7 @@ function usableGrokText(text) {
   if (!s) return "";
   if (/^\d+$/.test(s)) return "";
   if (/отправка не выполнена|dispatch-v[12]|поле ticket|topic\s*=\s*staff|проверяю версию/i.test(s)) return "";
+  if (/\b(staff|topic|ticket|webhook|dispatch-v)\b|\bPOST\b|park-dispatch|пустой текст|empty text|отправляю один/i.test(s)) return "";
   return s;
 }
 async function ticketHash(ticket) {
@@ -281,8 +284,7 @@ async function readAgentAnswer(agentId, key) {
   const messages = Array.isArray(body.messages) ? body.messages : [];
   for (let i = messages.length - 1; i >= 0; i--) {
     if (messages[i]?.type !== "assistant_message") continue;
-    const text = usableGrokText(messages[i].text);
-    if (text) return text;
+    return usableGrokText(messages[i].text);
   }
   return "";
 }
@@ -314,9 +316,9 @@ async function pollGrokAnswer(opts, cfg, hash, queued, until) {
       const status = String(info.status || "");
       if (status === "FINISHED" || status === "ERROR") {
         agentDone = true;
+        if (data?.topic === "staff") return "";
         const fromAgent = await readAgentAnswer(queued.agentId, cfg.key);
         if (fromAgent) return fromAgent;
-        if (data?.topic === "staff" && !fromAgent) return "";
       }
     }
   }
