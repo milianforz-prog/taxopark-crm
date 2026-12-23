@@ -33,7 +33,8 @@ grep -Fq 'Код не выдан. Owner может прописать' "$DIR/sta
 
 need park_add.ts \
   "missing_required_field_address" \
-  "contact_info: { phone, address }"
+  "contact_info:" \
+  "address"
 
 need index.ts \
   "missing_required_field_address" \
@@ -72,10 +73,8 @@ need index.ts \
   "classifyDriverRequest" \
   "SAPC|" \
   "SAPR|" \
-  "executeApprovedShiftOff" \
-  "notifyApprovalConfirmedWebhook" \
+  "runApprovedAction" \
   "shouldDeferAgentWake" \
-  "shouldWakeAgentAfterConfirm" \
   "textClaimsPrematureOps" \
   "APPROVAL_PENDING_SAFE_REPLY" \
   "rewritten_for_approval_gate" \
@@ -90,7 +89,6 @@ need approvals.ts \
   "staff_approval_confirmed" \
   "approval_required" \
   "shouldDeferAgentWake" \
-  "shouldWakeAgentAfterConfirm" \
   "textClaimsPrematureOps" \
   "кафрот" \
   "amountWithCharge" \
