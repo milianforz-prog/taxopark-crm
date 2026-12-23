@@ -314,7 +314,7 @@ export async function staffApprovalCard(sb, approvalId) {
     ]);
   } else if (row.status === "pending" && (!row.execution_result?.stage || row.execution_result?.stage === "planned")) {
     const buttons = decisionButtons(row.execution_result?.plan || {});
-    if (buttons?.confirm) kb.push([btn(buttons.confirm, `SAPC|${row.id}`)]);
+    if (buttons?.confirm) kb.push([btn(buttons.confirm, `SAPC|${row.id}|${row.execution_result?.plan?.version || 1}|${row.execution_result?.plan?.amount ?? ""}`)]);
     if (buttons?.change) kb.push([btn(buttons.change, `SAPN|${row.id}`)]);
     kb.push([
       btn("🔴 Отклонить", `SAPR|${row.id}`)

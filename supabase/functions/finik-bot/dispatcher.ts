@@ -22,22 +22,49 @@ function pick(lang, ru, ky, uz, tg) {
 function normText(body) {
   return String(body || "").toLowerCase().replace(/ё/g, "е").replace(/[’‘ʻʼ]/g, "'");
 }
+export function uzbekCyrillic(body) {
+  const s = String(body || "");
+  return /[ўЎ]/.test(s) || /бўл|пул|картани|ечиб|нима|керак|рахмат|салом|тушунтир|мумкин|йўқ|ҳа |қилинг|ёзинг/i.test(s);
+}
 export function detectReplyLanguage(body, saved) {
   const s = normText(body);
   if (/[өүң]|кантип|жатат|болбой|тушунтур|түшүндүр|акчаны|кушом|чечип|саламатсыз|эмнеге|кыргыз/.test(s)) return "ky";
   if (/\b(qanday|qancha|yechib|yechildi|bo'lmayapti|kartani|iltimos|rahmat|assalomu|tushuntir)\b/.test(s)) return "uz";
-  if (/[ӣӯҳқҷ]|барои чӣ|чӣ тавр|пул гирифт/.test(s)) return "tg";
+  if (uzbekCyrillic(body) && !/[ӣӯҷ]|барои чӣ|чӣ тавр/.test(s)) return "uz";
+  if (/[ӣӯҷ]|барои чӣ|чӣ тавр|пул гирифт/.test(s)) return "tg";
   if (saved === "ky" || saved === "uz" || saved === "tg" || saved === "ru") return saved;
   return "ru";
 }
-export function answerMatchesLanguage(text, lang) {
+export function answerMatchesLanguage(text, lang, body) {
   const s = String(text || "");
   if (!s) return false;
   if (!lang || lang === "ru") return !/[өүң]/.test(s) && !/\b(qanday|uchun|bo'ladi|yubormang)\b/i.test(s);
-  if (lang === "ky") return /[өүң]|жатат|кылыңыз|жазыңыз|чыгар|картаны|акча|суроо|текшер|саламат|жардам|кантип|кызматкер/i.test(s);
-  if (lang === "uz") return /\b(uchun|qiling|yozing|karta|pul|savol|bo'lsa|yubormang|yordam|assalomu)\b/i.test(s) || /o['‘]/.test(s);
-  if (lang === "tg") return /[ӣӯҳқҷ]|кунед|нависед|корт|пул|салом|кумак/i.test(s);
+  if (lang === "ky") return /[өүң]|жатат|кылыңыз|жазыңыз|чыгар|картаны|акча|суроо|текшер|саламат|жардам|кантип|кызматкер|смена|баланс/i.test(s);
+  if (lang === "uz") {
+    const cyr = uzbekCyrillic(body) || /[ўқғҳ]/.test(String(body || ""));
+    if (cyr) return /[ўқғҳ]|учун|қилинг|ёзинг|пул|карта|савол|ёрдам|салом|смена|баланс/i.test(s);
+    return /\b(uchun|qiling|yozing|karta|pul|savol|bo'lsa|yubormang|yordam|assalomu|smena|balans)\b/i.test(s) || /o['‘]/.test(s);
+  }
+  if (lang === "tg") return /[ӣӯҷ]|кунед|нависед|корт|пул|салом|кумак|баст|ҳисоб/i.test(s);
   return true;
+}
+export function waitNotice(lang, body) {
+  if (lang === "uz" && uzbekCyrillic(body)) return "Хабарингиз ходимда. Жавоб шу чатга келади.";
+  return pick(lang,
+    "Сообщение у сотрудника. Ответ придёт в этот чат.",
+    "Билдирүүңүз кызматкерде. Жооп ушул чатка келет.",
+    "Xabaringiz xodimda. Javob shu chatga keladi.",
+    "Паёми шумо назди корманд аст. Ҷавоб ба ҳамин чат меояд."
+  );
+}
+export function cashlessDoneNotice(lang, body) {
+  if (lang === "uz" && uzbekCyrillic(body)) return "Нақд буюртмалар ўчирилди. Энди фақат карта орқали тўланадиган буюртмалар келади.";
+  return pick(lang,
+    "Наличные заказы отключены. Теперь приходят заказы только по безналу, оплата картой.",
+    "Накталай буйрутмалар өчүрүлдү. Эми карта менен төлөнүүчү буйрутмалар гана келет.",
+    "Naqd buyurtmalar o‘chirildi. Endi faqat karta orqali to‘lanadigan buyurtmalar keladi.",
+    "Фармоишҳои нақдӣ хомӯш шуданд. Акнун танҳо фармоишҳои кортӣ меоянд."
+  );
 }
 export function emptyDriverReply(lang) {
   return pick(lang,
@@ -105,13 +132,47 @@ function depersonalizeFacts(facts) {
   const charges = Array.isArray(src.charges) ? src.charges.map((row)=>depersonalize(String(row || ""))) : [];
   return {
     class: src.class ?? null,
+    classSource: src.classSource ?? null,
     price: src.price ?? null,
-    shift: src.shift ?? null,
+    shiftPrice: src.shiftPrice ?? null,
+    shiftActive: src.shiftActive ?? null,
+    shiftEndedAt: src.shiftEndedAt ?? null,
+    balance: src.balance ?? null,
+    balanceLimit: src.balanceLimit ?? null,
     charges,
+    recentOps: Array.isArray(src.recentOps) ? src.recentOps.map((row)=>depersonalize(String(row || ""))).slice(-8) : [],
     car: depersonalize(String(src.car || "")),
     express: !!src.express,
-    bonus: depersonalize(String(src.bonus || ""))
+    cashless: !!src.cashless,
+    cashlessDone: !!src.cashlessDone,
+    bonus: depersonalize(String(src.bonus || "")),
+    plan: src.plan && typeof src.plan === "object" ? {
+      kind: src.plan.kind || "",
+      action: src.plan.action || "",
+      amount: src.plan.amount ?? null,
+      charged: src.plan.charged ?? null,
+      correct: src.plan.correct ?? null,
+      executable: !!src.plan.executable,
+      reason: depersonalize(String(src.plan.reason || ""))
+    } : null
   };
+}
+export function grokContext(language, question, history, facts) {
+  return [
+    "Ты диспетчер таксопарка. Ответь водителю сам, полным текстом, на языке текущего сообщения.",
+    "Язык ответа: " + (language || "ru") + ". Если сообщение на узбекской кириллице, отвечай узбекской кириллицей, не таджикским.",
+    "Пойми смысл даже с ошибками. Учти всю историю. Опирайся только на факты ниже.",
+    "Можно объяснять баланс, карту, вывод, тариф, списания, смену и лимит. Не проси номер карты, коды, документы и реквизиты.",
+    "Не утверждай, что деньги уже вернули, смену отключили или класс сменили, если в фактах этого нет.",
+    "Если смена уже выключена, скажи что повторно отключать не нужно.",
+    "Если «я отключил смену» — это сообщение о факте, не просьба отключить.",
+    "Возврат, класс, смена, лимит, экспресс и способы оплаты готовишь как решение сотруднику, сам не выполняешь.",
+    "Исключение уже отражено в фактах: если cashlessDone=true, наличные заказы уже выключены.",
+    "Верни только текст ответа водителю. Без служебных пометок.",
+    "Вопрос: " + question,
+    "История: " + JSON.stringify(history || []),
+    "Факты: " + JSON.stringify(facts || {})
+  ].join("\n");
 }
 export function driverReply(plan, facts, lang, body, history) {
   const language = lang === "ky" || lang === "uz" || lang === "tg" ? lang : "ru";
@@ -184,9 +245,10 @@ export function driverReply(plan, facts, lang, body, history) {
 }
 export function grokSafeAnswer(text) {
   const s = String(text || "").trim();
-  if (s.length < 3 || s.length > 1200) return "";
-  if (/https?:|www\.|\+?\d[\d\s\-()]{8,}\d|парол|код из смс/i.test(s)) return "";
-  if (/(вернул|возвращаю|отключил смену|поставил класс|подключил экспресс|готово, вернул)/i.test(s)) return "";
+  if (s.length < 8 || s.length > 1200) return "";
+  if (/https?:|www\.|\+?\d[\d\s\-()]{8,}\d|парол|код из смс|номер карты/i.test(s)) return "";
+  if (/(я |мы )?(уже )?(вернул|вернули|возвращаю|отключил смену|поставил класс|подключил экспресс|готово, вернул)/i.test(s)) return "";
+  if (/^(staff|topic|dispatch-v)/i.test(s)) return "";
   return s;
 }
 export function photoBurstSkip(previousBodies, body) {
@@ -237,47 +299,60 @@ async function postGrok(cfg, payload) {
   try { data = JSON.parse(raw); } catch { data = null; }
   return { ok: res.ok, agentId: data?.backgroundComposerId ? String(data.backgroundComposerId) : "", data, raw };
 }
+async function pollGrokAnswer(opts, cfg, hash, queued, until) {
+  let agentDone = false;
+  while (Date.now() < until) {
+    await new Promise((ok)=>setTimeout(ok, 1600));
+    const { data } = await opts.sb.from("park_grok_exchange").select("answer,topic").eq("request_id", opts.requestId).eq("ticket_hash", hash).maybeSingle();
+    if (data?.topic && data.topic !== "staff") {
+      const saved = usableGrokText(data.answer);
+      if (saved) return saved;
+    }
+    if (!agentDone && queued.agentId) {
+      const st = await fetch("https://api.cursor.com/v0/agents/" + queued.agentId, { headers: { Authorization: "Bearer " + cfg.key }, signal: AbortSignal.timeout(8000) });
+      const info = st.ok ? await st.json().catch(()=>({})) : {};
+      const status = String(info.status || "");
+      if (status === "FINISHED" || status === "ERROR") {
+        agentDone = true;
+        const fromAgent = await readAgentAnswer(queued.agentId, cfg.key);
+        if (fromAgent) return fromAgent;
+        if (data?.topic === "staff" && !fromAgent) return "";
+      }
+    }
+  }
+  return "";
+}
 export async function askDispatcherGrok(opts) {
   const cfg = opts.config;
   if (!cfg?.url || !cfg?.key || !opts.sb || !opts.requestId) return "";
   const question = depersonalize(opts.body);
-  const history = (opts.history || []).map(depersonalize).slice(-6);
+  const history = (opts.history || []).map(depersonalize).slice(-8);
   const facts = depersonalizeFacts(opts.facts);
   const ticket = Array.from(crypto.getRandomValues(new Uint8Array(32)), (x)=>x.toString(16).padStart(2, "0")).join("");
   const hash = await ticketHash(ticket);
-  const { error } = await opts.sb.from("park_grok_exchange").insert({ ticket_hash: hash, request_id: opts.requestId });
+  const expires = new Date(Date.now() + 180000).toISOString();
+  const { error } = await opts.sb.from("park_grok_exchange").insert({ ticket_hash: hash, request_id: opts.requestId, expires_at: expires });
   if (error) return "";
   try {
-    const queued = await postGrok(cfg, {
+    const payload = {
       version: "dispatch-v1",
       ticket,
       language: opts.language || "ru",
       question,
       history,
-      facts
-    });
-    if (!queued.ok) return "";
-    const until = Date.now() + 28000;
-    let agentDone = false;
-    while (Date.now() < until) {
-      await new Promise((ok)=>setTimeout(ok, 1600));
-      const { data } = await opts.sb.from("park_grok_exchange").select("answer,topic").eq("request_id", opts.requestId).eq("ticket_hash", hash).maybeSingle();
-      if (data?.topic && data.topic !== "staff") {
-        const saved = usableGrokText(data.answer);
-        if (saved) return saved;
-      }
-      if (data?.topic === "staff") return "";
-      if (!agentDone && queued.agentId) {
-        const st = await fetch("https://api.cursor.com/v0/agents/" + queued.agentId, { headers: { Authorization: "Bearer " + cfg.key }, signal: AbortSignal.timeout(8000) });
-        const info = st.ok ? await st.json().catch(()=>({})) : {};
-        if (String(info.status || "") === "FINISHED") {
-          agentDone = true;
-          const fromAgent = await readAgentAnswer(queued.agentId, cfg.key);
-          if (fromAgent) return fromAgent;
-        }
-      }
+      facts,
+      context: grokContext(opts.language || "ru", question, history, facts)
+    };
+    let queued = await postGrok(cfg, payload);
+    if (!queued.ok) {
+      await new Promise((ok)=>setTimeout(ok, 2000));
+      queued = await postGrok(cfg, payload);
     }
-    return "";
+    if (!queued.ok) return "";
+    const first = await pollGrokAnswer(opts, cfg, hash, queued, Date.now() + 40000);
+    if (first) return first;
+    const late = await pollGrokAnswer(opts, cfg, hash, queued, Date.now() + 50000);
+    return late || "";
   } catch {
     return "";
   } finally {

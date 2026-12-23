@@ -39,10 +39,22 @@ export function tariffChargeQuestion(body) {
   const aboutCharge = /смен|спис|снял|сним|снима|удерж|переплат/.test(x);
   return aboutClass && aboutCharge;
 }
+export function cashlessAsk(body) {
+  const x = norm(body);
+  const cashless = /безнал|безналич|бзна|только\s+(с\s+)?карт|оплат[аыуе]\s+карт|карт[аой]+\s+оплат|card only|naqd emas/.test(x);
+  const change = /помен|смен|сдела|задел|включ|отключ|убери|оставь|только|можно|постав|перевед|хочу|нужн/.test(x);
+  return cashless && change;
+}
+export function shiftAlreadyOffAsk(body) {
+  const x = norm(body);
+  return /я\s+(сам\s+)?отключ|сам\s+отключ|уже\s+отключ|смену\s+отключил|отключил\s+смен/.test(x) && !/отключите|выключите|отключи\s+мне|прошу\s+отключ/.test(x);
+}
 export function requestKind(body) {
   const x = norm(body);
-  if (/отключ[а-я]*\s+смен|выключ[а-я]*\s+смен|смен[а-я]*\s+отключ|смен[а-я]*\s+выключ|өчүр|o'chir/.test(x)) return "shift_off";
-  if (/наличн|безнал|только карт|naqd/.test(x) && /отключ|убери|оставь|только/.test(x)) return "cashless";
+  if (shiftAlreadyOffAsk(body)) return "info";
+  if (/отключ[а-я]*\s+(?:мне\s+)?смен|выключ[а-я]*\s+(?:мне\s+)?смен|смен[а-я]*\s+отключ|смен[а-я]*\s+выключ|өчүр|o'chir/.test(x)) return "shift_off";
+  if (cashlessAsk(body)) return "cashless";
+  if (/лимит/.test(x) && /постав|настро|исправ|увелич|поменя|заправ|таксиметр|таксометр/.test(x)) return "limit";
   if (/экспресс|express/.test(x) && /подключ|включ|кош|ulang|уланыз/.test(x)) return "express";
   if (requestedClass(body) && /поменя|смен|исправ|постав|перевед|измени|класс|тариф/.test(x)) return "class";
   const ask = refundAsk(body);
@@ -52,7 +64,7 @@ export function requestKind(body) {
   return "chat";
 }
 export function needsStaff(kind) {
-  return kind === "refund" || kind === "class" || kind === "shift_off" || kind === "cashless" || kind === "express";
+  return kind === "refund" || kind === "class" || kind === "shift_off" || kind === "cashless" || kind === "express" || kind === "limit";
 }
 export function buildDecision(input) {
   const kind = requestKind(input.body);
@@ -61,6 +73,7 @@ export function buildDecision(input) {
   const cls = CLASS_LABEL[input.carClass] || input.carClass || "не указан";
   const base = {
     protocol: "decision-v2",
+    version: 1,
     kind,
     driverLabel: input.driverLabel || "Водитель",
     carLine,
@@ -104,6 +117,7 @@ export function buildDecision(input) {
   }
   if (kind === "shift_off") return { ...base, action: "shift_off", executable: true, reason: "Водитель просит отключить текущую смену." };
   if (kind === "cashless") return { ...base, action: "cashless", executable: false, reason: "Способ оплаты сотрудник проверяет вручную. Автоматически не меняю." };
+  if (kind === "limit") return { ...base, action: "limit", executable: false, reason: "Водитель просит проверить или изменить лимит. Сам лимит не меняю." };
   if (kind === "express") return { ...base, action: "express", executable: true, reason: "Водитель просит подключить Экспресс на привязанной машине." };
   return { ...base, action: "none", executable: false, reason: "" };
 }
@@ -126,7 +140,7 @@ export function decisionCard(plan) {
     lines.push("📝 Отключить текущую смену. Новые ежедневные списания по ней остановятся.");
   } else if (plan.action === "express") {
     lines.push("📝 Подключить Экспресс на этой машине. Класс и цена смены не меняются.");
-  } else if (plan.action === "cashless") {
+  } else if (plan.action === "cashless" || plan.action === "limit") {
     lines.push("📝 " + plan.reason);
   } else if (plan.reason) {
     lines.push("📝 " + plan.reason);

@@ -382,11 +382,7 @@ export async function enableExpressCategory(sb, p, driverId) {
   const licenses = { ...body.vehicle_licenses || {} };
   const sts = String(licenses.registration_certificate || "").trim();
   const vin = String((body.vehicle_specifications || {}).vin || "").trim();
-  if (!sts) {
-    if (!vin) throw new Error("Fleet: пустые СТС и VIN — нельзя обновить categories авто");
-    licenses.registration_certificate = vin;
-    body.vehicle_licenses = licenses;
-  }
+  if (!sts) throw new Error("Fleet: пустой СТС — категорию не меняю и документы не подменяю");
   await putFleetVehicle(p, vehicleId, body);
   const verify = await getFleetVehicle(p, vehicleId);
   const verified = Array.isArray(verify.park_profile?.categories) ? verify.park_profile.categories.map(String) : [];
@@ -432,15 +428,7 @@ export async function enableExpressCategory(sb, p, driverId) {
     };
     const sts = String(licenses.registration_certificate || "").trim();
     const vin = String((body.vehicle_specifications || {}).vin || "").trim();
-    if (approved && !sts) throw Error("missing registration certificate");
-    if (!sts) {
-      if (!vin) {
-        throw new Error("Fleet: пустые СТС и VIN — нельзя обновить categories авто");
-      }
-      licenses.registration_certificate = vin;
-      body.vehicle_licenses = licenses;
-      console.warn(`setDriverCarClass: empty STS → filled from VIN for vehicle ${vehicleId}`);
-    }
+    if (!sts) throw new Error("Fleet: пустой СТС — класс не меняю и документы не подменяю");
     await putFleetVehicle(p, vehicleId, body);
     const verify = await getFleetVehicle(p, vehicleId);
     const verified = Array.isArray(verify.park_profile?.categories) ? verify.park_profile.categories.map(String) : [];
@@ -457,7 +445,7 @@ export async function enableExpressCategory(sb, p, driverId) {
   }
   const { error: crmErr } = await sb.from("drivers").update({
     car_class: carClass,
-    car_class_source: "catalog",
+    car_class_source: "manual",
     updated_at: new Date().toISOString()
   }).eq("id", driverId).eq("park_id", p.id);
   if (crmErr) throw new Error(`CRM car_class: ${crmErr.message}`);

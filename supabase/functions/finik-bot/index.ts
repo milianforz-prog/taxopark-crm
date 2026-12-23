@@ -1,4 +1,4 @@
-import { answerMatchesLanguage, askDispatcherGrok, buildDecision, detectReplyLanguage, driverReply, emptyDriverReply, needsStaff, photoBurstSkip } from "./dispatcher.ts";
+import { answerMatchesLanguage, askDispatcherGrok, buildDecision, cashlessDoneNotice, detectReplyLanguage, needsStaff, photoBurstSkip, waitNotice } from "./dispatcher.ts";
 import { factAnswer, factTopic } from "./dispatcher_facts.ts";
 import { refundDuplicateCharge } from "./refund.ts";
 import { checkPrice } from "./price_check.ts";
@@ -1009,7 +1009,7 @@ async function resolveShiftOffer(p, driverId, driver) {
   }
   let fixed = 0;
   for (const row of data || []){
-    if (row.car_class_source === "catalog" && row.car_class && CAR_CLASSES.includes(row.car_class)) {
+    if ((row.car_class_source === "catalog" || row.car_class_source === "manual") && row.car_class && CAR_CLASSES.includes(row.car_class)) {
       continue; // lock
     }
     const resolved = resolveClassFromCar(row.car_brand ? String(row.car_brand) : null, row.car_model ? String(row.car_model) : null, undefined, undefined, row.car ? String(row.car) : null);
@@ -1024,7 +1024,7 @@ async function resolveShiftOffer(p, driverId, driver) {
   return fixed;
 }
 function isCatalogLocked(d) {
-  return !!(d.car_class && d.car_class_source === "catalog" && CAR_CLASSES.includes(d.car_class));
+  return !!(d.car_class && (d.car_class_source === "catalog" || d.car_class_source === "manual") && CAR_CLASSES.includes(d.car_class));
 }
 /** Записать класс ТОЛЬКО из каталога; Fleet sync это поле не трогает. */ async function persistCatalogClass(driverId, patch) {
   const row = {
@@ -2397,7 +2397,7 @@ async function notifyStaffDriverMessage(row, pilot = false) {
         answered_at: new Date().toISOString(),
         answered_by: "bot:ai"
       }).eq("id", row.id).is("answered_at", null);
-    }, !kinds.length && withdrawal ? WITHDRAWAL_MINUTE_REPLY : undefined);
+    }, undefined);
     return true;
   }
   if (mode !== "pilot" && mode !== "legacy") return true;
@@ -3596,7 +3596,7 @@ async function helpFacts(chat, kind) {
     const link = ()=>sb.from("finik_telegram").select("driver_id").eq("telegram_id", chat).maybeSingle();
     const id = (await link()).data?.driver_id;
     if (!id) return "";
-    const { data: d } = await sb.from("drivers").select("car_class").eq("id", id).eq("park_id", p.id).single();
+    const { data: d } = await sb.from("drivers").select("car_class, car_class_source, balance").eq("id", id).eq("park_id", p.id).single();
     if (!d) return "";
     const { data: x, error } = await sb.from("shifts").select("started_at,source,price,telegram_id").eq("driver_id", id).eq("park_id", p.id).eq("status", "active").maybeSingle();
     if (error || (await link()).data?.driver_id !== id) return "";
@@ -3672,8 +3672,9 @@ async function loadDispatchFacts(chat, body) {
   const p = await park();
   const link = p ? (await sb.from("finik_telegram").select("driver_id").eq("telegram_id", chat).maybeSingle()).data : null;
   const driverId = link?.driver_id || "";
-  const driver = driverId && p ? (await sb.from("drivers").select("car_class").eq("id", driverId).eq("park_id", p.id).maybeSingle()).data : null;
-  const shift = driverId && p ? (await sb.from("shifts").select("price,status").eq("driver_id", driverId).eq("park_id", p.id).eq("status", "active").maybeSingle()).data : null;
+  const driver = driverId && p ? (await sb.from("drivers").select("car_class, car_class_source, balance").eq("id", driverId).eq("park_id", p.id).maybeSingle()).data : null;
+  const shift = driverId && p ? (await sb.from("shifts").select("price,status,ended_at").eq("driver_id", driverId).eq("park_id", p.id).eq("status", "active").maybeSingle()).data : null;
+  const ended = !shift && driverId && p ? (await sb.from("shifts").select("ended_at,price,status").eq("driver_id", driverId).eq("park_id", p.id).eq("status", "ended").order("ended_at", { ascending: false }).limit(1).maybeSingle()).data : null;
   const car = driverId && p ? await driverBoundCar(p, driverId) : null;
   const carClass = driver?.car_class || "";
   const priceRow = carClass ? (await sb.from("finik_shift_class_prices").select("price").eq("car_class", carClass).maybeSingle()).data : null;
@@ -3716,6 +3717,13 @@ async function loadDispatchFacts(chat, body) {
     charges,
     bonusLine,
     expressOn: cats.some((c)=>String(c).toLowerCase() === "express" || /express/i.test(String(c))),
+    classSource: driver?.car_class_source || "",
+    balance: driver?.balance == null ? null : Number(driver.balance),
+    balanceLimit: null,
+    shiftEndedAt: ended?.ended_at || null,
+    recentOps: transactions.slice().sort((a, b)=>Date.parse(b.event_at) - Date.parse(a.event_at)).slice(0, 8).map((row)=>String(row.event_at).slice(0, 16) + " " + Number(row.amount) + " " + String(row.description || "")),
+    cashless: false,
+    cashlessDone: false,
     body
   };
 }
@@ -3765,10 +3773,10 @@ async function cloudDispatch(chat, event, body, pilot, staffOnly, handoff, canSe
   const lang = detectReplyLanguage(body, currentLanguage() ?? "ru");
   const enabled = !pilot && !!grokConfig(dispatchPark);
   const kind = pilot || preset ? "" : helpTopic(body);
-  const eligible = enabled && !kind && !staffOnly && !preset && !!safeQuestion(body);
+  const eligible = enabled && !staffOnly && !preset;
   const respond = async ()=>{
     let reply = "", topic = null;
-    let source = "template";
+    let source = "waiting";
     let hold = false;
     if (!pilot && !preset) {
       try {
@@ -3783,6 +3791,7 @@ async function cloudDispatch(chat, event, body, pilot, staffOnly, handoff, canSe
           driverLabel: "Водитель"
         });
         hold = needsStaff(plan.kind) || (plan.kind === "refund" && !plan.statusOnly);
+        if (plan.kind === "shift_off" && !facts.shiftActive) hold = false;
         if (/^📷/.test(String(body || ""))) {
           try {
             const prevPhotos = await sb.from("finik_messages").select("id, body").eq("driver_telegram_id", chat).eq("direction", "in").order("created_at", { ascending: false }).limit(8);
@@ -3791,24 +3800,62 @@ async function cloudDispatch(chat, event, body, pilot, staffOnly, handoff, canSe
             if (photoBurstSkip(previousBodies, body)) return finish("photo_burst");
           } catch {}
         }
+        try {
+          const latest = await sb.from("finik_messages").select("driver_tg_message_id").eq("driver_telegram_id", chat).eq("direction", "in").order("created_at", { ascending: false }).limit(1).maybeSingle();
+          const latestTg = Number(latest.data?.driver_tg_message_id);
+          const eventTg = Number(event);
+          if (Number.isSafeInteger(latestTg) && Number.isSafeInteger(eventTg) && latestTg > eventTg) return finish("coalesced", { model: "coalesced" });
+        } catch {}
         let history = [];
         try {
-          const prev = await sb.from("finik_messages").select("body,direction").eq("driver_telegram_id", chat).order("created_at", { ascending: false }).limit(6);
+          const prev = await sb.from("finik_messages").select("body,direction").eq("driver_telegram_id", chat).order("created_at", { ascending: false }).limit(10);
           history = (prev.data || []).map((r)=>r.body).reverse();
         } catch {}
-        const local = driverReply(plan, facts, lang, body, history);
+        
         const grokRaw = enabled ? await askDispatcherGrok({
           config: grokConfig(dispatchPark),
           language: lang,
           body,
           history,
-          facts: { class: facts.carClass, price: facts.correctPrice, shift: facts.shiftPrice, charges: facts.charges, car: facts.carLine, express: facts.expressOn, bonus: facts.bonusLine },
+          facts: {
+            class: facts.carClass,
+            classSource: facts.classSource,
+            price: facts.correctPrice,
+            shiftPrice: facts.shiftPrice,
+            shiftActive: facts.shiftActive,
+            shiftEndedAt: facts.shiftEndedAt,
+            balance: facts.balance,
+            balanceLimit: facts.balanceLimit,
+            charges: facts.charges,
+            recentOps: facts.recentOps,
+            car: facts.carLine,
+            express: facts.expressOn,
+            cashless: facts.cashless,
+            cashlessDone: facts.cashlessDone,
+            bonus: facts.bonusLine,
+            plan: { kind: plan.kind, action: plan.action, amount: plan.amount, charged: plan.charged, correct: plan.correct, executable: plan.executable, reason: plan.reason }
+          },
           sb,
           requestId: claim.id
         }) : "";
-        const grok = grokRaw && answerMatchesLanguage(grokRaw, lang) ? grokRaw : "";
-        reply = grok || local;
-        source = grok ? "grok" : "template";
+        const grok = grokRaw && answerMatchesLanguage(grokRaw, lang, body) ? grokRaw : "";
+        if (grok) {
+          reply = grok;
+          source = "grok";
+        } else if (facts.cashlessDone) {
+          reply = cashlessDoneNotice(lang, body);
+          source = "action";
+        } else {
+          let recentWait = false;
+          try {
+            const lastOut = await sb.from("finik_messages").select("body, created_at").eq("driver_telegram_id", chat).eq("direction", "out").order("created_at", { ascending: false }).limit(1).maybeSingle();
+            const notice = waitNotice(lang, body);
+            recentWait = !!(lastOut.data && lastOut.data.body === notice && Date.parse(lastOut.data.created_at) > Date.now() - 20 * 60000);
+          } catch {}
+          if (recentWait) return finish("waiting", { model: "waiting" });
+          reply = waitNotice(lang, body);
+          source = "waiting";
+        }
         topic = hold ? null : 0;
         if (hold) {
           const approval = await getApprovalByMessageIdSafe(chat, event);
@@ -3820,20 +3867,20 @@ async function cloudDispatch(chat, event, body, pilot, staffOnly, handoff, canSe
       }
     }
     if (enabled && await driverRepliesPaused(sb)) return finish("suppressed");
-    const resolved = topic !== null && !hold;
+    const resolved = source === "grok" && !hold;
     if (pilot && !resolved) return finish("pilot_failed");
     const ready = resolved || await handoff(claim.id);
     if (!await canSend()) return finish("suppressed");
-    if (!reply) reply = emptyDriverReply(lang);
+    if (!reply) reply = waitNotice(lang, body);
     const text = withLanguage(lang, ()=>dispatchText(reply));
     const mid = await dispatchTelegram(chat, text);
     if (!mid) {
       if (!pilot) await handoff(claim.id);
       return finish("unconfirmed", { model: "unconfirmed" });
     }
-    await finish(hold ? "staff" : "delivered", {
+    await finish(source === "waiting" ? "waiting" : hold ? "staff" : "delivered", {
       topic,
-      model: hold ? "approval" : source,
+      model: source === "grok" ? "grok" : source === "waiting" ? "waiting" : source === "action" ? "action" : hold ? "approval" : source,
       sent_id: mid
     });
     await record(text, mid, resolved);
@@ -4676,7 +4723,7 @@ async function runApprovedAction(p, driverId, target, body, created, savedPlan) 
     const after = (await driver()).data;
     const updated = await active();
     const bound = await driverBoundCar(p, driverId);
-    if (!after || after.car_class !== cls || after.car_class_source !== "catalog" || bound?.id !== car.id || change.vehicleId !== car.id || change.shiftPrice !== price || updated.error || updated.data?.id !== shift?.id || updated.data && Number(updated.data.price) !== price) throw Error("verify");
+    if (!after || after.car_class !== cls || after.car_class_source !== "manual" || bound?.id !== car.id || change.vehicleId !== car.id || change.shiftPrice !== price || updated.error || updated.data?.id !== shift?.id || updated.data && Number(updated.data.price) !== price) throw Error("verify");
     const result = "Установлен класс «" + CAR_CLASS_LABEL[cls] + "». Стоимость смены — " + price + " ₽ в день.";
     return {
       summary: result + (shift ? " Цена активной смены проверена." : " Активной смены нет.") + " Прошлые списания не менялись.",
@@ -4729,6 +4776,7 @@ async function acceptStaffRefundAmount(chat, tgId, staff, payload, raw) {
     await send(chat, "Списание в Fleet изменилось. Нужна новая карточка. Деньги не двигались.");
     return;
   }
+  plan.version = Number(saved.version || 1) + 1;
   await sb.from("finik_staff_approvals").update({
     execution_result: { protocol: "decision-v2", stage: "planned", plan }
   }).eq("id", approvalId).eq("status", "pending").eq("execution_result->>stage", "planned");
@@ -4844,7 +4892,7 @@ async function onStaffCallback(cq, staff, alsoDriver) {
     return;
   }
   if (data.startsWith("SAPC|") || data.startsWith("SAPM|") || data.startsWith("SAPQ|")) {
-    const approvalId = data.slice(5);
+    const approvalId = data.split("|")[1];
     const table = ()=>sb.from("finik_staff_approvals");
     const show = async ()=>{
       const [text, kb] = await staffApprovalCard(sb, approvalId);
@@ -4890,6 +4938,23 @@ async function onStaffCallback(cq, staff, alsoDriver) {
     const audit = !savedRefund && pending.kinds.join() === "pricing" && isPriceCheck(body);
     if (recheck && !audit) return answer(cq.id, "Нужно проверить обращение вручную", true);
     const savedPlan = pending.execution_result?.plan || null;
+    if (savedPlan?.action === "refund" && data.startsWith("SAPC|")) {
+      const parts = data.split("|");
+      const shown = parts[3] !== undefined && parts[3] !== "" ? Number(parts[3]) : null;
+      const ver = parts[2] || "";
+      if (shown == null) {
+        const rows = cq.message?.reply_markup?.inline_keyboard || [];
+        for (const row of rows) for (const b of row || []) {
+          if (String(b.callback_data || "") !== data) continue;
+          const m = String(b.text || "").match(/(\d+(?:[.,]\d+)?)/);
+          if (m) shown = Number(m[1].replace(",", "."));
+        }
+      }
+      if (shown == null || Math.abs(shown - Number(savedPlan.amount)) > 0.009 || (ver && String(savedPlan.version || 1) !== ver) || (!ver && Number(savedPlan.version || 1) > 1)) {
+        await answer(cq.id, "Эта кнопка устарела. Откройте карточку заново. Деньги не менялись.", true);
+        return show();
+      }
+    }
     const started = {
       protocol: "decision-v2",
       stage: "running",
@@ -7681,6 +7746,31 @@ async function sendPlainWithRetry(chat, text) {
     pause_unchanged: true
   };
 }
+
+async function processDispatchProbe(body) {
+  const dialogs = Array.isArray(body?.dialogs) ? body.dialogs.slice(0, 4) : [];
+  const results = [];
+  for (const dialog of dialogs) {
+    const requestId = crypto.randomUUID();
+    const text = await askDispatcherGrok({
+      config: grokConfig(dispatchPark),
+      language: dialog.language || "ru",
+      body: String(dialog.body || ""),
+      history: Array.isArray(dialog.history) ? dialog.history : [],
+      facts: dialog.facts && typeof dialog.facts === "object" ? dialog.facts : {},
+      sb,
+      requestId
+    });
+    results.push({
+      language: dialog.language || "ru",
+      grok: !!text,
+      chars: text ? text.length : 0,
+      text: text || ""
+    });
+  }
+  return { park: dispatchPark, results };
+}
+
 // ---------- HTTP ----------
 Deno.serve(async (req)=>{
   const url = new URL(req.url);
@@ -7828,7 +7918,7 @@ Deno.serve(async (req)=>{
     }
   }
   // Внутренние задачи (cron / ручной вызов).
-  if (task === "vpn_billing" || task === "shift_report" || task === "shift_billing" || task === "import_active_shifts" || task === "referral_settle" || task === "driver_referral_settle" || task === "percent3_charge1500" || task === "dispatch_inbox" || task === "dispatch_thread" || task === "dispatch_reply" || task === "dispatch_mark" || task === "dispatch_stale_ack" || task === "staff_approval_backfill") {
+  if (task === "vpn_billing" || task === "shift_report" || task === "shift_billing" || task === "import_active_shifts" || task === "referral_settle" || task === "driver_referral_settle" || task === "percent3_charge1500" || task === "dispatch_inbox" || task === "dispatch_thread" || task === "dispatch_reply" || task === "dispatch_mark" || task === "dispatch_stale_ack" || task === "staff_approval_backfill" || task === "dispatch_probe") {
     try {
       await ensureBotSettings();
     } catch  {
@@ -8045,6 +8135,14 @@ Deno.serve(async (req)=>{
       ].includes(String(task)) && !await allowOldDispatcher()) return new Response("dispatcher inactive", {
         status: 409
       });
+
+      if (task === "dispatch_probe") {
+        const body = req.method === "POST" ? await req.json().catch(()=>({})) : {};
+        const result = await processDispatchProbe(body);
+        return new Response(JSON.stringify({ ok: true, ...result }), {
+          headers: { "Content-Type": "application/json" }
+        });
+      }
       if (task === "dispatch_inbox") {
         const result = await processDispatchInbox(url);
         return new Response(JSON.stringify({

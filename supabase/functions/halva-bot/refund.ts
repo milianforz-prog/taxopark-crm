@@ -117,10 +117,7 @@ export function findDuplicateExtras(transactions) {
       if (gap > 15 * 60000) break;
       if (-Number(second.amount) !== amount) continue;
       if (!isScheduleDebit(second) && !isShiftDebit(second)) continue;
-      const firstClock = msk(first.event_at);
-      const secondClock = msk(second.event_at);
-      const midnightPair = firstClock.day !== secondClock.day && ((firstClock.label.slice(-5) >= "23:45" && secondClock.label.slice(-5) <= "00:15") || (secondClock.label.slice(-5) >= "23:45" && firstClock.label.slice(-5) <= "00:15"));
-      if (!sameMskDay(first.event_at, second.event_at) && !midnightPair) continue;
+      if (!sameMskDay(first.event_at, second.event_at)) continue;
       extras.push({ first, extra: second, amount, at: Date.parse(second.event_at) });
       break;
     }
@@ -157,7 +154,16 @@ function shiftDebits(transactions) {
   return transactions.filter((t)=>isShiftDebit(t) && t.id && t.event_at).sort((a, b)=>Date.parse(b.event_at) - Date.parse(a.event_at));
 }
 function alreadyRefunded(transactions, txId, amount) {
-  return transactions.some((t)=>Number(t.amount) === amount && (String(t.description || "").includes(String(txId)) || isRefundCredit(t)));
+  return transactions.some((t)=>Number(t.amount) === amount && String(t.description || "").includes(String(txId)));
+}
+export function priorCompensationBlock(transactions, txId, amount) {
+  const credits = (transactions || []).filter(isRefundCredit);
+  const tied = credits.filter((c)=>String(c.description || "").includes(String(txId)));
+  if (tied.length > 1) return "По этому списанию уже есть несколько компенсаций. Выплату не делаю.";
+  if (tied.length === 1) return "По этому списанию компенсация уже есть. Повторно не возвращаю.";
+  const same = credits.filter((c)=>Math.abs(Number(c.amount) - Number(amount)) < 0.009);
+  if (same.length) return "Есть компенсация на ту же сумму без привязки к этому списанию. Выплату блокирую, пока сотрудник не сверит.";
+  return "";
 }
 function fail(reason, extra = {}) {
   return { ok: false, executable: false, reason, ...extra };
@@ -214,6 +220,8 @@ export function planRefund(transactions, body, ctx = {}) {
     const extra = open[0];
     if (ask.refundAmount != null && ask.refundAmount !== extra.amount) return fail("Запрошено " + money(ask.refundAmount) + " ₽, а повторное списание " + money(extra.amount) + " ₽.");
     if (alreadyRefunded(transactions, extra.extra.id, extra.amount)) return fail("Этот повтор уже возвращён.", { already: true });
+    const blockedDup = priorCompensationBlock(transactions, extra.extra.id, extra.amount);
+    if (blockedDup) return fail(blockedDup);
     return {
       ok: true,
       executable: true,
@@ -238,6 +246,8 @@ export function planRefund(transactions, body, ctx = {}) {
     const remain = overs.length - covered;
     if (remain <= 0) return fail("Разница по этим списаниям уже возвращена.", { already: true });
     const amount = Math.round(remain * one * 100) / 100;
+    const blockedDiff = priorCompensationBlock(transactions, overs[0].id, amount);
+    if (blockedDiff) return fail(blockedDiff);
     return {
       ok: true,
       executable: true,
@@ -268,6 +278,8 @@ export function planRefund(transactions, body, ctx = {}) {
     if (transactions.some((t)=>String(t.description || "").includes(String(charge.id)) && Number(t.amount) === diff)) {
       return fail("Разница по этому списанию уже возвращена.", { already: true });
     }
+    const blockedOne = priorCompensationBlock(transactions, charge.id, diff);
+    if (blockedOne) return fail(blockedOne);
     return {
       ok: true,
       executable: true,
@@ -287,6 +299,8 @@ export function planRefund(transactions, body, ctx = {}) {
     const open = unreimbursedExtras(transactions).filter((extra)=>extra.amount === ask.refundAmount);
     if (open.length === 1 && (diff <= 0 || Math.abs(ask.refundAmount - charged) > 0.009)) {
       const extra = open[0];
+      const blockedAsk = priorCompensationBlock(transactions, extra.extra.id, extra.amount);
+      if (blockedAsk) return fail(blockedAsk);
       return {
         ok: true,
         executable: true,
@@ -348,6 +362,8 @@ export async function refundDuplicateCharge(opts) {
   const transactions = await listTransactions(fleet, park, driverId, from.toISOString(), until.toISOString());
   const plan = planRefund(transactions, body, { correctPrice, shiftPrice });
   if (!plan.ok || !plan.executable) return { summary: (plan.reason || "Возврат не выполнен.") + " Деньги не менялись.", reply: "", complete: false, plan };
+  const blocked = priorCompensationBlock(transactions, plan.txId, plan.amount);
+  if (blocked) return { summary: blocked + " Деньги не менялись.", reply: "", complete: false, plan };
   if (expected && (Number(expected.amount) !== plan.amount || String(expected.txId) !== String(plan.txId))) {
     return { summary: "Перед возвратом Fleet показал другую сумму или другое списание. Деньги не менялись.", reply: "", complete: false, plan };
   }
