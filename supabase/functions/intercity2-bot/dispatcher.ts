@@ -85,30 +85,91 @@ export function photoBurstSkip(previousBodies, body) {
   const recent = (previousBodies || []).filter((x)=>/^📷/.test(String(x || "")));
   return recent.length >= 1 && captionless;
 }
+function usableGrokText(text) {
+  const s = grokSafeAnswer(text);
+  if (!s) return "";
+  if (/^\d+$/.test(s)) return "";
+  if (/отправка не выполнена|dispatch-v[12]|поле ticket|topic\s*=\s*staff|проверяю версию/i.test(s)) return "";
+  return s;
+}
+async function ticketHash(ticket) {
+  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(ticket));
+  return Array.from(new Uint8Array(buf), (x)=>x.toString(16).padStart(2, "0")).join("");
+}
+async function readAgentAnswer(agentId, key) {
+  if (!agentId) return "";
+  const conv = await fetch("https://api.cursor.com/v0/agents/" + agentId + "/conversation", {
+    headers: { Authorization: "Bearer " + key },
+    signal: AbortSignal.timeout(8000)
+  });
+  if (!conv.ok) return "";
+  const body = await conv.json().catch(()=>({}));
+  const messages = Array.isArray(body.messages) ? body.messages : [];
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i]?.type !== "assistant_message") continue;
+    const text = usableGrokText(messages[i].text);
+    if (text) return text;
+  }
+  return "";
+}
+async function postGrok(cfg, payload) {
+  const res = await fetch(cfg.url, {
+    method: "POST",
+    redirect: "error",
+    signal: AbortSignal.timeout(8000),
+    headers: { "Content-Type": "application/json", Authorization: "Bearer " + cfg.key },
+    body: JSON.stringify(payload)
+  });
+  const raw = await res.text();
+  let data = null;
+  try { data = JSON.parse(raw); } catch { data = null; }
+  return { ok: res.ok, agentId: data?.backgroundComposerId ? String(data.backgroundComposerId) : "", data, raw };
+}
 export async function askDispatcherGrok(opts) {
   const cfg = opts.config;
-  if (!cfg?.url || !cfg?.key) return "";
+  if (!cfg?.url || !cfg?.key || !opts.sb || !opts.requestId) return "";
+  const question = depersonalize(opts.body);
+  const history = (opts.history || []).map(depersonalize).slice(-6);
+  const facts = depersonalizeFacts(opts.facts);
+  const ticket = Array.from(crypto.getRandomValues(new Uint8Array(32)), (x)=>x.toString(16).padStart(2, "0")).join("");
+  const hash = await ticketHash(ticket);
+  const { error } = await opts.sb.from("park_grok_exchange").insert({ ticket_hash: hash, request_id: opts.requestId });
+  if (error) return "";
   try {
-    const res = await fetch(cfg.url, {
-      method: "POST",
-      redirect: "error",
-      signal: AbortSignal.timeout(8000),
-      headers: { "Content-Type": "application/json", Authorization: "Bearer " + cfg.key },
-      body: JSON.stringify({
-        version: "dispatch-v2",
-        language: opts.language || "ru",
-        question: depersonalize(opts.body),
-        history: (opts.history || []).map(depersonalize).slice(-6),
-        facts: depersonalizeFacts(opts.facts)
-      })
+    const queued = await postGrok(cfg, {
+      version: "dispatch-v1",
+      ticket,
+      language: opts.language || "ru",
+      question,
+      history,
+      facts
     });
-    if (!res.ok) return "";
-    const raw = await res.text();
-    let data = null;
-    try { data = JSON.parse(raw); } catch { data = null; }
-    return grokSafeAnswer(data?.text || data?.answer || (data ? "" : raw));
+    if (!queued.ok) return "";
+    const until = Date.now() + 28000;
+    let agentDone = false;
+    while (Date.now() < until) {
+      await new Promise((ok)=>setTimeout(ok, 1600));
+      const { data } = await opts.sb.from("park_grok_exchange").select("answer,topic").eq("request_id", opts.requestId).eq("ticket_hash", hash).maybeSingle();
+      if (data?.topic && data.topic !== "staff") {
+        const saved = usableGrokText(data.answer);
+        if (saved) return saved;
+      }
+      if (data?.topic === "staff") return "";
+      if (!agentDone && queued.agentId) {
+        const st = await fetch("https://api.cursor.com/v0/agents/" + queued.agentId, { headers: { Authorization: "Bearer " + cfg.key }, signal: AbortSignal.timeout(8000) });
+        const info = st.ok ? await st.json().catch(()=>({})) : {};
+        if (String(info.status || "") === "FINISHED") {
+          agentDone = true;
+          const fromAgent = await readAgentAnswer(queued.agentId, cfg.key);
+          if (fromAgent) return fromAgent;
+        }
+      }
+    }
+    return "";
   } catch {
     return "";
+  } finally {
+    await opts.sb.from("park_grok_exchange").delete().eq("ticket_hash", hash).eq("request_id", opts.requestId);
   }
 }
 export { buildDecision, decisionCard, needsStaff, requestKind, refundAsk };

@@ -4007,7 +4007,9 @@ async function cloudDispatch(chat, event, body, pilot, staffOnly, handoff, canSe
           language: lang,
           body,
           history,
-          facts: { class: facts.carClass, price: facts.correctPrice, shift: facts.shiftPrice, charges: facts.charges, car: facts.carLine, express: facts.expressOn, bonus: facts.bonusLine }
+          facts: { class: facts.carClass, price: facts.correctPrice, shift: facts.shiftPrice, charges: facts.charges, car: facts.carLine, express: facts.expressOn, bonus: facts.bonusLine },
+          sb,
+          requestId: claim.id
         }) : "";
         reply = grok || local;
         source = grok ? "grok" : "template";

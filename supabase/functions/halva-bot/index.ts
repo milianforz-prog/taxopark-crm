@@ -2366,7 +2366,7 @@ async function notifyStaffDriverMessage(row, pilot = false) {
         driver_tg_message_id: mid
       });
       await notifyStaffDispatcherReply(sent, {
-        by: "бот",
+        by: "agent",
         skipTelegramId: chat
       });
       if (resolved) await sb.from("hv_messages").update({
@@ -2698,7 +2698,7 @@ async function sendWithdrawalMinuteReply(row) {
   }
   try {
     await notifyStaffDispatcherReply(out, {
-      by: "бот"
+      by: "agent"
     });
   } catch (e) {
     console.error("withdrawal staff notify:", e);
@@ -3799,7 +3799,9 @@ async function cloudDispatch(chat, event, body, pilot, staffOnly, handoff, canSe
           language: lang,
           body,
           history,
-          facts: { class: facts.carClass, price: facts.correctPrice, shift: facts.shiftPrice, charges: facts.charges, car: facts.carLine, express: facts.expressOn, bonus: facts.bonusLine }
+          facts: { class: facts.carClass, price: facts.correctPrice, shift: facts.shiftPrice, charges: facts.charges, car: facts.carLine, express: facts.expressOn, bonus: facts.bonusLine },
+          sb,
+          requestId: claim.id
         }) : "";
         reply = grok || local;
         source = grok ? "grok" : "template";

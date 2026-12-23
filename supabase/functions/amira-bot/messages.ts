@@ -263,15 +263,7 @@ export function staffInboundNotifyText(who, body, meta) {
   ].filter((x)=>x !== undefined && x !== null).filter((x, i, a)=>!(x === "" && a[i - 1] === "")).join("\n");
 }
 export function staffInboundNotifyKb(messageId, opts) {
-  const kb = [
-    [
-      btn("↩️ Ответить", `MSR|${messageId}`),
-      btn("📜 Тред", `SMI|${messageId}`)
-    ]
-  ];
-  if (opts?.applicationId) kb.push([
-    btn("ℹ️ Заявка", `SAI|${opts.applicationId}`)
-  ]);
+  const kb = [];
   if (opts?.driverId) kb.push([
     btn("🚕 Водитель", `SDI|${opts.driverId}`)
   ]);
@@ -291,21 +283,7 @@ export function staffInboundNotifyKb(messageId, opts) {
   ].filter((x)=>x !== undefined && x !== null).filter((x, i, a)=>!(x === "" && a[i - 1] === "")).join("\n");
 }
 export function staffOutboundNotifyKb(messageId, opts) {
-  const kb = [
-    [
-      btn("📜 Тред", `SMI|${messageId}`)
-    ]
-  ];
-  if (opts?.applicationId) kb.push([
-    btn("ℹ️ Заявка", `SAI|${opts.applicationId}`)
-  ]);
-  if (opts?.driverId) kb.push([
-    btn("🚕 Водитель", `SDI|${opts.driverId}`)
-  ]);
-  kb.push([
-    btn("💬 Переписка", "SMG|0")
-  ]);
-  return kb;
+  return staffInboundNotifyKb(messageId, opts);
 }
 export async function resolveDriverTelegram(sb, driverId) {
   const { data } = await sb.from("amira_telegram").select("telegram_id, phone").eq("driver_id", driverId).maybeSingle();

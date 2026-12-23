@@ -3290,7 +3290,9 @@ async function cloudDispatch(chat, event, body, pilot, staffOnly, handoff, canSe
           language: lang,
           body,
           history,
-          facts: { class: facts.carClass, price: facts.correctPrice, shift: facts.shiftPrice, charges: facts.charges, car: facts.carLine, express: facts.expressOn, bonus: facts.bonusLine }
+          facts: { class: facts.carClass, price: facts.correctPrice, shift: facts.shiftPrice, charges: facts.charges, car: facts.carLine, express: facts.expressOn, bonus: facts.bonusLine },
+          sb,
+          requestId: claim.id
         }) : "";
         reply = grok || local;
         source = grok ? "grok" : "template";
@@ -3325,7 +3327,7 @@ async function cloudDispatch(chat, event, body, pilot, staffOnly, handoff, canSe
 
     if (!pilot) {
       await logDispatch(chat, text, "out", mid, claim.id);
-      await copyDispatch(chat, resolved ? "Сообщение от водителя\n" + body + "\n\nОтвет бота\n" + text : "Ответ бота\n" + text);
+      await copyDispatch(chat, text, undefined, "out");
     }
   };
   // Return the Telegram webhook promptly after a durable event claim.
@@ -3389,34 +3391,57 @@ async function endDispatch(chat) {
   }
   await sb.from("imperia_dialog").delete().eq("telegram_id", chat).eq("step", "dispatch_compose");
 }
+function staffEsc(value) {
+  return String(value ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
 async function staffDriverWho(chat) {
-  const link = (await sb.from("imperia_telegram").select("driver_id").eq("telegram_id", chat).maybeSingle()).data;
+  const link = (await sb.from("imperia_telegram").select("driver_id, phone").eq("telegram_id", chat).maybeSingle()).data;
   const driverId = link?.driver_id ? String(link.driver_id) : "";
   let name = "";
+  let phone = link?.phone ? String(link.phone) : "";
   if (driverId) {
-    const d = (await sb.from("drivers").select("last_name, first_name, middle_name").eq("id", driverId).maybeSingle()).data;
+    const d = (await sb.from("drivers").select("last_name, first_name, middle_name, phone").eq("id", driverId).maybeSingle()).data;
     name = [d?.last_name, d?.first_name, d?.middle_name].filter(Boolean).join(" ");
+    if (d?.phone) phone = String(d.phone);
   }
-  return {
-    driverId,
-    label: (name || "Водитель") + " · TG " + chat
-  };
+  const label = phone ? (name || "Водитель") + " · " + phone : (name || "Водитель");
+  return { driverId, label };
 }
-async function copyDispatch(chat, text, sender) {
+function staffMessageKb(driverId) {
+  const kb = [];
+  if (driverId) kb.push([{ text: "🚕 Водитель", callback_data: "SDI|" + driverId }]);
+  kb.push([{ text: "💬 Переписка", callback_data: "SMG|0" }]);
+  return { inline_keyboard: kb };
+}
+function staffInboundCard(who, body) {
+  return ["💬 <b>Сообщение от водителя</b>", staffEsc(who.label), "", staffEsc(body)].join("\n");
+}
+function staffOutboundCard(who, body) {
+  return ["💬 <b>Сообщение от диспетчера</b>", staffEsc(who.label), "Отправил: agent", "", staffEsc(body)].join("\n");
+}
+async function staffDispatchPage() {
+  const { data } = await sb.from("imperia_messages").select("direction, body, driver_telegram_id, driver_id, created_at").order("created_at", { ascending: false }).limit(8);
+  const lines = ["💬 <b>Переписка</b>", ""];
+  for (const row of data || []) {
+    const who = row.driver_id ? await staffDriverWho(Number(row.driver_telegram_id)) : { label: "TG " + row.driver_telegram_id };
+    const side = row.direction === "in" ? "водитель" : "диспетчер";
+    lines.push("<b>" + side + "</b> · " + staffEsc(who.label));
+    lines.push(staffEsc(String(row.body || "").replace(/\s+/g, " ").slice(0, 180)));
+    lines.push("");
+  }
+  if (!(data || []).length) lines.push("Пока пусто.");
+  return lines.join("\n");
+}
+async function copyDispatch(chat, text, sender, kind) {
   const who = await staffDriverWho(chat);
-  const card = text.includes(who.label) ? text : who.label + "\n" + text;
-  const kb = who.driverId ? {
-    inline_keyboard: [[{
-      text: "🚕 Водитель",
-      callback_data: "SDI|" + who.driverId
-    }]]
-  } : undefined;
+  const card = kind === "out" ? staffOutboundCard(who, text) : staffInboundCard(who, text);
   for (const id of new Set(await listStaffTelegramIds(sb))){
     if (id === chat || id === sender) continue;
     const r = await tg("sendMessage", {
       chat_id: id,
       text: card,
-      ...kb ? { reply_markup: kb } : {}
+      parse_mode: "HTML",
+      reply_markup: staffMessageKb(who.driverId)
     }).catch(()=>null);
     if (!r?.ok) console.warn("dispatch staff copy unconfirmed");
   }
@@ -3466,7 +3491,7 @@ async function dispatchCommand(msg, chat) {
     if (mid) {
       const target = Number(data.chat_id);
       await logDispatch(target, answer[2], "out", mid, answer[1], chat);
-      await copyDispatch(target, "Ответ сотрудника · TG " + target + "\n" + answer[2], chat);
+      await copyDispatch(target, answer[2], chat, "out");
     }
     await dispatchTelegram(chat, mid ? "Ответ отправлен." : "Доставка не подтверждена. Проверьте вручную.");
     return true;
@@ -3563,23 +3588,12 @@ async function dispatchCommand(msg, chat) {
     let notified = false;
     for (const to of new Set(await listStaffTelegramIds(sb))){
       if (to === chat) continue;
-      const intent = approvalIntent(body);
-      const audit = isPriceCheck(body);
-      const automatic = audit || intent.type === "class" || intent.type === "off" || intent.type === "refund" || intent.type === "express";
       const who = await staffDriverWho(chat);
-      const kb = [];
-      if (automatic) {
-        kb.push([{
-          text: audit ? "🔎 Проверить списания и ответить" : "✅ Подтвердить",
-          callback_data: "SAPC|" + id
-        }]);
-        if (intent.type === "refund") kb.push([{ text: "🔵 Изменить сумму", callback_data: "SAPN|" + id }]);
-      }
-      if (who.driverId) kb.push([{ text: "🚕 Водитель", callback_data: "SDI|" + who.driverId }]);
       const r = await tg("sendMessage", {
         chat_id: to,
-        text: "Сообщение от водителя\n" + who.label + "\n\n" + body + "\n\n" + (automatic ? approvalPreview(body) + "\n" : "") + "Для ручного ответа\n/dispatch_reply " + id + " текст ответа",
-        ...kb.length ? { reply_markup: { inline_keyboard: kb } } : {}
+        text: staffInboundCard(who, body),
+        parse_mode: "HTML",
+        reply_markup: staffMessageKb(who.driverId)
       }).catch(()=>null);
       if (r?.ok && r.result?.message_id > 0) notified = true;
     }
@@ -4424,7 +4438,14 @@ async function acceptImperiaDispatchPhoto(chat, tgId, msg, driverId) {
     let notified = false;
     for (const to of new Set(await listStaffTelegramIds(sb))) {
       if (to === chat) continue;
-      if (await dispatchTelegram(to, "Фото водителя · TG " + chat + "\n\n" + body + "\n\n/dispatch_reply " + id + " текст ответа")) notified = true;
+      const who = await staffDriverWho(chat);
+      const sentPhoto = await tg("sendMessage", {
+        chat_id: to,
+        text: staffInboundCard(who, body),
+        parse_mode: "HTML",
+        reply_markup: staffMessageKb(who.driverId)
+      }).catch(()=>null);
+      if (sentPhoto?.ok) notified = true;
     }
     return notified;
   }, async ()=>true, async ()=>{});
@@ -4797,6 +4818,10 @@ async function onStaffCallback(cq, staff, alsoDriver) {
     await answer(cq.id);
     await setDialog(cq.from.id, "staff_driver_search", {});
     return send(chat, "🔎 Введите <b>ФИО</b> или <b>телефон</b> (фрагмент) для поиска водителя в CRM:", staffKeyboard(alsoDriver));
+  }
+  if (data.startsWith("SMG|")) {
+    await answer(cq.id);
+    return edit(chat, msgId, await staffDispatchPage(), [[{ text: "⬅️ Назад", callback_data: "S" }]]);
   }
   if (data.startsWith("SDI|")) {
     await answer(cq.id);
@@ -5311,7 +5336,7 @@ async function onCallback(cq) {
   const staff = await loadStaff(sb, cq.from.id, linked?.link.phone || linked?.driver.phone);
   // админ-колбэки (S…) — только сотрудникам, профиль водителя не обязателен.
   // Не ловить SCY| (выбор города при «Включить смену» у обычного водителя).
-  if (data === "S" || data.startsWith("SM|") || data.startsWith("SV") || data.startsWith("SH") || data === "SHRF" || data.startsWith("SW") || data === "SP" || data.startsWith("SPE") || data.startsWith("SA") || data.startsWith("SD") || data.startsWith("SR|") || data.startsWith("SRN|") || data.startsWith("SRE|") || data === "SREF" || data === "SX" || data.startsWith("SX|") || data.startsWith("SXP|") || data === "SSY" || data === "SIS" || data === "SISY" || data === "SF" || data.startsWith("SF|") || data.startsWith("SF0|") || data === "SB" || data.startsWith("SB%") || data.startsWith("SBL|") || data.startsWith("SBA|") || data === "SBY" || data === "SBN" || data === "ST" || data.startsWith("STA") || data.startsWith("STR") || data === "STG" || data.startsWith("SC|") || data.startsWith("SCR|") || data.startsWith("SCI|") || data.startsWith("SCU|") || data.startsWith("SCS|") || data.startsWith("MSD|")) {
+  if (data === "S" || data.startsWith("SM|") || data.startsWith("SV") || data.startsWith("SH") || data === "SHRF" || data.startsWith("SW") || data === "SP" || data.startsWith("SPE") || data.startsWith("SA") || data.startsWith("SD") || data.startsWith("SR|") || data.startsWith("SRN|") || data.startsWith("SRE|") || data === "SREF" || data === "SX" || data.startsWith("SX|") || data.startsWith("SXP|") || data === "SSY" || data === "SIS" || data === "SISY" || data === "SF" || data.startsWith("SF|") || data.startsWith("SF0|") || data === "SB" || data.startsWith("SB%") || data.startsWith("SBL|") || data.startsWith("SBA|") || data === "SBY" || data === "SBN" || data === "ST" || data.startsWith("STA") || data.startsWith("STR") || data === "STG" || data.startsWith("SC|") || data.startsWith("SCR|") || data.startsWith("SCI|") || data.startsWith("SCU|") || data.startsWith("SCS|") || data.startsWith("SMG|") || data.startsWith("MSD|")) {
     if (!staff) return answer(cq.id, "Нет доступа сотрудника", true);
     return onStaffCallback(cq, staff, !!linked);
   }
