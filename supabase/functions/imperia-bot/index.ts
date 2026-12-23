@@ -1,3 +1,4 @@
+import { factAnswer, factTopic } from "./dispatcher_facts.ts";
 import { refundDuplicateCharge } from "./refund.ts";
 import { checkPrice } from "./price_check.ts";
 import { isPriceCheck } from "./approval_actions.ts";
@@ -3166,7 +3167,30 @@ async function cloudDispatch(chat, event, body, pilot, staffOnly, handoff, canSe
   const respond = async ()=>{
     let reply = "", topic = null;
     let grokReply = false;
-    if (enabled) {
+    if (!pilot && !preset && factTopic(body)) {
+      try {
+        const factPark = await park();
+        const link = factPark ? (await sb.from("imperia_telegram").select("driver_id").eq("telegram_id", chat).maybeSingle()).data : null;
+        const car = link?.driver_id && factPark ? await driverBoundCar(factPark, link.driver_id) : null;
+        const fact = factPark && link?.driver_id ? await factAnswer({
+          db: sb,
+          park: factPark,
+          driverId: link.driver_id,
+          body,
+          fleet,
+          car,
+          referralTable: ""
+        }) : "";
+        if (fact) {
+          reply = fact;
+          topic = 0;
+          grokReply = true;
+        }
+      } catch (e) {
+        console.error("dispatcher facts:", e);
+      }
+    }
+    if (enabled && !reply) {
       if (eligible && await canSend()) {
         const result = await askGrok(sb, dispatchPark, claim.id, chat, event, body, lang);
         if (result) {

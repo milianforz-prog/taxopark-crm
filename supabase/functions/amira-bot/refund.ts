@@ -26,6 +26,16 @@ export function isRefundRequest(body) {
   const charge = /спис|снял|сним|смен|деньг|два раза|2 раза|повтор/.test(x);
   return ask && charge;
 }
+export function requestedAmount(body) {
+  const x = String(body || "").toLowerCase().replace(/ё/g, "е").replace(/\u00a0/g, " ");
+  const found = [];
+  const money = x.matchAll(/(\d{2,5})(?:[.,]\d{1,2})?\s*(?:₽|руб(?:лей|ля|ль)?|р\b)/g);
+  for (const m of money) found.push(Number(m[1]));
+  const asked = x.match(/(?:верн\w*|возврат\w*|возмест\w*)\D{0,28}(\d{2,5})(?:[.,]\d{1,2})?/);
+  if (asked) found.push(Number(asked[1]));
+  const uniq = [...new Set(found.filter((n)=>Number.isFinite(n) && n >= 50 && n <= 20000))];
+  return uniq.length === 1 ? uniq[0] : null;
+}
 export function requestedDay(body) {
   const x = String(body || "").toLowerCase().replace(/ё/g, "е");
   const named = x.match(/(\d{1,2})\s*(января|январ|февраля|феврал|марта|апреля|апрел|мая|июня|июля|августа|август|сентября|сентябр|октября|октябр|ноября|ноябр|декабря|декабр)/);
@@ -111,7 +121,12 @@ export function unreimbursedExtras(transactions) {
   return extras.filter((extra)=>!covered.has(String(extra.extra.id)));
 }
 export function chooseRefund(transactions, body) {
-  const open = unreimbursedExtras(transactions);
+  const amount = requestedAmount(body);
+  if (amount == null) return {
+    ok: false,
+    reason: "В запросе нет одной суммы возврата. Деньги не двигаю."
+  };
+  const open = unreimbursedExtras(transactions).filter((extra)=>extra.amount === amount);
   const want = requestedDay(body);
   const matched = want ? open.filter((extra)=>{
     const a = msk(extra.first.event_at);
@@ -124,11 +139,11 @@ export function chooseRefund(transactions, body) {
   };
   if (matched.length === 0) return {
     ok: false,
-    reason: want ? "За эту дату непогашенного повторного списания нет." : "Непогашенного повторного списания нет."
+    reason: "Сумма " + amount + " ₽ не совпадает с непогашенным повторным списанием."
   };
   return {
     ok: false,
-    reason: "Повторных списаний несколько. Нужна дата, иначе возврат не делаю."
+    reason: "Повторных списаний на " + amount + " ₽ несколько. Нужна дата, иначе возврат не делаю."
   };
 }
 async function listTransactions(fleet, park, driverId, fromIso, toIso) {
