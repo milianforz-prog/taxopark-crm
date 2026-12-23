@@ -3325,7 +3325,7 @@ async function cloudDispatch(chat, event, body, pilot, staffOnly, handoff, canSe
 
     if (!pilot) {
       await logDispatch(chat, text, "out", mid, claim.id);
-      await copyDispatch(chat, resolved ? "Водитель · TG " + chat + "\n" + body + "\n\nОтвет бота\n" + text : "Ответ бота · TG " + chat + "\n" + text);
+      await copyDispatch(chat, resolved ? "Сообщение от водителя\n" + body + "\n\nОтвет бота\n" + text : "Ответ бота\n" + text);
     }
   };
   // Return the Telegram webhook promptly after a durable event claim.
@@ -3389,11 +3389,36 @@ async function endDispatch(chat) {
   }
   await sb.from("imperia_dialog").delete().eq("telegram_id", chat).eq("step", "dispatch_compose");
 }
+async function staffDriverWho(chat) {
+  const link = (await sb.from("imperia_telegram").select("driver_id").eq("telegram_id", chat).maybeSingle()).data;
+  const driverId = link?.driver_id ? String(link.driver_id) : "";
+  let name = "";
+  if (driverId) {
+    const d = (await sb.from("drivers").select("last_name, first_name, middle_name").eq("id", driverId).maybeSingle()).data;
+    name = [d?.last_name, d?.first_name, d?.middle_name].filter(Boolean).join(" ");
+  }
+  return {
+    driverId,
+    label: (name || "Водитель") + " · TG " + chat
+  };
+}
 async function copyDispatch(chat, text, sender) {
+  const who = await staffDriverWho(chat);
+  const card = text.includes(who.label) ? text : who.label + "\n" + text;
+  const kb = who.driverId ? {
+    inline_keyboard: [[{
+      text: "🚕 Водитель",
+      callback_data: "SDI|" + who.driverId
+    }]]
+  } : undefined;
   for (const id of new Set(await listStaffTelegramIds(sb))){
-    if (id !== chat && id !== sender && !await dispatchTelegram(id, text)) {
-      console.warn("dispatch staff copy unconfirmed");
-    }
+    if (id === chat || id === sender) continue;
+    const r = await tg("sendMessage", {
+      chat_id: id,
+      text: card,
+      ...kb ? { reply_markup: kb } : {}
+    }).catch(()=>null);
+    if (!r?.ok) console.warn("dispatch staff copy unconfirmed");
   }
 }
 async function logDispatch(chat, body, direction, mid, id, staff) {
@@ -3515,9 +3540,21 @@ async function dispatchCommand(msg, chat) {
         const facts = await loadDispatchFacts(chat, body);
         const plan = buildDecision({ body, transactions: facts.transactions, carClass: facts.carClass, correctPrice: facts.correctPrice, shiftPrice: facts.shiftPrice, car: facts.car, driverLabel: "Водитель" });
         await saveDecisionPlan(approval.id, plan);
+        const who = await staffDriverWho(chat);
         for (const to of new Set(await listStaffTelegramIds(sb))) {
           if (to === chat) continue;
-          await dispatchTelegram(to, decisionCard(plan));
+          await tg("sendMessage", {
+            chat_id: to,
+            text: "На согласование\n" + who.label + "\n\n" + decisionCard(plan) + "\n\nДеньги и класс до подтверждения не меняются.",
+            ...who.driverId ? {
+              reply_markup: {
+                inline_keyboard: [[{
+                  text: "🚕 Водитель",
+                  callback_data: "SDI|" + who.driverId
+                }]]
+              }
+            } : {}
+          }).catch(()=>null);
         }
       } catch (e) {
         console.error("imperia approval:", e);
@@ -3529,22 +3566,20 @@ async function dispatchCommand(msg, chat) {
       const intent = approvalIntent(body);
       const audit = isPriceCheck(body);
       const automatic = audit || intent.type === "class" || intent.type === "off" || intent.type === "refund" || intent.type === "express";
+      const who = await staffDriverWho(chat);
+      const kb = [];
+      if (automatic) {
+        kb.push([{
+          text: audit ? "🔎 Проверить списания и ответить" : "✅ Подтвердить",
+          callback_data: "SAPC|" + id
+        }]);
+        if (intent.type === "refund") kb.push([{ text: "🔵 Изменить сумму", callback_data: "SAPN|" + id }]);
+      }
+      if (who.driverId) kb.push([{ text: "🚕 Водитель", callback_data: "SDI|" + who.driverId }]);
       const r = await tg("sendMessage", {
         chat_id: to,
-        text: "Обращение водителя · TG " + chat + "\n\n" + body + "\n\n" + (automatic ? approvalPreview(body) + "\n" : "") + "Для ручного ответа\n/dispatch_reply " + id + " текст ответа",
-        ...automatic ? {
-          reply_markup: {
-            inline_keyboard: [
-              [
-                {
-                  text: audit ? "🔎 Проверить списания и ответить" : "✅ Подтвердить",
-                  callback_data: "SAPC|" + id
-                }
-              ],
-              ...intent.type === "refund" ? [[{ text: "🔵 Изменить сумму", callback_data: "SAPN|" + id }]] : []
-            ]
-          }
-        } : {}
+        text: "Сообщение от водителя\n" + who.label + "\n\n" + body + "\n\n" + (automatic ? approvalPreview(body) + "\n" : "") + "Для ручного ответа\n/dispatch_reply " + id + " текст ответа",
+        ...kb.length ? { reply_markup: { inline_keyboard: kb } } : {}
       }).catch(()=>null);
       if (r?.ok && r.result?.message_id > 0) notified = true;
     }
@@ -4246,12 +4281,13 @@ function manualReview(summary) {
 }
 async function runApprovedAction(p, driverId, target, body, created, savedPlan) {
   const action = approvalIntent(body);
-  if (action.type === "manual") return manualReview("Нужно решение сотрудника. Автоматических изменений нет. Ответьте вручную.");
+  const savedRefund = savedPlan && savedPlan.action === "refund" && savedPlan.executable && savedPlan.amount != null && savedPlan.txId;
+  if (action.type === "manual" && !savedRefund) return manualReview("Нужно решение сотрудника. Автоматических изменений нет. Ответьте вручную.");
   if (!driverId || !Number.isSafeInteger(target) || target <= 0) return manualReview("Нет подтверждённой привязки водителя.");
   const { data: link } = await sb.from("imperia_telegram").select("driver_id").eq("telegram_id", target).eq("driver_id", driverId).single();
   const driver = ()=>sb.from("drivers").select("id,car_class,car_class_source,work_rule_id").eq("park_id", p.id).eq("id", driverId).single();
   if (!link || !(await driver()).data) return manualReview("Не совпадает привязка водителя к парку или Telegram.");
-  if (action.type === "refund") {
+  if (action.type === "refund" || savedRefund) {
     try {
       const saved = savedPlan && savedPlan.amount != null && savedPlan.txId ? savedPlan : null;
       if (!saved) return manualReview("Нет сохранённой суммы возврата. Деньги не менялись.");

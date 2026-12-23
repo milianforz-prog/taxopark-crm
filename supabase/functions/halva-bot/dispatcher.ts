@@ -38,12 +38,9 @@ export function driverReply(plan, facts, lang) {
     lines.push(plan.already ? plan.reason : "В истории Fleet возврата пока не видно.");
     lines.push("Новый возврат без подтверждения сотрудника не делаю.");
   } else if (plan.kind === "refund") {
-    if (facts.charges?.length) {
-      lines.push("Посмотрел списания в Fleet.");
-      for (const row of facts.charges.slice(-4)) lines.push(row);
-    }
-    lines.push("Сейчас класс «" + cls + "»" + (price ? ", смена " + price + " ₽ в день." : "."));
-    if (plan.executable) lines.push("К возврату можно поставить " + String(plan.amount).replace(".", ",") + " ₽. Сам деньги не двигаю: сначала решение сотрудника.");
+    lines.push("Посмотрел списания в Fleet. Сейчас класс «" + cls + "»" + (price ? ", смена " + price + " ₽ в день." : "."));
+    if (plan.charged != null && plan.correct != null) lines.push("Смена списывалась по " + String(plan.charged).replace(".", ",") + " ₽, по классу должно быть " + String(plan.correct).replace(".", ",") + " ₽.");
+    if (plan.executable) lines.push("К возврату " + String(plan.amount).replace(".", ",") + " ₽. Сам деньги не двигаю: сначала решение сотрудника.");
     else lines.push(plan.reason || "Сумма возврата неясна. Деньги не двигаю.");
   } else if (plan.kind === "class") {
     lines.push("Сейчас в парке класс «" + cls + "»" + (price ? ", смена " + price + " ₽." : "."));
@@ -58,14 +55,15 @@ export function driverReply(plan, facts, lang) {
   } else if (plan.kind === "cashless") {
     lines.push("Способ оплаты сам не меняю. Запрос уйдёт сотруднику.");
   } else if (plan.kind === "info") {
+    lines.push("Сейчас класс «" + cls + "»" + (price ? ", смена " + price + " ₽ в день." : "."));
     if (facts.charges?.length) {
-      lines.push("Списания:");
-      for (const row of facts.charges.slice(-4)) lines.push(row);
+      const last = facts.charges[facts.charges.length - 1];
+      lines.push("Последнее списание смены: " + last + ".");
     }
-    lines.push("Класс «" + cls + "»" + (price ? ", смена " + price + " ₽ в день." : "."));
     if (facts.bonusLine) lines.push(facts.bonusLine);
+    lines.push("Деньги и класс без решения сотрудника не меняю.");
   } else {
-    lines.push("Напишите, что проверить: списание, тариф, смену или бонус. Если данных не хватит, уточню.");
+    lines.push("Напишите вопрос одним сообщением. Если речь о списании, тарифе или смене, сверю Fleet и передам решение сотруднику. Сам деньги не двигаю.");
   }
   const text = lines.join("\n");
   if (lang === "ky") return text;
@@ -105,8 +103,10 @@ export async function askDispatcherGrok(opts) {
       })
     });
     if (!res.ok) return "";
-    const data = await res.json().catch(()=>null);
-    return grokSafeAnswer(data?.text || data?.answer || "");
+    const raw = await res.text();
+    let data = null;
+    try { data = JSON.parse(raw); } catch { data = null; }
+    return grokSafeAnswer(data?.text || data?.answer || (data ? "" : raw));
   } catch {
     return "";
   }

@@ -32,6 +32,13 @@ export function requestedClass(body) {
   }
   return "";
 }
+
+export function tariffChargeQuestion(body) {
+  const x = norm(body);
+  const aboutClass = /тариф|класс|комфорт|comfort|эконом|econom|бизнес|business|к\s*\+/.test(x);
+  const aboutCharge = /смен|спис|снял|сним|снима|удерж|переплат/.test(x);
+  return aboutClass && aboutCharge;
+}
 export function requestKind(body) {
   const x = norm(body);
   if (/отключ[а-я]*\s+смен|выключ[а-я]*\s+смен|смен[а-я]*\s+отключ|смен[а-я]*\s+выключ|өчүр|o'chir/.test(x)) return "shift_off";
@@ -40,7 +47,7 @@ export function requestKind(body) {
   if (requestedClass(body) && /поменя|смен|исправ|постав|перевед|измени|класс|тариф/.test(x)) return "class";
   const ask = refundAsk(body);
   if (ask.status) return "refund_status";
-  if (ask.wantsRefund || /почему списал/.test(x)) return "refund";
+  if (ask.wantsRefund || /почему списал/.test(x) || tariffChargeQuestion(body)) return "refund";
   if (/почему списал|списан|тариф|класс|бонус|пригла|yechildi|чегерил|кайтар|qaytar/.test(x)) return "info";
   return "chat";
 }

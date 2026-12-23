@@ -162,6 +162,25 @@ function alreadyRefunded(transactions, txId, amount) {
 function fail(reason, extra = {}) {
   return { ok: false, executable: false, reason, ...extra };
 }
+
+function tariffChargeQuestion(body) {
+  const x = norm(body);
+  const aboutClass = /тариф|класс|комфорт|comfort|эконом|econom|бизнес|business|к\s*\+/.test(x);
+  const aboutCharge = /смен|спис|снял|сним|снима|удерж|переплат/.test(x);
+  return aboutClass && aboutCharge;
+}
+function differenceCoveredDays(transactions, diff) {
+  let covered = 0;
+  for (const t of transactions) {
+    if (!(Number(t.amount) > 0)) continue;
+    const desc = String(t.description || "");
+    if (!/возврат разниц|разниц/i.test(desc)) continue;
+    const amount = Number(t.amount);
+    if (Math.abs(amount - diff) < 0.009) covered += 1;
+    else if (diff > 0 && amount > diff && Math.abs(amount / diff - Math.round(amount / diff)) < 0.001) covered += Math.round(amount / diff);
+  }
+  return covered;
+}
 export function planRefund(transactions, body, ctx = {}) {
   const ask = refundAsk(body);
   const price = Number(ctx.correctPrice);
@@ -172,7 +191,7 @@ export function planRefund(transactions, body, ctx = {}) {
     const last = credits[0];
     return fail("Последний возврат " + money(last.amount) + " ₽, " + msk(last.event_at).label + " МСК.", { statusOnly: true, already: true, amount: Number(last.amount) });
   }
-  if (!ask.wantsRefund && !/почему списал|почему снял/.test(norm(body))) {
+  if (!ask.wantsRefund && !/почему списал|почему снял/.test(norm(body)) && !tariffChargeQuestion(body)) {
     return fail("Это не запрос на возврат.");
   }
   if (ask.ambiguousAmounts) return fail("В сообщении несколько сумм возврата. Деньги не двигаю.");
@@ -207,13 +226,38 @@ export function planRefund(transactions, body, ctx = {}) {
       reason: "Повторное списание той же суммы в течение 15 минут."
     };
   }
+
+  if (tariffChargeQuestion(body) && !wantDay && ask.refundAmount == null) {
+    if (!Number.isFinite(price) || price <= 0) return fail("Правильная стоимость смены не подтверждена. Деньги не двигаю.");
+    const overs = debits.filter((t)=>-Number(t.amount) - price > 0.009);
+    if (!overs.length) return fail("Списания смены не выше цены класса. Разницы к возврату нет.");
+    const diffs = overs.map((t)=>Math.round((-Number(t.amount) - price) * 100) / 100);
+    if (diffs.some((d)=>Math.abs(d - diffs[0]) > 0.009)) return fail("Разница по дням разная. Нужна проверка сотрудника, деньги не двигаю.");
+    const one = diffs[0];
+    const covered = differenceCoveredDays(transactions, one);
+    const remain = overs.length - covered;
+    if (remain <= 0) return fail("Разница по этим списаниям уже возвращена.", { already: true });
+    const amount = Math.round(remain * one * 100) / 100;
+    return {
+      ok: true,
+      executable: true,
+      kind: "difference",
+      amount,
+      charged: -Number(overs[0].amount),
+      correct: price,
+      txId: String(overs[0].id),
+      date: msk(overs[0].event_at).label,
+      reason: "Списано больше цены класса за " + remain + " " + (remain === 1 ? "смену" : "смены") + ". Уже возвращённые дни не повторяю."
+    };
+  }
+
   const mentioned = ask.chargeAmount;
   const charge = (mentioned != null ? debits.find((t)=>Math.abs(-Number(t.amount) - mentioned) < 0.009) : null) || debits[0];
   if (!charge) return fail("Списание смены в Fleet не найдено.");
   const charged = -Number(charge.amount);
   if (!Number.isFinite(price) || price <= 0) return fail("Правильная стоимость смены не подтверждена. Деньги не двигаю.");
   const diff = Math.round((charged - price) * 100) / 100;
-  if (ask.difference || /почему списал/.test(norm(body)) || (ask.refundAmount != null && diff > 0 && Math.abs(ask.refundAmount - diff) < 0.009)) {
+  if (ask.difference || tariffChargeQuestion(body) || /почему списал/.test(norm(body)) || (ask.refundAmount != null && diff > 0 && Math.abs(ask.refundAmount - diff) < 0.009)) {
     if (diff <= 0) return fail("Списано " + money(charged) + " ₽, правильная стоимость " + money(price) + " ₽. Разницы к возврату нет.");
     if (ask.refundAmount != null && Math.abs(ask.refundAmount - diff) > 0.009) {
       return fail("Запрошено " + money(ask.refundAmount) + " ₽, а разница между списанием " + money(charged) + " ₽ и ценой " + money(price) + " ₽ равна " + money(diff) + " ₽.");

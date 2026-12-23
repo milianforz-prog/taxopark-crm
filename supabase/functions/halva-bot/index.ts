@@ -4572,12 +4572,13 @@ function pendingPlan(body, facts) {
 }
 async function runApprovedAction(p, driverId, target, body, created, savedPlan) {
   const action = approvalIntent(body);
-  if (action.type === "manual") return manualReview("Нужно решение сотрудника. Автоматических изменений нет. Ответьте вручную.");
+  const savedRefund = savedPlan && savedPlan.action === "refund" && savedPlan.executable && savedPlan.amount != null && savedPlan.txId;
+  if (action.type === "manual" && !savedRefund) return manualReview("Нужно решение сотрудника. Автоматических изменений нет. Ответьте вручную.");
   if (!driverId || !Number.isSafeInteger(target) || target <= 0) return manualReview("Нет подтверждённой привязки водителя.");
   const { data: link } = await sb.from("hv_telegram").select("driver_id").eq("telegram_id", target).eq("driver_id", driverId).single();
   const driver = ()=>sb.from("drivers").select("id,car_class,car_class_source,work_rule_id").eq("park_id", p.id).eq("id", driverId).single();
   if (!link || !(await driver()).data) return manualReview("Не совпадает привязка водителя к парку или Telegram.");
-  if (action.type === "refund") {
+  if (action.type === "refund" || savedRefund) {
     try {
       const saved = savedPlan && savedPlan.amount != null && savedPlan.txId ? savedPlan : null;
       if (!saved) return manualReview("Нет сохранённой суммы возврата. Деньги не менялись.");
@@ -4885,7 +4886,8 @@ async function onStaffCallback(cq, staff, alsoDriver) {
     const target = pending.driver_telegram_id;
     const body = msg.body || "";
     const intent = approvalIntent(body);
-    const audit = pending.kinds.join() === "pricing" && isPriceCheck(body);
+    const savedRefund = pending.execution_result?.plan?.action === "refund" && pending.execution_result?.plan?.executable;
+    const audit = !savedRefund && pending.kinds.join() === "pricing" && isPriceCheck(body);
     if (recheck && !audit) return answer(cq.id, "Нужно проверить обращение вручную", true);
     const savedPlan = pending.execution_result?.plan || null;
     const started = {
@@ -4911,7 +4913,7 @@ async function onStaffCallback(cq, staff, alsoDriver) {
     await answer(cq.id, audit ? "Сверяю списания в Fleet…" : "Проверяю результат…").catch(()=>{});
     let outcome;
     try {
-      const eligible = !!msg.body && pending.kinds.length === 1 && pending.kinds[0] === (intent.type === "off" ? "shift_off" : "pricing");
+      const eligible = !!savedRefund || (!!msg.body && pending.kinds.length === 1 && pending.kinds[0] === (intent.type === "off" ? "shift_off" : "pricing"));
       outcome = audit ? await reviewShiftCharge(p, pending.driver_id, target, msg.id, msg.created_at, body) : eligible ? await runApprovedAction(p, pending.driver_id, target, body, msg.created_at, pending.execution_result?.plan) : manualReview("Нужно решение сотрудника. Автоматических изменений нет. Ответьте вручную.");
     } catch  {
       outcome = manualReview("Не удалось проверить результат. Сверьте данные вручную.");
