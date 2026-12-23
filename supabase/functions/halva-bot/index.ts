@@ -4772,6 +4772,20 @@ async function onStaffCallback(cq: any, staff: Staff, alsoDriver: boolean) {
         taxSystem: app.tax_system as TaxSystem | undefined,
         idDocAddress: app.id_doc_address ? String(app.id_doc_address) : undefined,
         valueAddedTax: typeof app.value_added_tax === "boolean" ? app.value_added_tax : undefined,
+        inn: (() => {
+          const payload = app.payload && typeof app.payload === "object"
+            ? app.payload as Record<string, unknown>
+            : {};
+          const digits = String(payload.inn || "").replace(/\D/g, "");
+          return digits.length === 10 || digits.length === 12 ? digits : undefined;
+        })(),
+        email: (() => {
+          const payload = app.payload && typeof app.payload === "object"
+            ? app.payload as Record<string, unknown>
+            : {};
+          const email = String(payload.email || "").trim();
+          return email.includes("@") ? email : undefined;
+        })(),
         city,
         parkPercent,
         carBrand: app.car_brand ? String(app.car_brand) : undefined,
