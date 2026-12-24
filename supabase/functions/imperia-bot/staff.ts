@@ -1,0 +1,2270 @@
+/** Кабинет сотрудника в боте «Империя» (без веб-CRM). */ const PAGE = 8;
+const TZ = "Europe/Moscow";
+/**
+ * «На линии» в диспетчерской Яндекс = current_status online.
+ * Не путать с work_status=working (весь штат парка).
+ */ export const FLEET_ONLINE = [
+  "free",
+  "busy",
+  "in_order"
+];
+const ONLINE_RANK = {
+  in_order: 0,
+  busy: 1,
+  free: 2
+};
+export function isFleetOnline(status) {
+  return !!status && FLEET_ONLINE.includes(status);
+}
+export function summarizeOnline(rows) {
+  const by = {
+    free: 0,
+    busy: 0,
+    in_order: 0
+  };
+  for (const row of rows){
+    if (isFleetOnline(row.current_status)) by[row.current_status] += 1;
+  }
+  return by;
+}
+export function sortOnlineDrivers(rows) {
+  return [
+    ...rows
+  ].sort((a, b)=>{
+    const ra = ONLINE_RANK[a.current_status || ""] ?? 9;
+    const rb = ONLINE_RANK[b.current_status || ""] ?? 9;
+    if (ra !== rb) return ra - rb;
+    const na = [
+      a.last_name,
+      a.first_name,
+      a.middle_name
+    ].filter(Boolean).join(" ");
+    const nb = [
+      b.last_name,
+      b.first_name,
+      b.middle_name
+    ].filter(Boolean).join(" ");
+    return na.localeCompare(nb, "ru");
+  });
+}
+export const BTN_ADMIN = "🛠 Админ";
+export const BTN_DRIVER = "👤 Кабинет водителя";
+export const BTN_STAFF_HOME = "📋 Очереди";
+export const BTN_STAFF_TEAM = "👥 Сотрудники";
+export const BTN_LOGOUT = "🚪 Выйти";
+export const STAFF_KB = {
+  keyboard: [
+    [
+      {
+        text: BTN_STAFF_HOME
+      },
+      {
+        text: BTN_STAFF_TEAM
+      }
+    ],
+    [
+      {
+        text: BTN_LOGOUT
+      }
+    ]
+  ],
+  resize_keyboard: true,
+  is_persistent: true
+};
+export const STAFF_AND_DRIVER_KB = {
+  keyboard: [
+    [
+      {
+        text: BTN_DRIVER
+      },
+      {
+        text: BTN_ADMIN
+      }
+    ],
+    [
+      {
+        text: BTN_STAFF_HOME
+      },
+      {
+        text: BTN_STAFF_TEAM
+      }
+    ],
+    [
+      {
+        text: BTN_LOGOUT
+      }
+    ]
+  ],
+  resize_keyboard: true,
+  is_persistent: true
+};
+const esc = (s)=>String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+const btn = (text, data)=>({
+    text,
+    callback_data: data
+  });
+const fmt = (iso)=>new Intl.DateTimeFormat("ru-RU", {
+    timeZone: TZ,
+    day: "2-digit",
+    month: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit"
+  }).format(new Date(iso)).replace(",", "");
+const phoneKey = (phone)=>{
+  const d = String(phone || "").replace(/\D/g, "");
+  return d.length >= 10 ? d.slice(-10) : "";
+};
+const shortId = (id)=>id.replace(/-/g, "").slice(0, 10);
+export function staffKeyboard(alsoDriver) {
+  return alsoDriver ? STAFF_AND_DRIVER_KB : STAFF_KB;
+}
+export async function loadStaff(sb, telegramId, phone) {
+  const { data, error } = await sb.rpc("imperia_bot_staff", {
+    p_telegram_id: telegramId,
+    p_phone: phone || null
+  });
+  if (error) {
+    console.error("imperia_bot_staff:", error.message);
+    return null;
+  }
+  const row = Array.isArray(data) ? data[0] : data;
+  return row ? row : null;
+}
+/** Count park drivers among given ids (no FK embed — imperia_* не ссылаются на drivers в схеме). */ async function countParkDriverIds(sb, parkId, driverIds) {
+  if (!driverIds.length) return 0;
+  let total = 0;
+  for(let i = 0; i < driverIds.length; i += 200){
+    const chunk = driverIds.slice(i, i + 200);
+    const { count, error } = await sb.from("drivers").select("id", {
+      count: "exact",
+      head: true
+    }).eq("park_id", parkId).in("id", chunk);
+    if (error) {
+      console.error("countParkDriverIds:", error.message);
+      continue;
+    }
+    total += count ?? 0;
+  }
+  return total;
+}
+async function counts(sb, parkId) {
+  const [vpnOff, shifts, apps, driversTotal, driversActive, driversFired, driversOnline, vpnActiveRows, tgRows, regNewRows, regExistingRows, contractsIssued, contractsRequested, onShift] = await Promise.all([
+    sb.from("imperia_vpn").select("id", {
+      count: "exact",
+      head: true
+    }).eq("status", "disabled"),
+    sb.from("shifts").select("id", {
+      count: "exact",
+      head: true
+    }).eq("park_id", parkId).eq("status", "active"),
+    sb.from("imperia_park_applications").select("id", {
+      count: "exact",
+      head: true
+    }).eq("status", "pending"),
+    sb.from("drivers").select("id", {
+      count: "exact",
+      head: true
+    }).eq("park_id", parkId),
+    sb.from("drivers").select("id", {
+      count: "exact",
+      head: true
+    }).eq("park_id", parkId).neq("work_status", "fired"),
+    sb.from("drivers").select("id", {
+      count: "exact",
+      head: true
+    }).eq("park_id", parkId).eq("work_status", "fired"),
+    sb.from("drivers").select("id", {
+      count: "exact",
+      head: true
+    }).eq("park_id", parkId).in("current_status", [
+      ...FLEET_ONLINE
+    ]),
+    sb.from("imperia_vpn").select("driver_id").eq("status", "active"),
+    sb.from("imperia_telegram").select("driver_id"),
+    sb.from("imperia_telegram").select("driver_id").eq("path", "new"),
+    sb.from("imperia_telegram").select("driver_id").eq("path", "existing"),
+    sb.from("imperia_contracts").select("id", {
+      count: "exact",
+      head: true
+    }).eq("status", "issued"),
+    sb.from("imperia_contracts").select("id", {
+      count: "exact",
+      head: true
+    }).eq("status", "requested"),
+    sb.from("drivers").select("id", {
+      count: "exact",
+      head: true
+    }).eq("park_id", parkId).neq("work_status", "fired").in("park_percent", [
+      6,
+      8
+    ])
+  ]);
+  const vpnIds = [
+    ...new Set((vpnActiveRows.data || []).map((r)=>String(r.driver_id)).filter(Boolean))
+  ];
+  const tgIds = [
+    ...new Set((tgRows.data || []).map((r)=>String(r.driver_id)).filter(Boolean))
+  ];
+  const regNewIds = [
+    ...new Set((regNewRows.data || []).map((r)=>String(r.driver_id)).filter(Boolean))
+  ];
+  const regExistingIds = [
+    ...new Set((regExistingRows.data || []).map((r)=>String(r.driver_id)).filter(Boolean))
+  ];
+  const [vpn_active, tg_linked, regs_new, regs_existing] = await Promise.all([
+    countParkDriverIds(sb, parkId, vpnIds),
+    countParkDriverIds(sb, parkId, tgIds),
+    countParkDriverIds(sb, parkId, regNewIds),
+    countParkDriverIds(sb, parkId, regExistingIds)
+  ]);
+  return {
+    vpn_disabled: vpnOff.count ?? 0,
+    vpn_active,
+    shifts_active: shifts.count ?? 0,
+    apps_pending: apps.count ?? 0,
+    drivers_total: driversTotal.count ?? 0,
+    drivers_active: driversActive.count ?? 0,
+    drivers_fired: driversFired.count ?? 0,
+    drivers_working: driversOnline.count ?? 0,
+    tg_linked,
+    regs_new,
+    regs_existing,
+    contracts_issued: contractsIssued.count ?? 0,
+    contracts_requested: contractsRequested.count ?? 0,
+    on_shift: onShift.count ?? 0
+  };
+}
+export const EMP_LABEL = {
+  park_employee: "штатный",
+  selfemployed: "самозанятый",
+  individual_entrepreneur: "ИП"
+};
+export const CAR_CLASSES = [
+  "econom",
+  "comfort",
+  "comfort_plus",
+  "business",
+  "premier",
+  "ultima"
+];
+export const CAR_CLASS_LABEL = {
+  econom: "Эконом",
+  comfort: "Комфорт",
+  comfort_plus: "Комфорт+",
+  business: "Бизнес",
+  premier: "Премьер",
+  ultima: "Ультима"
+};
+/** Админка: класс только из catalog; fleet/business в CRM не показываем. */ export function formatDriverCatalogClass(data) {
+  const cls = data.car_class;
+  const src = data.car_class_source;
+  if (cls && CAR_CLASSES.includes(cls) && src === "catalog") {
+    return `Класс/тариф: <b>${CAR_CLASS_LABEL[cls]}</b>`;
+  }
+  const name = [
+    data.car_brand,
+    data.car_model
+  ].filter(Boolean).join(" ") || data.car || "";
+  if (name || src === "fleet" || cls) {
+    return name ? `Класс/тариф: по каталогу после синка/кабинета (${esc(String(name))})` : "Класс/тариф: по каталогу после синка/кабинета";
+  }
+  return "Класс/тариф: не определён";
+}
+/** Проценты условий работы для фильтра разового списания. */ export const PARK_PERCENTS = [
+  3,
+  4,
+  6,
+  8
+];
+/** Supabase/PostgREST отдаёт максимум 1000 строк за запрос — листаем range. */ export const SB_ROW_PAGE = 1000;
+export const CITY_LABEL = {
+  spb: "Санкт-Петербург",
+  msk: "Москва",
+  other: "Другой город → СПб"
+};
+/**
+ * Страница списка водителей выбранного % для разового списания.
+ * Полный список — через ⬅️/➡️ (Telegram ≤4096 символов / PAGE кнопок).
+ */ export async function staffBulkDriversPage(sb, parkId, parkPercent, page) {
+  const safePage = Math.max(0, Math.floor(page) || 0);
+  const from = safePage * PAGE;
+  const { data, count, error } = await sb.from("drivers").select("id, last_name, first_name, middle_name, phone, balance, work_status", {
+    count: "exact"
+  }).eq("park_id", parkId).eq("park_percent", parkPercent).neq("work_status", "fired").order("last_name", {
+    ascending: true
+  }).order("first_name", {
+    ascending: true
+  }).range(from, from + PAGE - 1);
+  if (error) throw new Error(error.message);
+  const total = count ?? 0;
+  const totalPages = Math.max(1, Math.ceil(total / PAGE) || 1);
+  const lines = [
+    `💸 <b>Разовое списание · ${parkPercent}%</b>`,
+    `Водители (не уволены): <b>${total}</b> · стр. <b>${safePage + 1}/${totalPages}</b>`,
+    ""
+  ];
+  const kb = [];
+  if (!data?.length) {
+    lines.push("Никого с таким % в CRM. Сначала «🔄 Синк водителей».");
+  } else {
+    for (const row of data){
+      const name = [
+        row.last_name,
+        row.first_name,
+        row.middle_name
+      ].filter(Boolean).join(" ") || "без имени";
+      lines.push(`• ${esc(name)} · ${esc(row.phone || "—")} · ${Number(row.balance).toFixed(0)} ₽`);
+    }
+  }
+  const nav = [];
+  if (safePage > 0) nav.push(btn("⬅️", `SBL|${parkPercent}|${safePage - 1}`));
+  if (from + PAGE < total) nav.push(btn("➡️", `SBL|${parkPercent}|${safePage + 1}`));
+  if (nav.length) kb.push(nav);
+  if (total > 0) {
+    kb.push([
+      btn(`💸 Ввести сумму · ${total} чел.`, `SBA|${parkPercent}`)
+    ]);
+  }
+  kb.push([
+    btn("⬅️ К %", "SB"),
+    staffSectionBack("f")
+  ]);
+  return [
+    lines.join("\n"),
+    kb
+  ];
+}
+/** Из названия условия Fleet («6 смена», «3 проц», «4 ») достаём процент. */ export function parseWorkRulePercent(name) {
+  const raw = String(name || "").trim();
+  if (!raw || /штатн/i.test(raw)) return null;
+  const m = raw.match(/(\d+(?:[.,]\d+)?)/);
+  if (!m) return null;
+  const n = Number(String(m[1]).replace(",", "."));
+  if (!Number.isFinite(n) || n <= 0 || n > 100) return null;
+  return Math.round(n);
+}
+export const STAFF_SECTION_LABEL = {
+  q: "Очереди",
+  d: "Водители",
+  f: "Финансы",
+  s: "Синк",
+  t: "Команда"
+};
+export function staffSectionBack(section) {
+  return btn(`⬅️ ${STAFF_SECTION_LABEL[section]}`, `SM|${section}`);
+}
+function queueAttention(c) {
+  return c.apps_pending + c.vpn_disabled;
+}
+/** Ключевые цифры шапки: роль + 3–4 метрики; нулевые очереди скрыты. */ function homeHeaderStats(c, staff) {
+  const role = staff.role === "owner" ? "владелец" : "менеджер";
+  const keys = [
+    `🟢 <b>${c.drivers_working}</b>`,
+    `🚕 <b>${c.drivers_total}</b>`
+  ];
+  const queueKeys = [
+    [
+      c.apps_pending,
+      `🆕 <b>${c.apps_pending}</b>`
+    ],
+    [
+      c.vpn_disabled,
+      `🔐 <b>${c.vpn_disabled}</b>`
+    ]
+  ];
+  for (const [n, label] of queueKeys){
+    if (keys.length >= 4) break;
+    if (n > 0) keys.push(label);
+  }
+  if (keys.length < 3 || keys.length < 4 && !keys.some((k)=>k.startsWith("🕐"))) {
+    keys.push(`🕐 <b>${c.on_shift}</b>`);
+  }
+  return [
+    `🛠 <b>Админ</b> · ${role}`,
+    keys.slice(0, 4).join(" · ")
+  ];
+}
+export async function staffHome(sb, parkId, staff) {
+  const c = await counts(sb, parkId);
+  const attn = queueAttention(c);
+  const text = [
+    ...homeHeaderStats(c, staff),
+    "",
+    "Раздел:"
+  ].join("\n");
+  const kb = [
+    [
+      btn(attn > 0 ? `📋 Очереди (${attn})` : "📋 Очереди", "SM|q")
+    ],
+    [
+      btn(`🚕 Водители (${c.drivers_total})`, "SM|d")
+    ],
+    [
+      btn("💰 Финансы", "SM|f")
+    ],
+    [
+      btn("🔄 Синк", "SM|s")
+    ],
+    [
+      btn("👥 Команда", "SM|t")
+    ]
+  ];
+  return [
+    text,
+    kb
+  ];
+}
+/** Хаб раздела: вложенные действия. Нулевые очереди — только здесь. */ export async function staffSection(sb, parkId, staff, section) {
+  if (section === "t") return staffTeamPage(sb, staff);
+  const c = await counts(sb, parkId);
+  const backHome = btn("⬅️ Админ", "S");
+  if (section === "q") {
+    const lines = [
+      "📋 <b>Очереди</b>",
+      "Заявки, регистрации, VPN.",
+      ""
+    ];
+    const kb = [];
+    const queueBtns = [
+      [
+        c.apps_pending,
+        `🆕 Заявки в парк (${c.apps_pending})`,
+        "SA|0"
+      ],
+      [
+        c.regs_new,
+        `📲 Новые через бота (${c.regs_new})`,
+        "SRN|0"
+      ],
+      [
+        c.regs_existing,
+        `✅ Уже в парке (${c.regs_existing})`,
+        "SRE|0"
+      ],
+      [
+        c.vpn_disabled,
+        `🔐 VPN проблемы (${c.vpn_disabled})`,
+        "SV|0"
+      ],
+      [
+        c.contracts_issued,
+        `📄 К подписи (${c.contracts_issued})`,
+        "SC|0"
+      ],
+      [
+        c.contracts_requested,
+        `📄 Анкета договора (${c.contracts_requested})`,
+        "SCR|0"
+      ]
+    ];
+    let shown = 0;
+    for (const [n, label, data] of queueBtns){
+      // Нулевые — показываем только внутри раздела (все пункты доступны).
+      kb.push([
+        btn(label, data)
+      ]);
+      if (n > 0) shown += 1;
+    }
+    if (shown === 0) lines.push("Сейчас пусто — очередей с ненулевым счётчиком нет.");
+    kb.push([
+      backHome
+    ]);
+    return [
+      lines.join("\n"),
+      kb
+    ];
+  }
+  if (section === "d") {
+    const text = [
+      "🚕 <b>Водители</b>",
+      `CRM: <b>${c.drivers_total}</b> · на линии <b>${c.drivers_working}</b> · на смене <b>${c.on_shift}</b>`,
+      `Через ТГ-бота: новые <b>${c.regs_new}</b> · действующие <b>${c.regs_existing}</b>`,
+      "",
+      "Список, кто на линии, кто на смене в Яндексе и кто зашёл через бота."
+    ].join("\n");
+    const kb = [
+      [
+        btn(`🚕 Все (${c.drivers_total})`, "SD|0")
+      ],
+      [
+        btn(`🟢 На линии live (${c.drivers_working})`, "SW|0")
+      ],
+      [
+        btn(`🕐 На смене (${c.on_shift})`, "SH|0")
+      ],
+      [
+        btn(`📲 Через ТГ-бота (${c.regs_new + c.regs_existing})`, "STG")
+      ],
+      [
+        btn("📊 Тарифы / условия", "SF")
+      ],
+      [
+        backHome
+      ]
+    ];
+    return [
+      text,
+      kb
+    ];
+  }
+  if (section === "f") {
+    let bonus;
+    if (staff.referral_code) {
+      bonus = `Реф. код <code>${esc(staff.referral_code)}</code> · бонус <b>${Number(staff.bonus_balance || 0).toFixed(0)} ₽</b>`;
+    } else if (staff.role === "owner") {
+      const { count: pendCnt } = await sb.from("imperia_referral_payouts").select("id", {
+        count: "exact",
+        head: true
+      }).eq("status", "pending");
+      bonus = pendCnt ? `Рефералка парка · в ожидании выплат: <b>${pendCnt}</b> (откройте 🎁 Рефералка)` : "Рефералка парка, отчёты, цены смен, разовое списание.";
+    } else {
+      bonus = "Рефералка и отчёты, цены смен, разовое списание.";
+    }
+    const text = [
+      "💰 <b>Финансы</b>",
+      bonus
+    ].join("\n");
+    const kb = [
+      [
+        btn("📊 Отчёты (xlsx)", "SX")
+      ],
+      [
+        btn("🎁 Рефералка", "SREF")
+      ],
+      [
+        btn("💰 Цены смен", "SP")
+      ],
+      [
+        btn("💸 Разовое списание по %", "SB")
+      ],
+      [
+        backHome
+      ]
+    ];
+    return [
+      text,
+      kb
+    ];
+  }
+  if (section === "s") {
+    const text = [
+      "🔄 <b>Синк</b>",
+      "Обновить CRM из Fleet и подтянуть смены «6 смена»."
+    ].join("\n");
+    const kb = [
+      [
+        btn("🔄 Синк водителей из Fleet", "SSY")
+      ],
+      [
+        btn("📥 Импорт смен (6 смена)", "SIS")
+      ],
+      [
+        backHome
+      ]
+    ];
+    return [
+      text,
+      kb
+    ];
+  }
+  return staffHome(sb, parkId, staff);
+}
+export function sortTariffRules(rules) {
+  return [
+    ...rules
+  ].sort((a, b)=>{
+    const pa = a.percent ?? 999;
+    const pb = b.percent ?? 999;
+    if (pa !== pb) return pa - pb;
+    const shiftA = /смена/i.test(a.name) ? 0 : 1;
+    const shiftB = /смена/i.test(b.name) ? 0 : 1;
+    if (shiftA !== shiftB) return shiftA - shiftB;
+    return a.name.localeCompare(b.name, "ru");
+  });
+}
+/** Сводка: сколько водителей CRM на каждом work_rule (и без правила). */ export async function staffTariffsHome(sb, parkId, rules) {
+  const sorted = sortTariffRules(rules.filter((r)=>r.id));
+  const counts = new Map();
+  await Promise.all(sorted.map(async (r)=>{
+    const { count, error } = await sb.from("drivers").select("id", {
+      count: "exact",
+      head: true
+    }).eq("park_id", parkId).eq("work_rule_id", r.id).neq("work_status", "fired");
+    if (error) throw new Error(error.message);
+    counts.set(r.id, count ?? 0);
+  }));
+  const { count: noneCount, error: noneErr } = await sb.from("drivers").select("id", {
+    count: "exact",
+    head: true
+  }).eq("park_id", parkId).is("work_rule_id", null).neq("work_status", "fired");
+  if (noneErr) throw new Error(noneErr.message);
+  const none = noneCount ?? 0;
+  // CRM work_rule_id, которых нет в ответе Fleet (устаревшие / ручные).
+  const known = new Set(sorted.map((r)=>r.id));
+  const orphanCounts = new Map();
+  for(let from = 0;; from += SB_ROW_PAGE){
+    const { data, error } = await sb.from("drivers").select("work_rule_id").eq("park_id", parkId).neq("work_status", "fired").not("work_rule_id", "is", null).range(from, from + SB_ROW_PAGE - 1);
+    if (error) throw new Error(error.message);
+    const page = data || [];
+    for (const row of page){
+      const id = row.work_rule_id ? String(row.work_rule_id) : "";
+      if (!id || known.has(id)) continue;
+      orphanCounts.set(id, (orphanCounts.get(id) || 0) + 1);
+    }
+    if (page.length < SB_ROW_PAGE) break;
+  }
+  const totalOnRules = [
+    ...counts.values()
+  ].reduce((a, b)=>a + b, 0) + [
+    ...orphanCounts.values()
+  ].reduce((a, b)=>a + b, 0);
+  const lines = [
+    "📊 <b>Тарифы / условия работы</b>",
+    "Кто на каком work rule (CRM, не уволены).",
+    "Имена — из Fleet; счётчики — после «🔄 Синк водителей».",
+    ""
+  ];
+  if (!sorted.length && !orphanCounts.size) {
+    lines.push("Условий Fleet не видно. Проверьте ключи парка / синк.");
+  }
+  for (const r of sorted){
+    const n = counts.get(r.id) || 0;
+    const pct = r.percent != null ? `${r.percent}%` : "?%";
+    lines.push(`• <b>${esc(r.name)}</b> · ${pct} · <b>${n}</b> чел.`);
+  }
+  for (const [id, n] of [
+    ...orphanCounts.entries()
+  ].sort((a, b)=>b[1] - a[1])){
+    lines.push(`• <b>неизв. правило</b> · <code>${esc(shortId(id))}</code> · <b>${n}</b> чел.`);
+  }
+  lines.push("", `Без work_rule: <b>${none}</b>`, `На условиях (не увол.): <b>${totalOnRules}</b>`);
+  const kb = [];
+  const pushRuleBtn = (label, data)=>{
+    const last = kb[kb.length - 1];
+    if (last && last.length < 2) last.push(btn(label, data));
+    else kb.push([
+      btn(label, data)
+    ]);
+  };
+  for (const r of sorted){
+    const n = counts.get(r.id) || 0;
+    const label = `${String(r.name).slice(0, 18)} · ${n}`;
+    pushRuleBtn(label, `SF|${r.id}|0`);
+  }
+  for (const [id, n] of orphanCounts.entries()){
+    pushRuleBtn(`? ${shortId(id)} · ${n}`, `SF|${id}|0`);
+  }
+  if (none > 0) {
+    kb.push([
+      btn(`Без правила · ${none}`, "SF0|0")
+    ]);
+  }
+  kb.push([
+    staffSectionBack("d")
+  ]);
+  return [
+    lines.join("\n"),
+    kb
+  ];
+}
+/** Список водителей одного work_rule_id (или без правила, если workRuleId = null). */ export async function staffTariffDriversPage(sb, parkId, workRuleId, ruleLabel, page) {
+  const safePage = Math.max(0, Math.floor(page) || 0);
+  const from = safePage * PAGE;
+  const base = sb.from("drivers").select("id, last_name, first_name, middle_name, phone, balance, work_status, park_percent, work_rule_id", {
+    count: "exact"
+  }).eq("park_id", parkId).neq("work_status", "fired");
+  const filtered = workRuleId == null ? base.is("work_rule_id", null) : base.eq("work_rule_id", workRuleId);
+  const { data, count, error } = await filtered.order("last_name", {
+    ascending: true
+  }).order("first_name", {
+    ascending: true
+  }).range(from, from + PAGE - 1);
+  if (error) throw new Error(error.message);
+  const total = count ?? 0;
+  const totalPages = Math.max(1, Math.ceil(total / PAGE) || 1);
+  const lines = [
+    `📊 <b>${esc(ruleLabel)}</b>`,
+    `Водители (не уволены): <b>${total}</b> · стр. <b>${safePage + 1}/${totalPages}</b>`,
+    ""
+  ];
+  const kb = [];
+  if (!data?.length) {
+    lines.push("Никого с этим условием в CRM. Сначала «🔄 Синк водителей».");
+  } else {
+    for (const row of data){
+      const name = [
+        row.last_name,
+        row.first_name,
+        row.middle_name
+      ].filter(Boolean).join(" ") || "без имени";
+      const pct = row.park_percent != null ? `${Number(row.park_percent)}%` : "?%";
+      lines.push(`• ${esc(name)} · ${esc(row.phone || "—")} · ${esc(row.work_status || "?")} · ${pct} · ${Number(row.balance).toFixed(0)} ₽`);
+      kb.push([
+        btn(`ℹ️ ${String(name).slice(0, 28)}`, `SDI|${row.id}`)
+      ]);
+    }
+  }
+  const nav = [];
+  const prefix = workRuleId == null ? "SF0" : `SF|${workRuleId}`;
+  if (safePage > 0) nav.push(btn("⬅️", `${prefix}|${safePage - 1}`));
+  if (from + PAGE < total) nav.push(btn("➡️", `${prefix}|${safePage + 1}`));
+  if (nav.length) kb.push(nav);
+  kb.push([
+    btn("⬅️ К тарифам", "SF"),
+    staffSectionBack("d")
+  ]);
+  return [
+    lines.join("\n"),
+    kb
+  ];
+}
+export async function staffDriversPage(sb, parkId, page) {
+  const c = await counts(sb, parkId);
+  const from = page * PAGE;
+  const { data, count } = await sb.from("drivers").select("id, last_name, first_name, middle_name, phone, work_status, balance, car_class, car_class_source", {
+    count: "exact"
+  }).eq("park_id", parkId).order("last_name", {
+    ascending: true
+  }).range(from, from + PAGE - 1);
+  const total = count ?? 0;
+  const lines = [
+    `🚕 <b>Водители парка</b> · стр. ${page + 1}`,
+    `Всего <b>${c.drivers_total}</b> · активных <b>${c.drivers_active}</b> · увол. <b>${c.drivers_fired}</b>`,
+    `online <b>${c.drivers_working}</b> · TG <b>${c.tg_linked}</b> · VPN on <b>${c.vpn_active}</b> · на смене <b>${c.on_shift}</b>`,
+    ""
+  ];
+  const kb = [
+    [
+      btn("🔎 Поиск ФИО/телефон", "SDS"),
+      btn("📊 По тарифам", "SF")
+    ]
+  ];
+  if (!data?.length) {
+    lines.push("Список пуст — нажмите «Синк водителей».");
+  } else {
+    for (const row of data){
+      const name = [
+        row.last_name,
+        row.first_name,
+        row.middle_name
+      ].filter(Boolean).join(" ") || "без имени";
+      const st = row.work_status || "?";
+      const cls = row.car_class && row.car_class_source === "catalog" && CAR_CLASSES.includes(row.car_class) ? CAR_CLASS_LABEL[row.car_class] : null;
+      lines.push(`• ${esc(name)} · ${esc(row.phone || "—")} · ${esc(st)} · ${Number(row.balance).toFixed(0)} ₽` + (cls ? ` · ${esc(cls)}` : ""));
+      kb.push([
+        btn(`ℹ️ ${String(name).slice(0, 28)}`, `SDI|${row.id}`)
+      ]);
+    }
+  }
+  const nav = [];
+  if (page > 0) nav.push(btn("⬅️", `SD|${page - 1}`));
+  if (from + PAGE < total) nav.push(btn("➡️", `SD|${page + 1}`));
+  if (nav.length) kb.push(nav);
+  kb.push([
+    staffSectionBack("d")
+  ]);
+  return [
+    lines.join("\n"),
+    kb
+  ];
+}
+/** Кнопки % на карточке водителя. Не меняют никого сами — только по нажатию сотрудника. */ export const STAFF_WORK_RULE_PERCENTS = [
+  3,
+  6,
+  8
+];
+const SHIFT_CARD_MIN_DAYS = 6;
+function staffWhen(iso) {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "—";
+  return d.toLocaleString("ru-RU", {
+    timeZone: TZ,
+    day: "2-digit",
+    month: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit"
+  });
+}
+const CONTRACT_STATUS_LABEL = {
+  requested: "запрошен",
+  issued: "выдан",
+  signed: "подписан"
+};
+export async function staffDriverCard(sb, parkId, driverId) {
+  const { data } = await sb.from("drivers").select("*").eq("id", driverId).eq("park_id", parkId).maybeSingle();
+  if (!data) return [
+    "Водитель не найден в CRM этого парка.",
+    [
+      [
+        btn("⬅️ К списку", "SD|0")
+      ]
+    ]
+  ];
+  const name = [
+    data.last_name,
+    data.first_name,
+    data.middle_name
+  ].filter(Boolean).join(" ") || "—";
+  const [{ data: link }, { data: vpn }, { data: shift }, { data: contract }] = await Promise.all([
+    sb.from("imperia_telegram").select("telegram_id, phone, path").eq("driver_id", driverId).maybeSingle(),
+    sb.from("imperia_vpn").select("status, next_charge_at, price").eq("driver_id", driverId).maybeSingle(),
+    sb.from("shifts").select("id, status, price, charge_count, source, started_at, next_charge_at").eq("park_id", parkId).eq("driver_id", driverId).eq("status", "active").maybeSingle(),
+    sb.from("imperia_contracts").select("status").eq("driver_id", driverId).maybeSingle()
+  ]);
+  const pctNum = data.park_percent != null ? Number(data.park_percent) : null;
+  const pct = pctNum != null ? `${pctNum}%` : "—";
+  const ruleLine = data.work_rule_id ? `Условия: <b>${esc(pct)}</b> · work_rule <code>${esc(shortId(String(data.work_rule_id)))}</code>` : `Условия: <b>${esc(pct)}</b> · work_rule не задан`;
+  const charged = Math.max(0, Number(shift?.charge_count || 0));
+  const shiftLine = !shift ? "Смена бота: <b>выкл</b>" : `Смена бота: <b>вкл</b> · ${Number(shift.price)} ₽/день · оплачено ${charged}` + (shift.source ? ` · ${esc(String(shift.source))}` : "") + ` · с ${staffWhen(shift.started_at)}` + (shift.next_charge_at ? ` · след. ${staffWhen(shift.next_charge_at)}` : " · след. не задано");
+  const contractStatus = contract?.status ? String(contract.status) : "";
+  const contractLine = contractStatus ? `Договор: <b>${esc(CONTRACT_STATUS_LABEL[contractStatus] || contractStatus)}</b>` : "Договор: нет";
+  const text = [
+    `🚕 <b>${esc(name)}</b>`,
+    `Телефон: <b>${esc(data.phone || "—")}</b>`,
+    `Статус работы: <b>${esc(data.work_status || "—")}</b>`,
+    `Онлайн (Fleet): <b>${esc(data.current_status || "—")}</b>`,
+    ruleLine,
+    `Баланс: <b>${Number(data.balance).toFixed(2)} ₽</b>`,
+    data.car || data.car_number || data.car_brand || data.car_model ? `Авто: ${esc([
+      [
+        data.car_brand,
+        data.car_model
+      ].filter(Boolean).join(" ") || data.car,
+      data.car_number
+    ].filter(Boolean).join(" · "))}` : "",
+    formatDriverCatalogClass(data),
+    `TG: ${link ? `<code>${link.telegram_id}</code> · path=${esc(link.path || "—")}` : "не привязан"}`,
+    `VPN: ${vpn ? `${esc(vpn.status)} · ${Number(vpn.price)} ₽` : "нет"}`,
+    shiftLine,
+    contractLine,
+    `<code>${esc(driverId)}</code>`
+  ].filter(Boolean).join("\n");
+  const kb = [];
+  if (shift) {
+    kb.push([
+      btn("⛔ Выключить смену", `SDE|${driverId}`)
+    ]);
+  } else {
+    kb.push([
+      btn("🛒 Включить смену", `SDON|${driverId}`)
+    ]);
+  }
+  kb.push(STAFF_WORK_RULE_PERCENTS.map((p)=>{
+    const mark = pctNum === p ? "✅ " : "";
+    return btn(`${mark}${p}%`, `SDW|${driverId}|${p}`);
+  }));
+  kb.push([
+    btn("🏷 Сменить класс/тариф", `SDT|${driverId}`)
+  ]);
+  if (link?.telegram_id) {
+    kb.push([
+      btn("💬 Написать", `MSD|${driverId}`),
+      btn("💬 Переписка", `SDP|${driverId}`)
+    ]);
+  } else {
+    kb.push([
+      btn("💬 Переписка", `SDP|${driverId}`)
+    ]);
+  }
+  if (data.work_rule_id) {
+    kb.push([
+      btn("📊 Этот тариф", `SF|${data.work_rule_id}|0`)
+    ]);
+  } else {
+    kb.push([
+      btn("📊 Тарифы", "SF")
+    ]);
+  }
+  kb.push([
+    btn("⬅️ К списку", "SD|0"),
+    staffSectionBack("d")
+  ]);
+  return [
+    text,
+    kb
+  ];
+}
+export async function staffDriverEndShiftConfirm(sb, parkId, driverId) {
+  const { data: shift } = await sb.from("shifts").select("id, price, charge_count").eq("park_id", parkId).eq("driver_id", driverId).eq("status", "active").maybeSingle();
+  if (!shift) {
+    return [
+      "Активной смены нет.",
+      [
+        [
+          btn("⬅️ К карточке", `SDI|${driverId}`)
+        ]
+      ]
+    ];
+  }
+  const charged = Math.max(0, Number(shift.charge_count || 0));
+  const text = [
+    "⛔ <b>Выключить смену</b>",
+    "",
+    `Оплачено <b>${charged}</b> дн. · ${Number(shift.price)} ₽/день.`,
+    "Деньги за уже оплаченные дни не возвращаются.",
+    "Дальше ежедневных списаний не будет.",
+    "Процент условий (3/6/8) <b>не меняется</b> — его ставят отдельные кнопки."
+  ].join("\n");
+  return [
+    text,
+    [
+      [
+        btn("⛔ Выключить", `SDEX|${driverId}`)
+      ],
+      [
+        btn("⬅️ К карточке", `SDI|${driverId}`)
+      ]
+    ]
+  ];
+}
+export async function staffDriverEnableShiftCity(driverId) {
+  return [
+    "🛒 <b>Включить смену</b>\n\nГород условий работы. Списание дня 1 — только после подтверждения.",
+    [
+      [
+        btn("Санкт-Петербург · 6%", `SDC|${driverId}|spb`)
+      ],
+      [
+        btn("Москва · 8%", `SDC|${driverId}|msk`)
+      ],
+      [
+        btn("Другой город → СПб · 6%", `SDC|${driverId}|other`)
+      ],
+      [
+        btn("⬅️ К карточке", `SDI|${driverId}`)
+      ]
+    ]
+  ];
+}
+export async function staffDriverEnableShiftConfirm(driverId, city, price, label) {
+  const pct = city === "msk" ? 8 : 6;
+  const cityLabel = CITY_LABEL[city];
+  return [
+    [
+      "🛒 <b>Подтвердить смену</b>",
+      "",
+      `Класс: <b>${esc(label)}</b>`,
+      `Списать <b>${Math.round(price)} ₽</b> сейчас (день 1).`,
+      `Далее каждый день в <b>23:58 МСК</b>, пока смена включена.`,
+      `Условия работы: <b>${pct}%</b> (${esc(cityLabel)}).`
+    ].join("\n"),
+    [
+      [
+        btn("✅ Включить и списать день 1", `SDOX|${driverId}|${city}`)
+      ],
+      [
+        btn("⬅️ К карточке", `SDI|${driverId}`)
+      ]
+    ]
+  ];
+}
+export async function staffDriverWorkRuleConfirm(sb, parkId, driverId, percent) {
+  const { data } = await sb.from("drivers").select("park_percent, work_rule_id").eq("id", driverId).eq("park_id", parkId).maybeSingle();
+  if (!data) return [
+    "Водитель не найден.",
+    [
+      [
+        btn("⬅️ К списку", "SD|0")
+      ]
+    ]
+  ];
+  const now = data.park_percent != null ? `${Number(data.park_percent)}%` : "не задан";
+  return [
+    [
+      `💸 <b>Условия работы → ${percent}%</b>`,
+      "",
+      `Сейчас: <b>${esc(now)}</b>.`,
+      "Смена бота не включается и не выключается.",
+      "Другие водители не меняются."
+    ].join("\n"),
+    [
+      [
+        btn(`✅ Поставить ${percent}%`, `SDWX|${driverId}|${percent}`)
+      ],
+      [
+        btn("⬅️ К карточке", `SDI|${driverId}`)
+      ]
+    ]
+  ];
+}
+export async function staffDriverCarClassPicker(sb, parkId, driverId) {
+  const { data: driver } = await sb.from("drivers").select("car_class, car_class_source").eq("id", driverId).eq("park_id", parkId).maybeSingle();
+  if (!driver) return [
+    "Водитель не найден.",
+    [
+      [
+        btn("⬅️ К списку", "SD|0")
+      ]
+    ]
+  ];
+  const { data: prices } = await sb.from("imperia_shift_class_prices").select("car_class, price");
+  const byClass = new Map((prices || []).map((r)=>[
+      String(r.car_class),
+      Number(r.price)
+    ]));
+  const current = driver.car_class ? String(driver.car_class) : "";
+  const lines = [
+    "🏷 <b>Сменить класс/тариф</b>",
+    "Только этот водитель. Fleet categories, класс в CRM и цена активной смены.",
+    ""
+  ];
+  const kb = [];
+  for (const cls of CAR_CLASSES){
+    const label = CAR_CLASS_LABEL[cls];
+    const price = byClass.get(cls);
+    const mark = current === cls && driver.car_class_source === "catalog" ? "✅ " : "";
+    const priceTxt = price != null && Number.isFinite(price) ? ` · ${Math.round(price)} ₽` : "";
+    lines.push(`• ${mark}<b>${label}</b>${priceTxt}`);
+    kb.push([
+      btn(`${mark}${label}${priceTxt}`, `SDTC|${driverId}|${cls}`)
+    ]);
+  }
+  kb.push([
+    btn("⬅️ К карточке", `SDI|${driverId}`)
+  ]);
+  return [
+    lines.join("\n"),
+    kb
+  ];
+}
+export async function staffDriverCarClassConfirm(sb, parkId, driverId, carClass) {
+  const { data: priceRow } = await sb.from("imperia_shift_class_prices").select("price").eq("car_class", carClass).maybeSingle();
+  const price = priceRow != null ? Math.round(Number(priceRow.price)) : null;
+  const label = CAR_CLASS_LABEL[carClass];
+  return [
+    [
+      `🏷 <b>${esc(label)}</b>`,
+      "",
+      price != null ? `Активная смена, если есть, станет <b>${price} ₽/день</b>. Уже списанные дни не пересчитываются.` : "Цена смены для этого класса не задана — сменится только класс.",
+      "Процент 3/6/8 не меняется."
+    ].join("\n"),
+    [
+      [
+        btn(`✅ Поставить ${label}`, `SDTX|${driverId}|${carClass}`)
+      ],
+      [
+        btn("⬅️ К классам", `SDT|${driverId}`)
+      ]
+    ]
+  ];
+}
+export async function staffDriverThreadPage(sb, driverId) {
+  const { data: link } = await sb.from("imperia_telegram").select("telegram_id").eq("driver_id", driverId).maybeSingle();
+  const tg = link?.telegram_id ? Number(link.telegram_id) : null;
+  const lines = [
+    "💬 <b>Переписка</b>",
+    "",
+    tg ? `Telegram водителя: <code>${tg}</code>.` : "Telegram не привязан — написать из бота нельзя.",
+    "Отдельной истории сообщений в боте «Империя» нет: кнопка «Написать» отправляет текст водителю в этот бот."
+  ];
+  const kb = [];
+  if (tg) kb.push([
+    btn("💬 Написать", `MSD|${driverId}`)
+  ]);
+  kb.push([
+    btn("⬅️ К карточке", `SDI|${driverId}`)
+  ]);
+  return [
+    lines.join("\n"),
+    kb
+  ];
+}
+/** Снять активную смену с карточки. Процент условий не трогает. */ export async function staffEndShiftByDriver(sb, parkId, driverId) {
+  const { data: shift } = await sb.from("shifts").select("id, charge_count").eq("park_id", parkId).eq("driver_id", driverId).eq("status", "active").maybeSingle();
+  if (!shift?.id) return {
+    ok: false,
+    error: "Активной смены нет"
+  };
+  const charged = Math.max(0, Number(shift.charge_count || 0));
+  const early = charged < SHIFT_CARD_MIN_DAYS;
+  const { data, error } = await sb.from("shifts").update({
+    status: "ended",
+    ended_at: new Date().toISOString(),
+    ended_reason: early ? "сотрудник снял принудительно (<6 дн.)" : "сотрудник снял",
+    next_charge_at: null,
+    error: early ? "завершена сотрудником force (бот «Империя»)" : "завершена сотрудником (бот «Империя»)"
+  }).eq("id", shift.id).eq("status", "active").select("id").maybeSingle();
+  if (error) return {
+    ok: false,
+    error: error.message
+  };
+  if (!data) return {
+    ok: false,
+    error: "Смена не найдена или уже снята"
+  };
+  return {
+    ok: true,
+    charge_count: charged,
+    forced: early
+  };
+}
+export async function staffDriverSearch(sb, parkId, query) {
+  const q = query.trim().replace(/[%_,]/g, " ").replace(/\s+/g, " ").trim();
+  if (q.length < 2) {
+    return [
+      "Введите минимум 2 символа (ФИО или телефон).",
+      [
+        [
+          btn("⬅️ К списку", "SD|0")
+        ]
+      ]
+    ];
+  }
+  const digits = q.replace(/\D/g, "");
+  let rows = [];
+  if (digits.length >= 4) {
+    const { data } = await sb.from("drivers").select("id, last_name, first_name, middle_name, phone, work_status, balance").eq("park_id", parkId).ilike("phone", `%${digits.slice(-10)}%`).limit(20);
+    rows = data || [];
+  }
+  if (!rows.length) {
+    const { data } = await sb.from("drivers").select("id, last_name, first_name, middle_name, phone, work_status, balance").eq("park_id", parkId).or(`last_name.ilike.%${q}%,first_name.ilike.%${q}%,middle_name.ilike.%${q}%`).limit(20);
+    rows = data || [];
+  }
+  if (!rows.length) {
+    return [
+      `Никого не нашли по «${esc(q)}».`,
+      [
+        [
+          btn("🔎 Ещё поиск", "SDS")
+        ],
+        [
+          btn("⬅️ К списку", "SD|0")
+        ]
+      ]
+    ];
+  }
+  const lines = [
+    `🔎 Найдено: <b>${rows.length}</b> (макс. 20)`,
+    ""
+  ];
+  const kb = [];
+  for (const row of rows){
+    const name = [
+      row.last_name,
+      row.first_name,
+      row.middle_name
+    ].filter(Boolean).join(" ") || "без имени";
+    lines.push(`• ${esc(name)} · ${esc(row.phone || "—")} · ${esc(row.work_status || "?")}`);
+    kb.push([
+      btn(`ℹ️ ${String(name).slice(0, 28)}`, `SDI|${row.id}`)
+    ]);
+  }
+  kb.push([
+    btn("🔎 Ещё поиск", "SDS"),
+    btn("⬅️ К списку", "SD|0")
+  ]);
+  return [
+    lines.join("\n"),
+    kb
+  ];
+}
+/**
+ * Кто зашёл через бота с path=new|existing.
+ * new — «🆕 Новый водитель»; existing — «✅ Уже работаю» (уже в парке).
+ */ export async function staffBotRegsPage(sb, parkId, page, path = "new") {
+  const safePage = Math.max(0, Math.floor(page) || 0);
+  const cbPrefix = path === "existing" ? "SRE" : "SRN";
+  const byDriver = new Map();
+  for(let from = 0;; from += SB_ROW_PAGE){
+    const { data: linkRows, error } = await sb.from("imperia_telegram").select("telegram_id, driver_id, phone, path, linked_at").eq("path", path).order("linked_at", {
+      ascending: false
+    }).range(from, from + SB_ROW_PAGE - 1);
+    if (error) throw new Error(error.message);
+    const pageRows = linkRows || [];
+    for (const row of pageRows){
+      const id = String(row.driver_id || "");
+      if (!id || byDriver.has(id)) continue;
+      byDriver.set(id, row);
+    }
+    if (pageRows.length < SB_ROW_PAGE) break;
+  }
+  const allIds = [
+    ...byDriver.keys()
+  ];
+  const driversById = new Map();
+  for(let i = 0; i < allIds.length; i += 200){
+    const chunk = allIds.slice(i, i + 200);
+    const { data, error: dErr } = await sb.from("drivers").select("id, last_name, first_name, middle_name, phone, work_status").eq("park_id", parkId).in("id", chunk);
+    if (dErr) throw new Error(dErr.message);
+    for (const row of data || []){
+      driversById.set(String(row.id), row);
+    }
+  }
+  const ordered = allIds.filter((id)=>driversById.has(id)).map((id)=>({
+      link: byDriver.get(id),
+      driver: driversById.get(id)
+    }));
+  const total = ordered.length;
+  const from = safePage * PAGE;
+  const slice = ordered.slice(from, from + PAGE);
+  const totalPages = Math.max(1, Math.ceil(total / PAGE) || 1);
+  const title = path === "new" ? "🆕 Новые, подключённые через ТГ-бота" : "✅ Действующие, зашли в ТГ-бот";
+  const hint = path === "new" ? "Прошли «🆕 Новый водитель» и привязали Telegram." : "Уже работали в парке и зашли через «✅ Уже работаю».";
+  const lines = [
+    `<b>${title}</b>`,
+    `path=<code>${path}</code> · всего в парке: <b>${total}</b> · стр. <b>${safePage + 1}/${totalPages}</b>`,
+    hint,
+    ""
+  ];
+  const kb = [];
+  if (!slice.length) {
+    lines.push(`Пока никого с path=${path} в этом парке.`);
+  } else {
+    for (const { link, driver } of slice){
+      const name = [
+        driver.last_name,
+        driver.first_name,
+        driver.middle_name
+      ].filter(Boolean).join(" ") || "без имени";
+      const phone = driver.phone || link.phone || "—";
+      const when = link.linked_at ? fmt(link.linked_at) : "—";
+      lines.push(`• ${esc(name)} · ${esc(phone)} · ${esc(driver.work_status || "?")} · ${esc(when)}`);
+      kb.push([
+        btn(`ℹ️ ${String(name).slice(0, 28)}`, `SDI|${driver.id}`)
+      ]);
+    }
+  }
+  const nav = [];
+  if (safePage > 0) nav.push(btn("⬅️", `${cbPrefix}|${safePage - 1}`));
+  if (from + PAGE < total) nav.push(btn("➡️", `${cbPrefix}|${safePage + 1}`));
+  if (nav.length) kb.push(nav);
+  kb.push([
+    btn("🆕 Новые", "SRN|0"),
+    btn("✅ Действующие", "SRE|0")
+  ]);
+  kb.push([
+    btn("⬅️ Через ТГ-бота", "STG"),
+    staffSectionBack("q")
+  ]);
+  return [
+    lines.join("\n"),
+    kb
+  ];
+}
+function referralStatusRu(status) {
+  if (status === "paid") return "оплачено";
+  if (status === "pending") return "в ожидании";
+  return String(status || "?");
+}
+function appStatusRu(status) {
+  if (status === "approved") return "одобрена";
+  if (status === "pending") return "на рассмотрении";
+  if (status === "rejected") return "отклонена";
+  return String(status || "?");
+}
+/** Реферальная ссылка / бонусный баланс. Owner без своего кода видит сводку парка. */ export async function staffReferralPage(sb, staff, botUsername) {
+  // свежие поля на случай устаревшего RPC-кэша в сессии
+  const { data: fresh, error: freshErr } = await sb.from("imperia_staff").select("id, referral_code, bonus_balance, phone, note, role").eq("id", staff.id).maybeSingle();
+  if (freshErr) console.error("staffReferralPage staff:", freshErr.message);
+  const code = fresh?.referral_code || staff.referral_code || null;
+  const balance = Number(fresh?.bonus_balance ?? staff.bonus_balance ?? 0);
+  const role = fresh?.role || staff.role;
+  const parkWide = role === "owner" && !code;
+  const link = code && botUsername ? `https://t.me/${botUsername}?start=ref_${code}` : null;
+  const kb = [
+    [
+      btn("🔄 Обновить", "SREF")
+    ],
+    [
+      staffSectionBack("f")
+    ]
+  ];
+  // --- Owner без личного кода: сводка по всему парку (иначе «Пока пусто» при живых рефералах Маши) ---
+  if (parkWide) {
+    const { data: payouts, error: poErr } = await sb.from("imperia_referral_payouts").select("amount, status, driver_id, staff_id, created_at, paid_at, note").order("created_at", {
+      ascending: false
+    }).limit(20);
+    if (poErr) {
+      console.error("staffReferralPage park payouts:", poErr.message);
+      return [
+        `🎁 <b>Рефералка парка</b>\n\n❌ Не удалось загрузить выплаты: ${esc(poErr.message)}`,
+        kb
+      ];
+    }
+    const staffIds = [
+      ...new Set((payouts || []).map((r)=>String(r.staff_id)).filter(Boolean))
+    ];
+    const staffById = new Map();
+    if (staffIds.length) {
+      const { data: staffRows } = await sb.from("imperia_staff").select("id, referral_code, note, bonus_balance").in("id", staffIds);
+      for (const s of staffRows || []){
+        staffById.set(String(s.id), {
+          code: s.referral_code || "",
+          note: s.note || "",
+          balance: Number(s.bonus_balance || 0)
+        });
+      }
+    }
+    // сотрудники с кодом (даже без выплат) — чтобы было видно Машу и ссылку
+    const { data: codedStaff } = await sb.from("imperia_staff").select("id, referral_code, note, bonus_balance, phone, telegram_id").eq("active", true).not("referral_code", "is", null).order("referral_code", {
+      ascending: true
+    });
+    const pendingAll = (payouts || []).filter((r)=>r.status === "pending");
+    const pendingSum = pendingAll.reduce((s, r)=>s + Number(r.amount || 0), 0);
+    const paidAll = (payouts || []).filter((r)=>r.status === "paid");
+    const lines = [
+      "🎁 <b>Рефералка парка</b>",
+      "У вас нет личного кода — ниже сводка по сотрудникам с реф. кодом.",
+      `Выплат в ожидании: <b>${pendingSum.toFixed(0)} ₽</b> (${pendingAll.length})` + (paidAll.length ? ` · оплачено в списке: ${paidAll.length}` : ""),
+      "",
+      "<b>Сотрудники с кодом:</b>"
+    ];
+    if (!codedStaff?.length) {
+      lines.push("Нет активных сотрудников с <code>referral_code</code>.");
+    } else {
+      for (const s of codedStaff){
+        const sLink = botUsername ? `https://t.me/${botUsername}?start=ref_${s.referral_code}` : null;
+        const mine = (payouts || []).filter((r)=>String(r.staff_id) === String(s.id));
+        const pend = mine.filter((r)=>r.status === "pending");
+        const pendSum = pend.reduce((a, r)=>a + Number(r.amount || 0), 0);
+        lines.push(`• <b>${esc(s.note || s.phone || s.referral_code || shortId(String(s.id)))}</b>` + ` · код <code>${esc(String(s.referral_code))}</code>` + ` · баланс <b>${Number(s.bonus_balance || 0).toFixed(0)} ₽</b>` + (pend.length ? ` · ожидание <b>${pendSum.toFixed(0)} ₽</b> (${pend.length})` : " · выплат нет") + (s.telegram_id ? "" : " · ⚠️ TG не привязан (нужен контакт)"));
+        if (sLink) lines.push(`  <code>${esc(sLink)}</code>`);
+      }
+    }
+    lines.push("", "<b>Последние выплаты:</b>");
+    const out = [
+      lines.filter((x)=>x !== "").join("\n")
+    ];
+    if (!payouts?.length) {
+      out.push("Пока пусто — после approve + списания 3000 появятся здесь.");
+    } else {
+      for (const row of payouts){
+        const st = staffById.get(String(row.staff_id));
+        const who = st?.note || st?.code || String(row.staff_id).slice(0, 8);
+        const when = row.status === "paid" && row.paid_at ? row.paid_at : row.created_at;
+        out.push(`• ${esc(fmt(when))} · ${esc(who)}` + (st?.code ? ` (<code>${esc(st.code)}</code>)` : "") + ` · +${Number(row.amount || 0).toFixed(0)} ₽ · <b>${esc(referralStatusRu(row.status))}</b>` + (row.note ? ` · ${esc(row.note)}` : ""));
+      }
+    }
+    out.push("", "Личный код сотруднику: задайте <code>referral_code</code> в imperia_staff или Excel «Рефералы».");
+    return [
+      out.join("\n"),
+      kb
+    ];
+  }
+  // --- Личная рефералка (Маша и др. с кодом) ---
+  const { data: payouts, error: poErr } = await sb.from("imperia_referral_payouts").select("amount, status, driver_id, created_at, paid_at, note").eq("staff_id", staff.id).order("created_at", {
+    ascending: false
+  }).limit(12);
+  if (poErr) console.error("staffReferralPage payouts:", poErr.message);
+  const { data: apps, error: appErr } = await sb.from("imperia_park_applications").select("full_name, status, yandex_phone, referral_code_used, created_at").eq("referrer_staff_id", staff.id).order("created_at", {
+    ascending: false
+  }).limit(12);
+  if (appErr) console.error("staffReferralPage apps:", appErr.message);
+  const pendingCount = (payouts || []).filter((r)=>r.status === "pending").length;
+  const pendingSum = (payouts || []).filter((r)=>r.status === "pending").reduce((s, r)=>s + Number(r.amount || 0), 0);
+  const lines = [
+    "🎁 <b>Рефералка</b>",
+    fresh?.note ? `Сотрудник: ${esc(fresh.note)}` : "",
+    code ? `Код: <code>${esc(code)}</code>` : "Код не выдан. Owner может прописать <code>referral_code</code> в imperia_staff.",
+    link ? `Ссылка:\n<code>${esc(link)}</code>` : botUsername ? "" : "Username бота пока неизвестен — откройте раздел ещё раз.",
+    `Бонусный баланс: <b>${balance.toFixed(0)} ₽</b>` + (pendingCount ? ` · в ожидании: <b>${pendingSum.toFixed(0)} ₽</b> (${pendingCount})` : ""),
+    "",
+    "Бонус 3000 ₽: водитель по вашей ссылке → «🆕 Новый» → approve → списание 3000.",
+    "Сразу после approve бонус <b>в ожидании</b>; зачисление на баланс — когда у водителя баланс снова ≥ 0 (долг подключения покрыт).",
+    "Обычный вход по username бота — бонуса нет.",
+    "",
+    "<b>Заявки по вашей ссылке:</b>"
+  ].filter((x)=>x !== "");
+  const out = [
+    lines.join("\n")
+  ];
+  if (appErr) {
+    out.push(`❌ Заявки: ${esc(appErr.message)}`);
+  } else if (!apps?.length) {
+    out.push("Заявок пока нет (нужен /start=ref_" + esc(code || "…") + " → «🆕 Новый»).");
+  } else {
+    for (const row of apps){
+      out.push(`• ${esc(fmt(row.created_at))} · ${esc(row.full_name || "—")}` + ` · ${esc(row.yandex_phone || "")}` + ` · <b>${esc(appStatusRu(row.status))}</b>` + (row.referral_code_used ? ` · <code>${esc(row.referral_code_used)}</code>` : ""));
+    }
+  }
+  out.push("", "<b>Последние выплаты:</b>");
+  if (poErr) {
+    out.push(`❌ Выплаты: ${esc(poErr.message)}`);
+  } else if (!payouts?.length) {
+    out.push("Пока пусто — появятся после approve и списания 3000 ₽.");
+  } else {
+    for (const row of payouts){
+      const when = row.status === "paid" && row.paid_at ? row.paid_at : row.created_at;
+      out.push(`• ${esc(fmt(when))} · +${Number(row.amount || 0).toFixed(0)} ₽ · <b>${esc(referralStatusRu(row.status))}</b>` + (row.note ? ` · ${esc(row.note)}` : ""));
+    }
+  }
+  return [
+    out.join("\n"),
+    kb
+  ];
+}
+/** Меню выбора xlsx-отчёта. */ export function staffReportsHome() {
+  const text = [
+    "📊 <b>Отчёты (Excel)</b>",
+    "Выберите тип, затем период. PDF позже.",
+    "",
+    "Водители — снимок CRM (период не режет список).",
+    "Остальные типы фильтруются по дате за период."
+  ].join("\n");
+  const kb = [
+    [
+      btn("🚕 Водители", "SX|drivers")
+    ],
+    [
+      btn("🕐 Смены", "SX|shifts")
+    ],
+    [
+      btn("📲 Рег. new", "SX|regs_new")
+    ],
+    [
+      btn("✅ Входы existing", "SX|regs_existing")
+    ],
+    [
+      btn("🎁 Рефералы", "SX|referrals")
+    ],
+    [
+      staffSectionBack("f")
+    ]
+  ];
+  return [
+    text,
+    kb
+  ];
+}
+export function staffReportPeriodPage(kind) {
+  const text = [
+    `📊 Отчёт: <b>${esc(kind)}</b>`,
+    "Период (МСК):"
+  ].join("\n");
+  const kb = [
+    [
+      btn("Сегодня", `SXP|${kind}|1`)
+    ],
+    [
+      btn("7 дней", `SXP|${kind}|7`)
+    ],
+    [
+      btn("30 дней", `SXP|${kind}|30`)
+    ],
+    [
+      btn("⬅️ К типам", "SX")
+    ],
+    [
+      staffSectionBack("f")
+    ]
+  ];
+  return [
+    text,
+    kb
+  ];
+}
+export async function staffAppsPage(sb, page) {
+  const from = page * PAGE;
+  const { data, count } = await sb.from("imperia_park_applications").select("*", {
+    count: "exact"
+  }).eq("status", "pending").order("created_at", {
+    ascending: false
+  }).range(from, from + PAGE - 1);
+  const total = count ?? 0;
+  if (!data?.length) {
+    return [
+      "🆕 <b>Заявки в парк</b>\n\nНовых заявок нет.",
+      [
+        [
+          staffSectionBack("q")
+        ]
+      ]
+    ];
+  }
+  const lines = [
+    `🆕 <b>Заявки в парк</b> · стр. ${page + 1}`,
+    ""
+  ];
+  const kb = [];
+  for (const row of data){
+    const emp = EMP_LABEL[row.employment_type] || row.employment_type;
+    const city = row.city && row.city in CITY_LABEL ? CITY_LABEL[row.city] : null;
+    const pct = row.park_percent != null ? `${Number(row.park_percent)}%` : null;
+    const extra = [
+      city,
+      pct
+    ].filter(Boolean).join(" · ");
+    lines.push(`• ${esc(row.full_name)} · ${esc(row.yandex_phone)} · ${emp}` + (extra ? ` · ${esc(extra)}` : ""));
+    kb.push([
+      btn(`ℹ️ ${String(row.full_name).slice(0, 28)}`, `SAI|${row.id}`)
+    ]);
+  }
+  const nav = [];
+  if (page > 0) nav.push(btn("⬅️", `SA|${page - 1}`));
+  if (from + PAGE < total) nav.push(btn("➡️", `SA|${page + 1}`));
+  if (nav.length) kb.push(nav);
+  kb.push([
+    staffSectionBack("q")
+  ]);
+  return [
+    lines.join("\n"),
+    kb
+  ];
+}
+export async function staffAppCard(sb, appId) {
+  const { data } = await sb.from("imperia_park_applications").select("*").eq("id", appId).maybeSingle();
+  if (!data) return [
+    "Заявка не найдена.",
+    [
+      [
+        btn("⬅️ К заявкам", "SA|0")
+      ]
+    ]
+  ];
+  const row = data;
+  const emp = EMP_LABEL[row.employment_type] || row.employment_type;
+  const cityLabel = row.city && row.city in CITY_LABEL ? CITY_LABEL[row.city] : row.city;
+  const text = [
+    `🆕 <b>Заявка в парк</b>`,
+    `Статус: <b>${row.status}</b>`,
+    `ФИО: <b>${esc(row.full_name)}</b>`,
+    `Телефон Про: <b>${esc(row.yandex_phone)}</b>`,
+    `Занятость: <b>${emp}</b>`,
+    cityLabel ? `Город: <b>${esc(cityLabel)}</b>` : "",
+    row.park_percent != null ? `Условия парка: <b>${Number(row.park_percent)}%</b>` : "",
+    row.car_brand || row.car_model ? `Авто: <b>${esc([
+      row.car_brand,
+      row.car_model
+    ].filter(Boolean).join(" "))}</b>` : "",
+    formatDriverCatalogClass(row),
+    row.selfemployed_phone ? `Мой налог: ${esc(row.selfemployed_phone)}` : "",
+    row.tax_system ? `Налогообложение: ${esc(row.tax_system)}` : "",
+    row.id_doc_address ? `Адрес ИП: ${esc(row.id_doc_address)}` : "",
+    row.value_added_tax != null ? `НДС: ${row.value_added_tax ? "да" : "нет"}` : "",
+    `ВУ: ${esc(row.license_number)} · ${esc(row.license_country)}`,
+    `ВУ даты: ${esc(row.license_issue)} — ${esc(row.license_expiry)}`,
+    row.referral_code_used || row.referrer_staff_id ? `🎁 Реферал: код <code>${esc(row.referral_code_used || "—")}</code>` + (row.referrer_staff_id ? ` · staff <code>${esc(String(row.referrer_staff_id).slice(0, 8))}</code>` : "") : "🎁 Реферал: нет (зашли без ссылки)",
+    `Telegram id: <code>${row.telegram_id}</code>`,
+    `Создана: ${fmt(row.created_at)}`
+  ].filter(Boolean).join("\n");
+  const kb = [];
+  if (row.status === "pending") {
+    kb.push([
+      btn("✅ В парк", `SAA|${row.id}`),
+      btn("❌ Отклонить", `SAR|${row.id}`)
+    ]);
+  }
+  kb.push([
+    btn("⬅️ К заявкам", "SA|0")
+  ]);
+  return [
+    text,
+    kb
+  ];
+}
+async function driverLabel(sb, driverId) {
+  const { data } = await sb.from("drivers").select("last_name, first_name, middle_name, phone").eq("id", driverId).maybeSingle();
+  if (!data) return driverId.slice(0, 8);
+  const name = [
+    data.last_name,
+    data.first_name,
+    data.middle_name
+  ].filter(Boolean).join(" ") || "Без имени";
+  const ph = data.phone ? ` · ${data.phone}` : "";
+  return `${name}${ph}`;
+}
+export async function staffVpnPage(sb, page) {
+  const from = page * PAGE;
+  const { data, count } = await sb.from("imperia_vpn").select("id, driver_id, status, disabled_reason, price, next_charge_at", {
+    count: "exact"
+  }).eq("status", "disabled").order("created_at", {
+    ascending: false
+  }).range(from, from + PAGE - 1);
+  const total = count ?? 0;
+  if (!data?.length) {
+    return [
+      "🔐 <b>VPN · отключённые</b>\n\nСписок пуст.",
+      [
+        [
+          staffSectionBack("q")
+        ]
+      ]
+    ];
+  }
+  const lines = [
+    `🔐 <b>VPN · отключённые</b> · стр. ${page + 1}`,
+    ""
+  ];
+  for (const row of data){
+    const label = await driverLabel(sb, row.driver_id);
+    lines.push(`• ${esc(label)}`);
+    lines.push(`  ${esc(row.disabled_reason || "причина не указана")}`);
+  }
+  const kb = [];
+  const nav = [];
+  if (page > 0) nav.push(btn("⬅️", `SV|${page - 1}`));
+  if (from + PAGE < total) nav.push(btn("➡️", `SV|${page + 1}`));
+  if (nav.length) kb.push(nav);
+  kb.push([
+    staffSectionBack("q")
+  ]);
+  return [
+    lines.join("\n"),
+    kb
+  ];
+}
+/** Кто на условии «смена» в Fleet прямо сейчас, не только оплатившие смену в боте. */ /** Водители уже на смене: условие 6% или 8%, без уволенных. Как часы в шапке «Интерсити 2». */ export async function staffOnShiftPage(sb, parkId, page) {
+  const safePage = Math.max(0, Math.floor(page) || 0);
+  const from = safePage * PAGE;
+  const { data, count } = await sb.from("drivers").select("id, last_name, first_name, middle_name, phone, current_status, work_status, park_percent", {
+    count: "exact"
+  }).eq("park_id", parkId).neq("work_status", "fired").in("park_percent", [
+    6,
+    8
+  ]).order("last_name", {
+    ascending: true
+  }).range(from, from + PAGE - 1);
+  const total = count ?? 0;
+  const lines = [
+    `🕐 <b>На смене</b> · стр. ${safePage + 1}`,
+    `Всего на смене: <b>${total}</b>`,
+    "Условие работы 6% или 8%. Уволенные не показаны.",
+    "Это водители, которые уже на смене в парке, не только оплатившие её в боте.",
+    ""
+  ];
+  const kb = [
+    [
+      btn("🔄 Обновить", "SH|0")
+    ],
+    [
+      btn("🟢 На линии live", "SW|0")
+    ]
+  ];
+  if (!data?.length) {
+    lines.push("Список пуст.");
+  } else {
+    const ids = data.map((r)=>r.id);
+    const { data: botShifts } = await sb.from("shifts").select("id, driver_id, min_end_at, price, charge_count, started_at").eq("status", "active").in("driver_id", ids);
+    const botByDriver = new Map((botShifts || []).map((s)=>[
+        String(s.driver_id),
+        s
+      ]));
+    for (const row of data){
+      const name = [
+        row.last_name,
+        row.first_name,
+        row.middle_name
+      ].filter(Boolean).join(" ") || "без имени";
+      const online = isFleetOnline(row.current_status) ? "🟢" : "⚫";
+      const pct = Math.round(Number(row.park_percent || 0));
+      lines.push(`• ${online} ${esc(name)} · ${esc(row.phone || "—")}`);
+      lines.push(`  ${pct}% · Fleet: <b>${esc(row.current_status || "offline")}</b>`);
+      const bot = botByDriver.get(String(row.id));
+      if (bot) {
+        const charged = Math.max(0, Number(bot.charge_count || 0));
+        lines.push(`  в боте смена ${Math.round(Number(bot.price || 0))} ₽/день · оплачено ${charged}` + (charged < 6 ? `/6` : "") + (charged >= 6 ? " · можно снять" : " · рано снимать"));
+        if (charged >= 6) {
+          kb.push([
+            btn(`⛔ Снять смену бота · ${String(name).slice(0, 16)}`, `SHE|${bot.id}`)
+          ]);
+        }
+      }
+      kb.push([
+        btn(`ℹ️ ${String(name).slice(0, 28)}`, `SDI|${row.id}`)
+      ]);
+    }
+  }
+  const nav = [];
+  if (safePage > 0) nav.push(btn("⬅️", `SH|${safePage - 1}`));
+  if (from + PAGE < total) nav.push(btn("➡️", `SH|${safePage + 1}`));
+  if (nav.length) kb.push(nav);
+  kb.push([
+    staffSectionBack("d")
+  ]);
+  return [
+    lines.join("\n"),
+    kb
+  ];
+}
+export async function staffFleetShiftsPage(sb, page, rows, meta) {
+  const safePage = Math.max(0, Math.floor(page) || 0);
+  const onlineFirst = [
+    ...rows
+  ].sort((a, b)=>{
+    const oa = isFleetOnline(a.current_status) ? 0 : 1;
+    const ob = isFleetOnline(b.current_status) ? 0 : 1;
+    if (oa !== ob) return oa - ob;
+    const na = [
+      a.last_name,
+      a.first_name
+    ].filter(Boolean).join(" ");
+    const nb = [
+      b.last_name,
+      b.first_name
+    ].filter(Boolean).join(" ");
+    return na.localeCompare(nb, "ru");
+  });
+  const total = onlineFirst.length;
+  const from = safePage * PAGE;
+  const slice = onlineFirst.slice(from, from + PAGE);
+  const when = meta.fetchedAt ? fmt(meta.fetchedAt) : "";
+  const lines = [
+    `🕐 <b>На смене в Яндексе</b> · стр. ${safePage + 1}`,
+    `Сейчас на условии «смена»: <b>${total}</b>`,
+    "Live Fleet: название work rule содержит «смена».",
+    "Это не фильтр «смены бота» — в списке все такие водители парка, не только оплатившие смену в боте.",
+    `Источник: Fleet${when ? ` · ${when}` : ""} · условий ${meta.ruleCount} · профилей ${meta.scanned}.`,
+    ""
+  ];
+  const kb = [
+    [
+      btn("🔄 Обновить из Fleet", "SH|0")
+    ],
+    [
+      btn("🟢 На линии live", "SW|0")
+    ]
+  ];
+  if (!meta.ruleCount) {
+    lines.push("В Fleet нет условий работы со словом «смена» в названии.");
+  } else if (!slice.length) {
+    lines.push("Сейчас никого на условии «смена» (уволенные не показаны).");
+  } else {
+    const ids = slice.map((r)=>r.id);
+    const { data: botShifts } = await sb.from("shifts").select("id, driver_id, min_end_at, price, charge_count").eq("status", "active").in("driver_id", ids);
+    const botByDriver = new Map((botShifts || []).map((s)=>[
+        String(s.driver_id),
+        s
+      ]));
+    for (const row of slice){
+      const name = [
+        row.last_name,
+        row.first_name,
+        row.middle_name
+      ].filter(Boolean).join(" ") || "без имени";
+      const online = isFleetOnline(row.current_status) ? "🟢" : "⚫";
+      lines.push(`• ${online} ${esc(name)} · ${esc(row.phone || "—")}`);
+      lines.push(`  ${esc(row.rule_name)} · Fleet: <b>${esc(row.current_status || "offline")}</b>` + ` · ${esc(row.work_status || "—")}`);
+      const bot = botByDriver.get(row.id);
+      if (bot) lines.push(`  в боте смена тоже включена · ${Math.round(Number(bot.price || 0))} ₽/день`);
+      kb.push([
+        btn(`ℹ️ ${String(name).slice(0, 28)}`, `SDI|${row.id}`)
+      ]);
+      if (bot && Math.max(0, Number(bot.charge_count || 0)) >= 6) {
+        kb.push([
+          btn(`⛔ Снять смену бота · ${String(name).slice(0, 16)}`, `SHE|${bot.id}`)
+        ]);
+      }
+    }
+  }
+  const nav = [];
+  if (safePage > 0) nav.push(btn("⬅️", `SH|${safePage - 1}`));
+  if (from + PAGE < total) nav.push(btn("➡️", `SH|${safePage + 1}`));
+  if (nav.length) kb.push(nav);
+  kb.push([
+    staffSectionBack("d")
+  ]);
+  return [
+    lines.join("\n"),
+    kb
+  ];
+}
+export async function staffTgDriversHome(sb, parkId) {
+  const c = await counts(sb, parkId);
+  const lines = [
+    "📲 <b>Водители, подключённые через ТГ-бота</b>",
+    `Новые: <b>${c.regs_new}</b> · действующие: <b>${c.regs_existing}</b>`,
+    "",
+    "Новые прошли «🆕 Новый водитель» и привязали Telegram.",
+    "Действующие уже были в парке и зашли через «✅ Уже работаю»."
+  ];
+  return [
+    lines.join("\n"),
+    [
+      [
+        btn(`🆕 Новые (${c.regs_new})`, "SRN|0")
+      ],
+      [
+        btn(`✅ Действующие (${c.regs_existing})`, "SRE|0")
+      ],
+      [
+        staffSectionBack("d")
+      ]
+    ]
+  ];
+}
+/**
+ * Водители «на линии» = current_status free/busy/in_order
+ * (как счётчик online в диспетчерской; не весь work_status=working).
+ * Предпочтительно передать live из Fleet; иначе — снимок CRM.
+ */ export async function staffWorkingPage(sb, parkId, page, live) {
+  const from = page * PAGE;
+  let rows = [];
+  let source = "crm";
+  let fetchedAt = null;
+  let scanned;
+  if (live?.rows) {
+    rows = sortOnlineDrivers(live.rows);
+    source = live.source;
+    fetchedAt = live.fetchedAt;
+    scanned = live.scanned;
+  } else {
+    const { data } = await sb.from("drivers").select("id, last_name, first_name, middle_name, phone, current_status, balance, car, car_number").eq("park_id", parkId).in("current_status", [
+      ...FLEET_ONLINE
+    ]).order("last_name", {
+      ascending: true
+    });
+    rows = sortOnlineDrivers(data || []);
+    source = "crm";
+  }
+  const by = live?.byStatus ?? summarizeOnline(rows);
+  const total = rows.length;
+  const pageRows = rows.slice(from, from + PAGE);
+  const when = fetchedAt ? fmt(fetchedAt) : null;
+  const lines = [
+    `🟢 <b>На линии (Яндекс online)</b> · стр. ${page + 1}`,
+    `Всего: <b>${total}</b>` + ` · свободен <b>${by.free}</b> · занят <b>${by.busy}</b> · на заказе <b>${by.in_order}</b>`,
+    "Как «на линии» в диспетчерской: current_status free / busy / in_order",
+    "(не весь work_status=working и не только «выполняют заказ»).",
+    source === "fleet" ? `Источник: <b>live Fleet</b>${when ? ` · ${when}` : ""}${scanned != null ? ` · профилей ${scanned}` : ""}.` : "Источник: <b>CRM</b> (может отставать) — нажмите «🔄 Live из Fleet».",
+    ""
+  ];
+  const kb = [
+    [
+      btn("🔄 Live из Fleet", "SWL|0")
+    ],
+    [
+      btn("🔄 Полный синк водителей", "SSY")
+    ],
+    [
+      btn("🕐 На смене", "SH|0")
+    ]
+  ];
+  if (!pageRows.length) {
+    lines.push(source === "fleet" ? "Сейчас никого online по Fleet." : "В CRM никого online. Нажмите «🔄 Live из Fleet».");
+  } else {
+    for (const row of pageRows){
+      const name = [
+        row.last_name,
+        row.first_name,
+        row.middle_name
+      ].filter(Boolean).join(" ") || "без имени";
+      const online = row.current_status || "—";
+      const car = [
+        row.car,
+        row.car_number
+      ].filter(Boolean).join(" · ");
+      lines.push(`• ${esc(name)} · ${esc(row.phone || "—")} · <b>${esc(online)}</b>`);
+      if (car) lines.push(`  ${esc(car)}`);
+      kb.push([
+        btn(`ℹ️ ${String(name).slice(0, 28)}`, `SDI|${row.id}`)
+      ]);
+    }
+  }
+  const nav = [];
+  // SW|/SWL| в index.ts каждый раз делает live Fleet, затем эту страницу.
+  if (page > 0) nav.push(btn("⬅️", `SW|${page - 1}`));
+  if (from + PAGE < total) nav.push(btn("➡️", `SW|${page + 1}`));
+  if (nav.length) kb.push(nav);
+  kb.push([
+    staffSectionBack("d")
+  ]);
+  return [
+    lines.join("\n"),
+    kb
+  ];
+}
+export async function staffEndShift(sb, shiftId) {
+  const { data, error } = await sb.from("shifts").update({
+    status: "ended",
+    ended_at: new Date().toISOString(),
+    ended_reason: "сотрудник снял",
+    next_charge_at: null,
+    error: "завершена сотрудником (бот «Империя»)"
+  }).eq("id", shiftId).eq("status", "active").select("id, driver_id").maybeSingle();
+  if (error) return {
+    ok: false,
+    error: error.message
+  };
+  if (!data) return {
+    ok: false,
+    error: "Смена не найдена или уже снята"
+  };
+  return {
+    ok: true,
+    driver_id: data.driver_id ? String(data.driver_id) : undefined
+  };
+}
+export async function staffPricesPage(sb) {
+  const { data } = await sb.from("imperia_shift_class_prices").select("car_class, price, updated_at");
+  const byClass = new Map((data || []).map((r)=>[
+      r.car_class,
+      r
+    ]));
+  const lines = [
+    "💰 <b>Цены смен по классу авто</b>",
+    "Водитель выбирает авто → цена берётся по классу (эконом…ультима).",
+    ""
+  ];
+  const kb = [];
+  for (const cls of CAR_CLASSES){
+    const row = byClass.get(cls);
+    const label = CAR_CLASS_LABEL[cls];
+    if (row) {
+      const price = Math.round(Number(row.price)).toLocaleString("ru-RU").replace(/,/g, " ");
+      lines.push(`• <b>${label}</b> — ${price} ₽`);
+      kb.push([
+        btn(`✏️ ${label} · ${price} ₽`, `SPE|${cls}`)
+      ]);
+    } else {
+      lines.push(`• <b>${label}</b> — не задана`);
+      kb.push([
+        btn(`➕ ${label} · задать`, `SPE|${cls}`)
+      ]);
+    }
+  }
+  kb.push([
+    staffSectionBack("f")
+  ]);
+  return [
+    lines.join("\n"),
+    kb
+  ];
+}
+export async function setClassPrice(sb, carClass, price, telegramId) {
+  if (!CAR_CLASSES.includes(carClass)) return {
+    ok: false,
+    error: "Неизвестный класс"
+  };
+  if (!(price > 0) || !Number.isFinite(price)) return {
+    ok: false,
+    error: "Цена должна быть > 0"
+  };
+  const { error } = await sb.from("imperia_shift_class_prices").upsert({
+    car_class: carClass,
+    price,
+    updated_at: new Date().toISOString(),
+    updated_by_telegram_id: telegramId
+  });
+  if (error) return {
+    ok: false,
+    error: error.message
+  };
+  return {
+    ok: true
+  };
+}
+export async function buildShiftReport(sb, parkId, windowHours = 12) {
+  const since = new Date(Date.now() - windowHours * 3600_000).toISOString();
+  const [{ count: active }, { data: ended }] = await Promise.all([
+    sb.from("shifts").select("id", {
+      count: "exact",
+      head: true
+    }).eq("park_id", parkId).eq("status", "active"),
+    sb.from("shifts").select("driver_id, ended_at, ended_reason, error, price").eq("park_id", parkId).eq("status", "ended").gte("ended_at", since).order("ended_at", {
+      ascending: false
+    }).limit(40)
+  ]);
+  const when = new Intl.DateTimeFormat("ru-RU", {
+    timeZone: TZ,
+    day: "2-digit",
+    month: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit"
+  }).format(new Date()).replace(",", "");
+  const lines = [
+    `📊 <b>Смены · «Империя»</b>`,
+    `⏰ ${when} (МСК) · окно ${windowHours} ч`,
+    "",
+    `🟢 Сейчас на смене: <b>${active ?? 0}</b>`,
+    `⛔ Отключилось: <b>${ended?.length ?? 0}</b>`
+  ];
+  if (ended?.length) {
+    lines.push("");
+    const byReason = new Map();
+    for (const row of ended){
+      const reason = row.ended_reason || row.error || "не указано";
+      byReason.set(reason, (byReason.get(reason) || 0) + 1);
+    }
+    lines.push("<b>Почему отключились:</b>");
+    for (const [reason, n] of byReason){
+      lines.push(`• ${esc(reason)} — ${n}`);
+    }
+    lines.push("", "<b>Кто:</b>");
+    for (const row of ended.slice(0, 15)){
+      const label = await driverLabel(sb, row.driver_id);
+      const reason = row.ended_reason || row.error || "—";
+      const at = row.ended_at ? fmt(row.ended_at) : "—";
+      lines.push(`• ${esc(label)} · ${at} · ${esc(reason)}`);
+    }
+    if (ended.length > 15) lines.push(`… ещё ${ended.length - 15}`);
+  }
+  return lines.join("\n");
+}
+export async function listStaffTelegramIds(sb) {
+  const { data } = await sb.from("imperia_staff").select("telegram_id").eq("active", true).not("telegram_id", "is", null);
+  return (data || []).map((r)=>Number(r.telegram_id)).filter((id)=>Number.isFinite(id) && id > 0);
+}
+export async function staffTeamPage(sb, me) {
+  const { data } = await sb.from("imperia_staff").select("id, telegram_id, phone, role, active, note").eq("active", true).order("created_at", {
+    ascending: true
+  });
+  const lines = [
+    "👥 <b>Сотрудники бота</b>",
+    "Whitelist: Telegram id и/или телефон (как TELEGRAM_CHAT_ID у balance-бота).",
+    "Bootstrap: private.settings → <code>imperia_staff_telegram_ids</code>, <code>imperia_staff_phones</code>.",
+    ""
+  ];
+  const kb = [];
+  for (const s of data || []){
+    const who = s.telegram_id ? `tg:${s.telegram_id}` : "";
+    const ph = s.phone ? `tel:${s.phone}` : "";
+    lines.push(`• <b>${s.role}</b> ${esc([
+      who,
+      ph
+    ].filter(Boolean).join(" · ") || shortId(s.id))}`);
+    if (me.role === "owner" && s.id !== me.id) {
+      kb.push([
+        btn(`🗑 Убрать ${s.telegram_id || s.phone || shortId(s.id)}`.slice(0, 40), `STR|${s.id}`)
+      ]);
+    }
+  }
+  if (!data?.length) lines.push("Пока никого нет — добавьте или пропишите bootstrap в settings.");
+  kb.push([
+    btn("➕ Добавить (id или телефон)", "STA")
+  ]);
+  if (me.role === "owner") kb.push([
+    btn("➕ Добавить владельца", "STAO")
+  ]);
+  kb.push([
+    btn("⬅️ Админ", "S")
+  ]);
+  return [
+    lines.join("\n"),
+    kb
+  ];
+}
+export async function addStaffMember(sb, me, raw, asOwner) {
+  const text = raw.trim();
+  if (!text) return {
+    ok: false,
+    error: "Пустое значение"
+  };
+  if (asOwner && me.role !== "owner") return {
+    ok: false,
+    error: "Только владелец может добавлять владельцев"
+  };
+  const role = asOwner ? "owner" : "manager";
+  const rawLower = text.toLowerCase().trim();
+  // tg:123 — явно Telegram id; 10–11 цифр / «+…» — телефон; иначе чистое число — Telegram id
+  let asTelegramId = null;
+  const pkGuess = phoneKey(text);
+  if (rawLower.startsWith("tg:")) {
+    const n = rawLower.slice(3).replace(/\D/g, "");
+    if (!n) return {
+      ok: false,
+      error: "После tg: нужен числовой id"
+    };
+    asTelegramId = Number(n);
+  } else if (/^\d+$/.test(rawLower) && !(pkGuess.length === 10 && (rawLower.length === 10 || rawLower.length === 11))) {
+    asTelegramId = Number(rawLower);
+  }
+  if (asTelegramId != null) {
+    const tid = asTelegramId;
+    const { error } = await sb.from("imperia_staff").upsert({
+      telegram_id: tid,
+      role,
+      active: true,
+      note: `added by tg:${me.telegram_id}`,
+      created_by_telegram_id: me.telegram_id
+    }, {
+      onConflict: "telegram_id"
+    });
+    if (error) return {
+      ok: false,
+      error: error.message
+    };
+    await sb.from("imperia_staff").update({
+      active: true,
+      role
+    }).eq("telegram_id", tid);
+    return {
+      ok: true,
+      label: `tg:${tid} (${role})`
+    };
+  }
+  const pk = phoneKey(text);
+  if (!pk) {
+    return {
+      ok: false,
+      error: "Нужен телефон или Telegram id (числом / tg:123)"
+    };
+  }
+  const { data: existing } = await sb.from("imperia_staff").select("id").eq("phone_key", pk).maybeSingle();
+  if (existing) {
+    const { error } = await sb.from("imperia_staff").update({
+      active: true,
+      role,
+      phone: text,
+      phone_key: pk,
+      note: `added by tg:${me.telegram_id}`
+    }).eq("id", existing.id);
+    if (error) return {
+      ok: false,
+      error: error.message
+    };
+    return {
+      ok: true,
+      label: `tel:…${pk} (${role})`
+    };
+  }
+  const { error } = await sb.from("imperia_staff").insert({
+    phone: text,
+    phone_key: pk,
+    role,
+    active: true,
+    note: `added by tg:${me.telegram_id}`,
+    created_by_telegram_id: me.telegram_id
+  });
+  if (error) return {
+    ok: false,
+    error: error.message
+  };
+  return {
+    ok: true,
+    label: `tel:…${pk} (${role})`
+  };
+}
+export async function removeStaffMember(sb, me, staffId) {
+  if (me.role !== "owner") return {
+    ok: false,
+    error: "Убирать может только владелец"
+  };
+  if (staffId === me.id) return {
+    ok: false,
+    error: "Нельзя убрать себя"
+  };
+  const { data: target } = await sb.from("imperia_staff").select("role").eq("id", staffId).maybeSingle();
+  if (!target) return {
+    ok: false,
+    error: "Не найден"
+  };
+  const { error } = await sb.from("imperia_staff").update({
+    active: false
+  }).eq("id", staffId);
+  if (error) return {
+    ok: false,
+    error: error.message
+  };
+  return {
+    ok: true
+  };
+}
+export async function staffContractsPage(sb, status, page) {
+  const from = page * PAGE;
+  const { data, count } = await sb.from("imperia_contracts").select("id, driver_id, full_name, status, issued_at, requested_at", {
+    count: "exact"
+  }).eq("status", status).order(status === "issued" ? "issued_at" : "requested_at", {
+    ascending: false
+  }).range(from, from + PAGE - 1);
+  const total = count ?? 0;
+  const title = status === "issued" ? "Договоры на подписи" : "Анкеты договора";
+  if (!data?.length) {
+    return [
+      `📄 <b>${title}</b>\n\nСписок пуст.`,
+      [
+        [
+          staffSectionBack("q")
+        ]
+      ]
+    ];
+  }
+  const lines = [
+    `📄 <b>${title}</b> · стр. ${page + 1}`,
+    status === "issued" ? "Подпишите PDF и загрузите файл — водитель получит его только после загрузки." : "Анкета ещё не дошла до файла.",
+    ""
+  ];
+  const kb = [];
+  for (const row of data){
+    const label = row.full_name || await driverLabel(sb, row.driver_id);
+    lines.push(`• ${esc(label)}`);
+    kb.push([
+      btn(`ℹ️ ${String(label).slice(0, 28)}`, `SCI|${row.driver_id}`)
+    ]);
+    if (status === "issued") {
+      kb.push([
+        btn(`📤 Загрузить · ${String(label).slice(0, 18)}`, `SCU|${row.driver_id}`)
+      ]);
+    }
+  }
+  const nav = [];
+  const prefix = status === "issued" ? "SC" : "SCR";
+  if (page > 0) nav.push(btn("⬅️", `${prefix}|${page - 1}`));
+  if (from + PAGE < total) nav.push(btn("➡️", `${prefix}|${page + 1}`));
+  if (nav.length) kb.push(nav);
+  kb.push([
+    staffSectionBack("q")
+  ]);
+  return [
+    lines.join("\n"),
+    kb
+  ];
+}
+export async function markContractSignedWithFile(sb, driverId, fileId, fileName, staffTelegramId) {
+  const { data: before } = await sb.from("imperia_contracts").select("full_name, status, telegram_id").eq("driver_id", driverId).maybeSingle();
+  if (!before) return {
+    ok: false,
+    error: "Договор не найден"
+  };
+  if (before.status === "signed") return {
+    ok: false,
+    error: "Уже подписан"
+  };
+  if (!fileId) return {
+    ok: false,
+    error: "Нет файла"
+  };
+  const { error } = await sb.from("imperia_contracts").update({
+    status: "signed",
+    signed_at: new Date().toISOString(),
+    signed_file_id: fileId,
+    signed_file_name: fileName,
+    signed_by_telegram_id: staffTelegramId
+  }).eq("driver_id", driverId).in("status", [
+    "requested",
+    "issued"
+  ]);
+  if (error) return {
+    ok: false,
+    error: error.message
+  };
+  return {
+    ok: true,
+    name: before.full_name || undefined,
+    telegramId: before.telegram_id ? Number(before.telegram_id) : undefined
+  };
+}
+export async function contractInfo(sb, driverId) {
+  const { data } = await sb.from("imperia_contracts").select("*").eq("driver_id", driverId).maybeSingle();
+  if (!data) return [
+    "Договор не найден.",
+    [
+      [
+        btn("⬅️", "SC|0")
+      ]
+    ]
+  ];
+  const text = [
+    `📄 <b>${esc(data.full_name || await driverLabel(sb, driverId))}</b>`,
+    `Статус: <b>${esc(data.status)}</b>`,
+    `Работодатель: ООО «БЕКЕТ»`,
+    data.citizenship ? `Гражданство: ${esc(data.citizenship)}` : "",
+    data.passport_number ? `Паспорт: ${esc(data.passport_number)}` : "",
+    data.address ? `Адрес: ${esc(data.address)}` : "",
+    "",
+    data.status === "issued" ? "Черновик у сотрудников. Загрузите подписанный файл — его получит водитель." : data.status === "signed" ? `Подписан${data.signed_file_name ? `: ${esc(data.signed_file_name)}` : ""}.` : "Анкета ещё заполняется."
+  ].filter(Boolean).join("\n");
+  const kb = [];
+  if (data.status === "issued" || data.status === "requested") {
+    kb.push([
+      btn("📤 Загрузить подписанный файл", `SCU|${driverId}`)
+    ]);
+  }
+  kb.push([
+    btn("⬅️ К списку", data.status === "issued" ? "SC|0" : "SCR|0")
+  ]);
+  return [
+    text,
+    kb
+  ];
+}

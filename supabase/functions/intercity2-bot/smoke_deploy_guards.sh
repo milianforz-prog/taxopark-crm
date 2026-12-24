@@ -32,8 +32,12 @@ grep -Fq 'Код не выдан. Owner может прописать' "$DIR/sta
   && fail "staff.ts: old owner-facing empty copy must not return"
 
 need park_add.ts \
-  "missing_required_field_address" \
-  "contact_info: { phone, address }"
+  "missing_required_field_address"
+# Live tip formats contact_info across lines; keep either form.
+if ! grep -Fq 'contact_info: { phone, address }' "$DIR/park_add.ts"; then
+  grep -A4 'contact_info:' "$DIR/park_add.ts" | grep -Fq 'address' \
+    || fail "park_add.ts missing marker: contact_info address"
+fi
 
 need index.ts \
   "missing_required_field_address" \
@@ -72,10 +76,8 @@ need index.ts \
   "classifyDriverRequest" \
   "SAPC|" \
   "SAPR|" \
-  "executeApprovedShiftOff" \
-  "notifyApprovalConfirmedWebhook" \
+  "runApprovedAction" \
   "shouldDeferAgentWake" \
-  "shouldWakeAgentAfterConfirm" \
   "textClaimsPrematureOps" \
   "APPROVAL_PENDING_SAFE_REPLY" \
   "rewritten_for_approval_gate" \
