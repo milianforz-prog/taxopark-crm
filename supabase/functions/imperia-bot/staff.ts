@@ -425,7 +425,9 @@ export async function staffHome(sb, parkId, staff) {
       ""
     ];
     const kb = [];
+    const pending = await sb.from("imperia_staff_approvals").select("id",{count:"exact",head:true}).eq("status","pending");
     const queueBtns = [
+      [pending.count||0,"⏳ Согласования ("+(pending.count??"…")+")","SAP|0"],
       [
         c.apps_pending,
         `🆕 Заявки в парк (${c.apps_pending})`,

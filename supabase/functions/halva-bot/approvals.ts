@@ -1,4 +1,4 @@
-import { decisionButtons, decisionCard, isDecisionV2, isShiftPriceInquiry, isAdditionalTariff } from "./decision.ts";
+import { requestKind, decisionButtons, decisionCard, isDecisionV2, isShiftPriceInquiry, isAdditionalTariff } from "./decision.ts";
 import { approvalButton, isPriceCheck, approvalIntent, approvalPreview, receipt } from "./approval_actions.ts";
 import { clipBody, loadDispatchWebhookConfig, threadExcerpt } from "./messages.ts";
 const TABLE = "hv_staff_approvals";
@@ -163,6 +163,7 @@ export async function insertApproval(sb, input) {
     application_id: input.application_id ?? null,
     kinds: input.kinds,
     body_preview: clipBody(input.body, 500),
+    execution_result:{protocol:"decision-v3",stage:"draft",newRequest:input.live===true,rev:crypto.randomUUID().slice(0,8),plan:{kind:requestKind(input.body),action:"manual",executable:false}},
     status: "pending"
   }).select("*").single();
   if (error || !data) throw new Error(error?.message || "hv_staff_approvals insert failed");
@@ -187,7 +188,7 @@ export async function listPendingApprovals(sb, opts) {
   const limit = Math.min(Math.max(opts?.limit ?? PAGE, 1), 50);
   const offset = Math.max(opts?.offset ?? 0, 0);
   const { data, error } = await sb.from(TABLE).select("*").eq("status", "pending").order("created_at", {
-    ascending: true
+    ascending: false
   }).range(offset, offset + limit - 1);
   if (error) throw new Error(error.message);
   return (data || []).map(normalizeApproval);
@@ -239,29 +240,32 @@ async function driverLabel(sb, driverId, tgId) {
   return `TG ${tgId}`;
 }
 export function staffApprovalNotifyText(who, body, kinds, meta) {
+  const plan = meta?.plan || {};
+  const action = plan.executable ? (decisionButtons(plan)?.confirm || "Можно выполнить после подтверждения") : (plan.reason || "Нужна проверка сотрудника.");
   return [
     "⚠️ <b>На согласование</b>",
     kindsLabel(kinds),
-    esc(approvalPreview(body)),
+
     esc(who),
     meta?.applicationId ? `Заявка: <code>${esc(meta.applicationId)}</code>` : "",
     "",
     esc(clipBody(body, 3200)),
     "",
-    approvalButton(body, kinds) === "📋 Взять вручную" ? "Ответ отправляется кнопкой «Ответить». Автоматических изменений нет." : approvalIntent(body).type === "refund" ? "После подтверждения бот вернёт одно непогашенное повторное списание и напишет водителю." : isPriceCheck(body) ? "Это сверка списаний, не возврат. Проверьте сумму и предыдущие зачисления." : "Проверьте план действия перед подтверждением."
+    plan.executable ? "Действие: " + action : "Почему нет действия: " + action,
+    "Изменения выполняются только после подтверждения сотрудника."
   ].filter((x)=>x !== undefined && x !== null).filter((x, i, a)=>!(x === "" && a[i - 1] === "")).join("\n");
 }
 export function staffApprovalNotifyKb(approvalId, messageId, opts) {
-  const kb = [
-    [
-      btn("📋 Открыть решение", `SAPI|${approvalId}`),
-      btn("🔴 Отклонить", `SAPR|${approvalId}`)
-    ],
-    [
+  const plan = opts?.plan || {};
+  const rev = opts?.rev || "";
+  const action = plan.executable && rev ? (decisionButtons(plan)?.confirm || "") : "";
+  const kb = [];
+  if (action) kb.push([btn(action, `SAPC|${approvalId}|${rev}`)]);
+  else kb.push([btn("📋 Проверить и выполнить", `SAPI|${approvalId}`)]);
+  kb.push([
       btn("↩️ Ответить", `MSR|${messageId}`),
       btn("📜 Тред", `SMI|${messageId}`)
-    ]
-  ];
+    ]);
   if (opts?.applicationId) kb.push([
     btn("ℹ️ Заявка", `SAI|${opts.applicationId}`)
   ]);

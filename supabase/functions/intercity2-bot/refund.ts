@@ -45,7 +45,7 @@ export function refundAsk(body) {
   const x = norm(body);
   const amounts = parseAmounts(body);
   const difference = /разниц|переплат|айырма|farq|фарк/.test(x);
-  const duplicate = /дважды|два раза|2 раза|повторн|кайра|qayta|эки жолу|ikki marta|ikki marta yechildi/.test(x);
+  const duplicate = /дважды|два раза|2 раза|повторн|кайра\s|qayta\s|эки жолу|ikki marta|ikki marta yechildi/.test(x);
   const status = /уже вернул|вернули ли|мне уже вернули|кайтарылдыбы|кайтарылдыбы|qaytarildimi|qaytarildimi/.test(x);
   const refundAmounts = amounts.filter((a)=>a.refundNear || a.currency && /верн|возврат|возмест/.test(x));
   const chargeAmounts = amounts.filter((a)=>a.chargeNear);
@@ -53,7 +53,8 @@ export function refundAsk(body) {
   if (!difference && refundAmounts.length === 1) refundAmount = refundAmounts[0].value;
   else if (!difference && amounts.length === 1 && /верн|возврат|возмест|кайтар|qaytar|qaytaring/.test(x)) refundAmount = amounts[0].value;
   const chargeAmount = chargeAmounts.length === 1 ? chargeAmounts[0].value : (amounts.length === 1 && /спис/.test(x) && refundAmount == null ? amounts[0].value : null);
-  const ambiguousAmounts = !difference && refundAmounts.length > 1;
+  if(difference&&amounts.length===1&&refundAmounts.length===1&&!chargeAmounts.length)refundAmount=refundAmounts[0].value;
+  const ambiguousAmounts = refundAmounts.length > 1 || difference&&amounts.length>1;
   return {
     difference,
     duplicate,
@@ -238,6 +239,7 @@ export function planRefund(transactions, body, ctx = {}) {
   if (tariffChargeQuestion(body) && !wantDay && ask.refundAmount == null) {
     if (!Number.isFinite(price) || price <= 0) return fail("Правильная стоимость смены не подтверждена. Деньги не двигаю.");
     const overs = debits.filter((t)=>-Number(t.amount) - price > 0.009);
+    if (overs.length>1)return fail("Есть несколько списаний. Уточните конкретную дату и сумму.");
     if (!overs.length) return fail("Списания смены не выше цены класса. Разницы к возврату нет.");
     const diffs = overs.map((t)=>Math.round((-Number(t.amount) - price) * 100) / 100);
     if (diffs.some((d)=>Math.abs(d - diffs[0]) > 0.009)) return fail("Разница по дням разная. Нужна проверка сотрудника, деньги не двигаю.");
@@ -262,6 +264,7 @@ export function planRefund(transactions, body, ctx = {}) {
   }
 
   const mentioned = ask.chargeAmount;
+  if(mentioned!=null&&!debits.some((t:{amount:number|string})=>Math.abs(-Number(t.amount)-mentioned)<0.009))return fail("Не найдено указанное списание.");
   const charge = (mentioned != null ? debits.find((t)=>Math.abs(-Number(t.amount) - mentioned) < 0.009) : null) || debits[0];
   if (!charge) return fail("Списание смены в Fleet не найдено.");
   const charged = -Number(charge.amount);
@@ -296,7 +299,7 @@ export function planRefund(transactions, body, ctx = {}) {
     return fail("В сообщении сумма списания " + money(charged) + " ₽, а не сумма возврата. Разница была бы " + money(diff) + " ₽. Деньги не двигаю.");
   }
   if (ask.refundAmount != null) {
-    const open = unreimbursedExtras(transactions).filter((extra)=>extra.amount === ask.refundAmount);
+    const open = unreimbursedExtras(transactions).filter((extra)=>extra.amount === ask.refundAmount && (!wantDay||debits.some((t:{id:string})=>t.id===extra.extra.id)));
     if (open.length === 1 && (diff <= 0 || Math.abs(ask.refundAmount - charged) > 0.009)) {
       const extra = open[0];
       const blockedAsk = priorCompensationBlock(transactions, extra.extra.id, extra.amount);
@@ -322,7 +325,7 @@ export function chooseRefund(transactions, body, ctx) {
   if (!plan.ok) return { ok: false, reason: plan.reason };
   return { ok: true, extra: { amount: plan.amount, extra: { id: plan.txId, event_at: plan.date } }, plan };
 }
-async function listTransactions(fleet, park, driverId, fromIso, toIso) {
+export async function listTransactions(fleet: any, park: any, driverId: string, fromIso: string, toIso: string) {
   const out = [];
   let cursor;
   for (let page = 0; page < 6; page++) {
@@ -330,7 +333,7 @@ async function listTransactions(fleet, park, driverId, fromIso, toIso) {
       query: { park: { id: park.fleet_park_id, driver_profile: { id: driverId }, transaction: { event_at: { from: fromIso, to: toIso } } } },
       limit: 500
     };
-    if (cursor) payload.cursor = cursor;
+    if (cursor) Object.assign(payload,{cursor});
     const resp = await fleet(park, "/v2/parks/driver-profiles/transactions/list", payload);
     const rows = resp?.transactions;
     if (!Array.isArray(rows)) throw Error("list");
@@ -338,7 +341,8 @@ async function listTransactions(fleet, park, driverId, fromIso, toIso) {
       if (row.driver_profile_id && row.driver_profile_id !== driverId) throw Error("owner");
       out.push(row);
     }
-    if (!rows.length || !resp.cursor || resp.cursor === cursor) break;
+    if (!resp.cursor) break;
+    if (!rows.length || resp.cursor===cursor || page===5)throw Error("incomplete transaction history");
     cursor = resp.cursor;
   }
   return out;
@@ -346,11 +350,14 @@ async function listTransactions(fleet, park, driverId, fromIso, toIso) {
 async function fleetBalance(fleet, park, driverId) {
   const resp = await fleet(park, "/v1/parks/driver-profiles/list", {
     query: { park: { id: park.fleet_park_id, driver_profile: { id: [driverId] } } },
-    fields: { driver_profile: ["id"], account: ["balance"] },
+    fields: { driver_profile: ["id"], account: ["balance","currency","type"] },
     limit: 1
   });
   const item = resp?.driver_profiles?.[0];
-  const acc = (item?.accounts || [item?.account || {}])[0] || {};
+  const rub=(item?.accounts||[]).filter((a:{type:string,currency:string})=>a.type==="current"&&a.currency==="RUB");
+  if(resp?.driver_profiles?.length!==1||rub.length!==1)throw Error("account");
+  const acc=rub[0];
+  if(acc.balance==null||acc.balance==="")throw Error("balance");
   const balance = Number(acc.balance);
   if (!item || item.driver_profile?.id !== driverId || !Number.isFinite(balance)) throw Error("balance");
   return balance;

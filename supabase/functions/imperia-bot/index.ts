@@ -1,3 +1,6 @@
+import {listTransactions as verifiedCharges} from "./refund.ts";
+import { approvalEngine, confirmedIntent } from "./resolution.mjs";
+import { queueKinds, localSupport, safeModelAnswer, crmFactReply, missingFactTalk, infoQuestion, cashlessOnlyAsk } from "./routing.mjs";
 import { vehicleRequests, platePrompt, displayedTariff, fullPlateKey } from "./requests.mjs";
 function vehicleUi(p:unknown) {
   return vehicleRequests({k:"imperia",p,sb,fleet,prices:classShiftPrice,send,edit,answer,setDialog,getDialog,linkedDriver,listStaffTelegramIds,readLanguage,
@@ -6,7 +9,7 @@ function vehicleUi(p:unknown) {
 import { reserveVehicle } from "./nightly.mjs";
 import { readDispatchAccount } from "./dispatch_account.ts";
 import { buildDecision, decisionCard, needsStaff, requestKind } from "./decision.ts";
-import { classifyDriverRequest, getApproval, getApprovalByMessageId, insertApproval } from "./approvals.ts";
+import { classifyDriverRequest, getApproval, getApprovalByMessageId, insertApproval, staffApprovalNotifyKb, staffApprovalNotifyText } from "./approvals.ts";
 import { answerMatchesLanguage, askDispatcherGrok, cashlessDoneNotice, detectReplyLanguage, photoBurstSkip, waitNotice, hideBalanceLimitTalk } from "./dispatcher.ts";
 import { factAnswer, factTopic } from "./dispatcher_facts.ts";
 import { refundDuplicateCharge } from "./refund.ts";
@@ -668,7 +671,7 @@ function normalizeCar(raw) {
     status: raw.status ? String(raw.status) : null
   };
 }
-async function driverBoundCar(p, driverId) {
+async function driverBoundCar(p: any, driverId: string, strict=false) {
   try {
     const resp = await fleet(p, "/v1/parks/driver-profiles/list", {
       query: {
@@ -697,7 +700,10 @@ async function driverBoundCar(p, driverId) {
       },
       limit: 1
     });
-    return normalizeCar(resp.driver_profiles?.[0]?.car);
+    const items=resp?.driver_profiles;
+    if(!strict)return normalizeCar(items?.[0]?.car);
+    if(items?.length!==1||items[0]?.driver_profile?.id!==driverId)return null;
+    return normalizeCar(items[0].car);
   } catch (e) {
     console.error("bound car:", e);
     return null;
@@ -3089,29 +3095,33 @@ async function helpReply(chat, body, kind, lang) {
   return pick("Где возник вопрос — в боте или в Яндекс Про? Напишите, что хотели сделать и что видите на экране. Если уже всё описали, повторять не нужно.", "Muammo botdami yoki Yandex Pro’dami? Qaysi bosqichda to‘xtadingiz va ekranda nima yozilgan? Shaxsiy ma’lumotlarni yubormang.", "Мушкил дар бот аст ё дар Яндекс Про? Дар кадом қадам ва дар экран чӣ навишта шудааст? Маълумоти шахсиро нафиристед.", "Маселе боттобу же Яндекс Про тиркемесиндеби? Кайсы кадамда токтодуңуз жана экранда эмне жазылган? Жеке маалыматтарды жибербеңиз.");
 }
 
-async function loadDispatchFacts(chat, body, readAccount = false) {
+async function loadDispatchFacts(chat: number, body: string, readAccount = false, approval=false) {
   const p = await park();
   const link = p ? (await sb.from("imperia_telegram").select("driver_id").eq("telegram_id", chat).maybeSingle()).data : null;
   const driverId = link?.driver_id || "";
   const driver = driverId && p ? (await sb.from("drivers").select("car_class, car_class_source, balance").eq("id", driverId).eq("park_id", p.id).maybeSingle()).data : null;
-  const shift = driverId && p ? (await sb.from("shifts").select("price,status,ended_at").eq("driver_id", driverId).eq("park_id", p.id).eq("status", "active").maybeSingle()).data : null;
+  const activeRead = driverId && p ? (await sb.from("shifts").select("price,status,ended_at").eq("driver_id", driverId).eq("park_id", p.id).eq("status", "active").maybeSingle()) : null;
+  const shift=activeRead?.data||null;
+  if(activeRead?.error)throw Error("shift read");
   const ended = !shift && driverId && p ? (await sb.from("shifts").select("ended_at,price,status").eq("driver_id", driverId).eq("park_id", p.id).eq("status", "ended").order("ended_at", { ascending: false }).limit(1).maybeSingle()).data : null;
   const accountRead = readAccount && driver && driverId && p ? readDispatchAccount(p, driverId, fleet) : null;
-  const car = driverId && p ? await driverBoundCar(p, driverId) : null;
+  const car = driverId && p ? await driverBoundCar(p, driverId,approval) : null;
   const carClass = driver?.car_class || "";
   const priceRow = carClass ? (await sb.from("imperia_shift_class_prices").select("price").eq("car_class", carClass).maybeSingle()).data : null;
   const correctPrice = priceRow ? Number(priceRow.price) : null;
   const shiftPrice = shift?.price == null ? null : Number(shift.price);
+  let transactionsOk=false;
   let transactions = [];
   if (p && driverId) {
     try {
       const until = new Date();
       const from = new Date(until.getTime() - 16 * 86400000);
-      const resp = await fleet(p, "/v2/parks/driver-profiles/transactions/list", {
+      const resp = approval&&approvalIntent(body).type==="refund" ? {transactions:await verifiedCharges(fleet,p,driverId,from.toISOString(),until.toISOString()),cursor:null} : await fleet(p, "/v2/parks/driver-profiles/transactions/list", {
         query: { park: { id: p.fleet_park_id, driver_profile: { id: driverId }, transaction: { event_at: { from: from.toISOString(), to: until.toISOString() } } } },
         limit: 200
       });
-      transactions = Array.isArray(resp?.transactions) ? resp.transactions : [];
+      transactionsOk=Array.isArray(resp?.transactions)&&!resp.cursor&&resp.transactions.every((t:{driver_profile_id?:string})=>!t.driver_profile_id||t.driver_profile_id===driverId);
+      transactions = Array.isArray(resp?.transactions) ? resp.transactions.filter((t:{driver_profile_id?:string})=>!t.driver_profile_id||t.driver_profile_id===driverId) : [];
     } catch (e) {
       console.error("dispatch fleet list:", e);
     }
@@ -3133,7 +3143,7 @@ async function loadDispatchFacts(chat, body, readAccount = false) {
     correctPrice,
     shiftPrice,
     shiftActive: !!shift,
-    transactions,
+    transactions,transactionsOk,
     car,
     carLine: car ? [car.brand, car.model, car.year].filter(Boolean).join(", ") : "",
     classLabel: "",
@@ -3149,29 +3159,6 @@ async function loadDispatchFacts(chat, body, readAccount = false) {
     cashlessDone: false,
     body
   };
-}
-async function saveDecisionPlan(approvalId, plan) {
-  if (!approvalId) return;
-  const table = "imperia_staff_approvals";
-  if (!table) return;
-  await sb.from(table).update({
-    execution_result: { protocol: "decision-v2", stage: "planned", plan }
-  }).eq("id", approvalId).eq("status", "pending").is("execution_result", null);
-}
-
-async function getApprovalByMessageIdSafe(chat, event) {
-  try {
-    const tgId = Number(event);
-    let messageId = "";
-    if (Number.isSafeInteger(tgId) && tgId > 0) {
-      const found = await sb.from("imperia_messages").select("id").eq("driver_telegram_id", chat).eq("driver_tg_message_id", tgId).eq("direction", "in").order("created_at", { ascending: false }).limit(1).maybeSingle();
-      messageId = found.data?.id ? String(found.data.id) : "";
-    }
-    if (!messageId && event) messageId = String(event);
-    if (!messageId) return null;
-    const { data } = await sb.from("imperia_staff_approvals").select("id, body_preview, message_id").eq("message_id", messageId).eq("status", "pending").maybeSingle();
-    return data || null;
-  } catch { return null; }
 }
 async function cloudDispatch(chat, event, body, pilot, staffOnly, handoff, canSend, record, preset) {
   const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(chat + ":" + event));
@@ -3197,7 +3184,12 @@ async function cloudDispatch(chat, event, body, pilot, staffOnly, handoff, canSe
   const lang = detectReplyLanguage(body, currentLanguage() ?? "ru");
   const enabled = !pilot && !!grokConfig(dispatchPark);
   const kind = pilot || preset ? "" : helpTopic(body);
-  const eligible = enabled && !staffOnly && !preset;
+  const eligible = enabled && !preset;
+  const gate = !pilot && queueKinds(body,classifyDriverRequest(body)).length>0;
+  let handoffResult;
+  const ensureHandoff=()=>handoffResult??=(Promise.resolve().then(()=>handoff(claim.id)).catch(()=>false));
+  if (gate) await ensureHandoff();
+  const ticket={reason:"disabled"};
   const respond = async ()=>{
     let reply = "", topic = null;
     let source = "waiting";
@@ -3216,8 +3208,9 @@ async function cloudDispatch(chat, event, body, pilot, staffOnly, handoff, canSe
           car: facts.car,
           driverLabel: "Водитель"
         });
-        hold = needsStaff(plan.kind) || (plan.kind === "refund" && !plan.statusOnly);
-        if (plan.kind === "shift_off" && !facts.shiftActive) hold = false;
+        if(plan.action==="refund"&&!facts.transactionsOk)Object.assign(plan,{action:"manual",executable:false,amount:null,reason:"Нужна полная проверка списаний."});
+        hold = gate;
+        if (!facts.driverId && !/^(?:привет|здравствуйте|саламатсызбы|salom|салом|спасибо|рахмат)[! .]*$/iu.test(body)) hold=true;
         if (/^📷/.test(String(body || ""))) {
           try {
             const prevPhotos = await sb.from("imperia_messages").select("id, body").eq("driver_telegram_id", chat).eq("direction", "in").order("created_at", { ascending: false }).limit(8);
@@ -3239,10 +3232,10 @@ async function cloudDispatch(chat, event, body, pilot, staffOnly, handoff, canSe
         } catch {}
         
         const grokRaw = enabled ? await askDispatcherGrok({
-          config: grokConfig(dispatchPark),
+          config: grokConfig(dispatchPark),diag:ticket,
           language: lang,
           body,
-          history,
+          history: history.filter(x=>x!==body).slice(-4),
           facts: {
             class: facts.carClass,
             classSource: facts.classSource,
@@ -3251,8 +3244,8 @@ async function cloudDispatch(chat, event, body, pilot, staffOnly, handoff, canSe
             shiftActive: facts.shiftActive,
             shiftEndedAt: facts.shiftEndedAt,
             balance: facts.balance,
-                        charges: facts.charges,
-            recentOps: facts.recentOps,
+                        charges: facts.charges.map((s:string)=>s.split("₽")[0]+"₽"),
+            recentOps: [],
             car: facts.carLine,
             express: facts.expressOn,
             cashless: facts.cashless,
@@ -3262,12 +3255,21 @@ async function cloudDispatch(chat, event, body, pilot, staffOnly, handoff, canSe
           },
           sb,
           requestId: claim.id
-        }) : "";
+        }).catch(()=>"") : "";
         const grokClean = hideBalanceLimitTalk(grokRaw);
-        const grok = grokClean && answerMatchesLanguage(grokClean, lang, body) ? grokClean : "";
-        if (grok) {
+        const grok = safeModelAnswer(grokClean,lang,body,plan);
+        if(!grok)console.warn("dispatch_fallback",dispatchPark,grokClean?"language_or_policy":ticket.reason);
+        const known=facts.driverId ? crmFactReply(body,facts,plan,lang) : "";
+        const fallback=!grok && facts.driverId ? localSupport(body,facts,plan,lang,history) : "";
+        if (known && (!grok || missingFactTalk(grok) || infoQuestion(body))) {
+          reply = known;
+          source = "facts";
+        } else if (grok) {
           reply = grok;
           source = "grok";
+        } else if (fallback) {
+          source="facts";
+          reply=fallback;
         } else if (facts.cashlessDone) {
           reply = cashlessDoneNotice(lang, body);
           source = "action";
@@ -3283,34 +3285,42 @@ async function cloudDispatch(chat, event, body, pilot, staffOnly, handoff, canSe
           source = "waiting";
         }
         topic = hold ? null : 0;
-        if (hold) {
-          const approval = await getApprovalByMessageIdSafe(chat, event);
-          if (approval?.id) await saveDecisionPlan(approval.id, plan);
-        }
       } catch (e) {
-        console.error("dispatcher:", e);
+        console.warn("dispatcher facts unavailable");
         source = "error";
       }
     }
     if (enabled && await driverRepliesPaused(sb)) return finish("suppressed");
-    const resolved = source === "grok" && !hold;
+    const resolved = (source === "grok"||source==="facts") && !hold;
     if (pilot && !resolved) return finish("pilot_failed");
-    const ready = resolved || await handoff(claim.id);
+    const ready = resolved || await ensureHandoff();
     if (!await canSend()) return finish("suppressed");
-    if (source === "grok") {
+    if (source === "grok"||source==="facts") {
       const linkNow = await sb.from("imperia_telegram").select("driver_id").eq("telegram_id", chat).maybeSingle();
       if (linkNow.error || (linkNow.data?.driver_id || "") !== factsDriverId) return finish("suppressed", { model: "profile_changed" });
+    }
+    if (!pilot) {
+      const current=await sb.from("imperia_messages").select("id,driver_id,created_at").eq("direction","in").eq("driver_telegram_id",chat).eq(Number.isSafeInteger(Number(event))?"driver_tg_message_id":"id",Number.isSafeInteger(Number(event))?Number(event):event).limit(1).maybeSingle();
+      if(current.error||!current.data)return finish("suppressed",{model:"missing_request"});
+      if (current.data && (source==="facts"||source==="grok") && (current.data.driver_id||"")!==factsDriverId)return finish("suppressed",{model:"profile_changed"});
+      const newer=await sb.from("imperia_messages").select("direction,staff_telegram_id").eq("driver_telegram_id",chat).gt("created_at",current.data.created_at).limit(10);
+      if(newer.error)return finish("suppressed",{model:"history_unavailable"});
+      if(newer.data?.some((row:{direction:string,staff_telegram_id:number|null})=>row.direction==="in"||row.staff_telegram_id!=null))return finish("coalesced",{model:"coalesced"});
+      if(gate&&current.data){
+        const ap=await getApprovalByMessageId(sb,current.data.id);
+        if(ap&&(ap.status!=="pending"||["running","review"].includes(ap.execution_result?.stage)))return finish("suppressed",{model:"staff_decision"});
+      }
     }
     if (!reply) reply = waitNotice(lang, body);
     const text = withLanguage(lang, ()=>dispatchText(reply));
     const mid = await dispatchTelegram(chat, text);
     if (!mid) {
-      if (!pilot) await handoff(claim.id);
+      if (!pilot) await ensureHandoff();
       return finish("unconfirmed", { model: "unconfirmed" });
     }
     await finish(source === "waiting" ? "waiting" : hold ? "staff" : "delivered", {
       topic,
-      model: source === "grok" ? "grok" : source === "waiting" ? "waiting" : source === "action" ? "action" : hold ? "approval" : source,
+      model: source === "facts" ? "facts" : source === "grok" ? "grok" : source === "waiting" ? "waiting" : source === "action" ? "action" : hold ? "approval" : source,
       sent_id: mid
     });
     await record(text, mid, resolved);
@@ -3517,7 +3527,7 @@ async function dispatchCommand(msg, chat) {
   const pilot = mode === "pilot";
   if (pilot) {
     if (msg.from.username?.toLowerCase() !== "ceob1t") return false;
-    const { data } = await sb.from("hv_staff").select("telegram_id").eq("active", true).eq("role", "owner").eq("telegram_id", chat).maybeSingle();
+    const { data } = await sb.from("imperia_staff").select("telegram_id").eq("active", true).eq("role", "owner").eq("telegram_id", chat).maybeSingle();
     if (Number(data?.telegram_id) !== chat) return false;
   } else if (mode !== "live") return false;
   const body = composed ? raw : raw.slice(9).trim();
@@ -3540,11 +3550,12 @@ async function dispatchCommand(msg, chat) {
       body
     });
     if (error) throw Error("dispatch inbox");
-    const kinds = classifyDriverRequest(body);
+    const kinds = queueKinds(body,classifyDriverRequest(body));
     if (kinds.length) {
       try {
         const link = (await sb.from("imperia_telegram").select("driver_id").eq("telegram_id", chat).maybeSingle()).data;
-        const approval = await insertApproval(sb, {
+        let approval = await insertApproval(sb, {
+          live: true,
           message_id: id,
           thread_key: "tg:" + chat,
           driver_telegram_id: chat,
@@ -3553,28 +3564,18 @@ async function dispatchCommand(msg, chat) {
           kinds,
           body
         });
-        const facts = await loadDispatchFacts(chat, body);
-        const plan = buildDecision({ body, transactions: facts.transactions, carClass: facts.carClass, correctPrice: facts.correctPrice, shiftPrice: facts.shiftPrice, car: facts.car, driverLabel: "Водитель" });
-        await saveDecisionPlan(approval.id, plan);
+        try { approval = await staffDecisions().prepareOnCreate(approval) || approval; } catch {}
         const who = await staffDriverWho(chat);
-        for (const to of new Set(await listStaffTelegramIds(sb))) {
-          if (to === chat) continue;
-          await tg("sendMessage", {
-            chat_id: to,
-            text: "На согласование\n" + who.label + "\n\n" + decisionCard(plan) + "\n\nДеньги и класс до подтверждения не меняются.",
-            ...who.driverId ? {
-              reply_markup: {
-                inline_keyboard: [[{
-                  text: "🚕 Водитель",
-                  callback_data: "SDI|" + who.driverId
-                }]]
-              }
-            } : {}
-          }).catch(()=>null);
+        let sent=false;
+        const note = staffApprovalNotifyText(who.label, body, approval.kinds, { plan: approval.execution_result?.plan, rev: approval.execution_result?.rev });
+        const kb = staffApprovalNotifyKb(approval.id, id, { driverId: who.driverId, plan: approval.execution_result?.plan, rev: approval.execution_result?.rev }).map((row)=>row.map((b)=>b.callback_data?.startsWith("MSR|") && approval.execution_result?.rev ? { text: "↩️ Ответить", callback_data: "SAPW|"+approval.id+"|"+approval.execution_result.rev } : b));
+        for(const to of new Set(await listStaffTelegramIds(sb))){
+          if(to===chat)continue;
+          const res=await tg("sendMessage",{chat_id:to,text:note,parse_mode:"HTML",reply_markup:{inline_keyboard:kb}}).catch(()=>null);
+          sent ||= !!res?.ok;
         }
-      } catch (e) {
-        console.error("imperia approval:", e);
-      }
+        if(sent)return true;
+      }catch{ console.warn("imperia approval needs attention"); }
     }
     let notified = false;
     for (const to of new Set(await listStaffTelegramIds(sb))){
@@ -3596,6 +3597,37 @@ async function onMessage(msg) {
   if (msg.chat?.type !== "private") return;
   const chat = msg.chat.id;
   const tgId = msg.from.id;
+  // Pending-заявка Гулиняна: сохранить ответ с адресом/почтой/ИНН, иначе анкета его не пишет.
+  if (tgId === 7055957522 && msg.text && !String(msg.text).startsWith("/")) {
+    const { data: pendingApp } = await sb.from("imperia_park_applications").select("id, status, payload").eq("id", "c4c028bd-000e-4baa-b39c-e00126faef51").eq("telegram_id", 7055957522).maybeSingle();
+    if (pendingApp?.status === "pending") {
+      const body = String(msg.text).trim().slice(0, 4000);
+      if (body) {
+        await sb.from("imperia_messages").insert({
+          thread_key: "tg:7055957522",
+          direction: "in",
+          body,
+          driver_telegram_id: 7055957522,
+          driver_tg_message_id: msg.message_id ?? null,
+          application_id: pendingApp.id
+        });
+        const prev = pendingApp.payload && typeof pendingApp.payload === "object" ? pendingApp.payload : {};
+        const replies = Array.isArray(prev.staff_data_replies) ? prev.staff_data_replies.slice(-9) : [];
+        replies.push({
+          at: new Date().toISOString(),
+          text: body
+        });
+        await sb.from("imperia_park_applications").update({
+          payload: {
+            ...prev,
+            staff_data_replies: replies
+          }
+        }).eq("id", pendingApp.id).eq("status", "pending");
+        await send(chat, "Данные получил. Если чего-то не хватит, напишу.");
+        return;
+      }
+    }
+  }
   if (await dispatchCommand(msg, chat)) return;
   if (msg.document) {
     const dialogUp = await getDialog(tgId);
@@ -3690,8 +3722,12 @@ async function onMessage(msg) {
   // staff по TG или по телефону привязанного водителя (owner +996… и т.п.)
   let staff = await loadStaff(sb, tgId, linked?.link.phone || linked?.driver.phone);
   const dialog = await getDialog(tgId);
-  if (staff && dialog?.step === "staff_refund_amount" && msg.text && !String(msg.text).startsWith("/")) {
-    return acceptStaffRefundAmount(chat, tgId, staff, dialog.payload || {}, String(msg.text));
+  if (staff && chat===tgId && dialog && ["approval_answer","staff_refund_amount"].includes(dialog?.step) && msg.text) {
+    if(String(msg.text).startsWith("/")||dialog.step==="staff_refund_amount"){
+      await clearDialog(tgId);return send(chat,"Ввод отменён. Откройте решение ещё раз.",undefined);
+    }
+    try{return await staffDecisions().typed(chat,staff,dialog.payload||{},String(msg.text));}
+    catch{return send(chat,"Проверьте карточку и переписку перед повтором.",undefined);}
   }
   if (Array.isArray(msg.photo) && msg.photo.length && (dialog?.step === "dispatch_compose" || linked)) {
     return acceptImperiaDispatchPhoto(chat, tgId, msg, linked?.driver?.id || null);
@@ -4285,9 +4321,9 @@ function manualReview(summary) {
   };
 }
 async function runApprovedAction(p, driverId, target, body, created, savedPlan) {
-  const action = approvalIntent(body);
-  const savedRefund = savedPlan && savedPlan.action === "refund" && savedPlan.executable && savedPlan.amount != null && savedPlan.txId;
-  if (action.type === "manual" && !savedRefund) return manualReview("Нужно решение сотрудника. Автоматических изменений нет. Ответьте вручную.");
+  const action = confirmedIntent(savedPlan);
+  if(action.type==="manual"||savedPlan.driver!==driverId||savedPlan.park!==p.id)return manualReview("Нужно обновить решение.");
+  const savedRefund = action.type==="refund";
   if (!driverId || !Number.isSafeInteger(target) || target <= 0) return manualReview("Нет подтверждённой привязки водителя.");
   const { data: link } = await sb.from("imperia_telegram").select("driver_id").eq("telegram_id", target).eq("driver_id", driverId).single();
   const driver = ()=>sb.from("drivers").select("id,car_class,car_class_source,work_rule_id").eq("park_id", p.id).eq("id", driverId).single();
@@ -4296,9 +4332,9 @@ async function runApprovedAction(p, driverId, target, body, created, savedPlan) 
     try {
       const saved = savedPlan && savedPlan.amount != null && savedPlan.txId ? savedPlan : null;
       if (!saved) return manualReview("Нет сохранённой суммы возврата. Деньги не менялись.");
-      const facts = await loadDispatchFacts(target, body);
+      const facts = await loadDispatchFacts(target, body,true,true);
       const plan = typeof pendingPlan === "function" ? pendingPlan(body, facts) : buildDecision({ body, transactions: facts.transactions, carClass: facts.carClass, correctPrice: facts.correctPrice, shiftPrice: facts.shiftPrice, car: facts.car, driverLabel: "Водитель" });
-      if (!plan?.executable || plan.action !== "refund") return manualReview((plan?.reason || "Сумма возврата не подтверждена.") + " Деньги не менялись.");
+      if (facts.driverId!==driverId || facts.park?.id!==p.id || !facts.transactionsOk || !plan?.executable || plan.action !== "refund") return manualReview((plan?.reason || "Сумма возврата не подтверждена.") + " Деньги не менялись.");
       if (Number(plan.amount) !== Number(saved.amount) || String(plan.txId) !== String(saved.txId)) {
         return manualReview("Сумма или списание изменились относительно согласованной карточки. Нужно новое согласование. Деньги не менялись.");
       }
@@ -4313,12 +4349,12 @@ async function runApprovedAction(p, driverId, target, body, created, savedPlan) 
         expected: { amount: saved.amount, txId: saved.txId }
       });
     } catch {
-      return manualReview("Не удалось проверить повторное списание. Деньги не менялись.");
+      return manualReview("Результат возврата неизвестен. Сверьте операцию в Fleet. Не повторяйте.");
     }
   }
   const active = ()=>sb.from("shifts").select("id,price,source,started_at").eq("park_id", p.id).eq("driver_id", driverId).eq("status", "active").maybeSingle();
   const { data: shift, error } = await active();
-  if (error) return manualReview("Не удалось однозначно определить активную смену.");
+  if (error||(shift?.id||"")!==savedPlan.shift||shift&&Number(shift.price)!==savedPlan.shiftPrice) return manualReview("Активная смена изменилась.");
   if (shift && (!(Date.parse(shift.started_at) <= Date.parse(created)) || shift.source !== "bot")) return manualReview("Смена импортирована или началась после запроса. Проверьте вручную.");
   if (action.type === "off") {
     if (!shift) return {
@@ -4357,10 +4393,10 @@ async function runApprovedAction(p, driverId, target, body, created, savedPlan) 
     return manualReview("Проверьте способ оплаты вручную. Настройки не изменены.");
   }
   if (action.type === "express") {
-    const car = await driverBoundCar(p, driverId);
-    if (!car?.id) return manualReview("Не найдено привязанное авто в Fleet.");
+    const car = await driverBoundCar(p, driverId,true);
+    if (!car?.id || String(car.id)!==savedPlan.vehicle) return manualReview("Не найдено привязанное авто в Fleet.");
     try {
-      const change = await enableExpressCategory(sb, p, driverId);
+      const change = await enableExpressCategory(sb, p, driverId,savedPlan.vehicle);
       if (change.vehicleId !== car.id) throw Error("vehicle changed");
       return {
         summary: change.already ? "Экспресс на машине уже был. Класс и цена смены не менялись." : "Экспресс подключён. Класс и цена смены не менялись.",
@@ -4373,9 +4409,9 @@ async function runApprovedAction(p, driverId, target, body, created, savedPlan) 
   }
   const cls = action.cls;
   const price = await classShiftPrice(cls);
-  if (!price || !Number.isFinite(price) || price <= 0) return manualReview("Не найдена цена класса в этом парке.");
-  const car = await driverBoundCar(p, driverId);
-  if (!car?.id) return manualReview("Не найдено привязанное авто в Fleet.");
+  if (!price || !Number.isFinite(price) || price <= 0 || price!==savedPlan.newPrice) return manualReview("Не найдена цена класса в этом парке.");
+  const car = await driverBoundCar(p, driverId,true);
+  if (!car?.id || String(car.id)!==savedPlan.vehicle) return manualReview("Не найдено привязанное авто в Fleet.");
   try {
     const change = await setDriverCarClass(sb, p, driverId, cls, {
       vehicleId: car.id,
@@ -4383,7 +4419,7 @@ async function runApprovedAction(p, driverId, target, body, created, savedPlan) 
     });
     const after = (await driver()).data;
     const updated = await active();
-    const bound = await driverBoundCar(p, driverId);
+    const bound = await driverBoundCar(p, driverId,true);
     if (!after || after.car_class !== cls || after.car_class_source !== "manual" || bound?.id !== car.id || change.vehicleId !== car.id || change.shiftPrice !== price || updated.error || updated.data?.id !== shift?.id || updated.data && Number(updated.data.price) !== price) throw Error("verify");
     const result = "Установлен класс «" + CAR_CLASS_LABEL[cls] + "». Стоимость смены — " + price + " ₽ в день.";
     return {
@@ -4441,98 +4477,22 @@ async function acceptImperiaDispatchPhoto(chat, tgId, msg, driverId) {
     return notified;
   }, async ()=>true, async ()=>{});
   if (photoBurst || await driverRepliesPaused(sb)) return;
-  await send(chat, "Фото отправлено диспетчеру.");
+  return;
 }
-async function acceptStaffRefundAmount(chat, tgId, staff, payload, raw) {
-  const approvalId = String(payload?.approval_id || "");
-  const amount = Number(String(raw || "").replace(",", ".").replace(/[^\d.]/g, ""));
-  if (!approvalId || !Number.isFinite(amount) || amount < 50 || amount > 20000) {
-    await send(chat, "Нужна сумма от 50 до 20000. Деньги не менялись.");
-    return;
-  }
-  const pending = await getApproval(sb, approvalId) || await getApprovalByMessageId(sb, approvalId);
-  if (!pending || pending.status !== "pending" || pending.execution_result?.stage !== "planned") {
-    await clearDialog(tgId);
-    await send(chat, "Карточка уже не открыта. Деньги не менялись.");
-    return;
-  }
-  const body = (await sb.from("imperia_messages").select("body").eq("id", pending.message_id).maybeSingle()).data?.body || "";
-  const facts = await loadDispatchFacts(pending.driver_telegram_id, body);
-  const plan = buildDecision({ body, transactions: facts.transactions, carClass: facts.carClass, correctPrice: facts.correctPrice, shiftPrice: facts.shiftPrice, car: facts.car, driverLabel: "Водитель" });
-  if (!plan?.executable || plan.action !== "refund" || Number(plan.amount) !== amount) {
-    await send(chat, "Эта сумма не совпадает с текущим расчётом Fleet. Карточка не изменена, деньги не двигались.");
-    return;
-  }
-  plan.version = Number(pending.execution_result?.plan?.version || 1) + 1;
-  await sb.from("imperia_staff_approvals").update({
-    execution_result: { protocol: "decision-v2", stage: "planned", plan }
-  }).eq("id", pending.id).eq("status", "pending").eq("execution_result->>stage", "planned");
-  await clearDialog(tgId);
-  await send(chat, "Сумма на карточке теперь " + String(amount).replace(".", ",") + " ₽. Подтвердите её отдельно. Деньги пока не двигались.");
+function staffDecisions(){
+  return approvalEngine({sb,prefix:"imperia",label:"Империя",send,edit,answer,setDialog,clearDialog,park,percent:SHIFT_OFF_PARK_PERCENT,
+    loadFacts:loadDispatchFacts,price:classShiftPrice,execute:runApprovedAction,readLanguage,review:reviewShiftCharge});
 }
 async function onStaffCallback(cq, staff, alsoDriver) {
+  if(/^SAP[A-Z]?\|/.test(String(cq.data||""))){
+    try{return await staffDecisions().callback(cq,staff);}
+    catch{console.warn("staff decision needs review");return send(cq.from.id,"Не удалось подтвердить результат. Не повторяйте действие. Откройте карточку и сверьте журнал.",undefined);}
+  }
   const chat = cq.message.chat.id;
   const msgId = cq.message.message_id;
   const data = String(cq.data || "");
   const p = await park();
   if (!p) return answer(cq.id, "Парк недоступен");
-  if (data.startsWith("SAPN|")) {
-    const approvalId = data.slice(5);
-    const pending = await getApproval(sb, approvalId) || await getApprovalByMessageId(sb, approvalId);
-    if (!pending || pending.status !== "pending" || pending.execution_result?.protocol !== "decision-v2" || pending.execution_result?.stage !== "planned") {
-      return answer(cq.id, "Сумму можно менять только у новой открытой карточки.", true);
-    }
-    if (pending.execution_result?.plan?.action !== "refund") return answer(cq.id, "Эта карточка не про возврат.", true);
-    await setDialog(cq.from.id, "staff_refund_amount", { approval_id: approvalId });
-    await answer(cq.id, "Напишите новую сумму");
-    await send(chat, "Напишите новую сумму возврата в рублях. Деньги не двинутся, пока снова не подтвердите карточку. Отмена: /cancel.");
-    return;
-  }
-  if (data.startsWith("SAPC|")) {
-    const id = data.split("|")[1];
-    let approval = (await sb.from("imperia_staff_approvals").select("*").eq("id", id).eq("status", "pending").maybeSingle()).data;
-    if (!approval) approval = (await sb.from("imperia_staff_approvals").select("*").eq("message_id", id).eq("status", "pending").maybeSingle()).data;
-    if (!approval || approval.execution_result?.protocol !== "decision-v2" || approval.execution_result?.stage !== "planned") {
-      return answer(cq.id, "Старая карточка. Автоматически деньги и настройки не меняю.", true);
-    }
-    const claim = await sb.from("imperia_staff_approvals").update({
-      execution_result: { protocol: "decision-v2", stage: "running", plan: approval.execution_result.plan }
-    }).eq("id", approval.id).eq("status", "pending").eq("execution_result->>stage", "planned").select("id").maybeSingle();
-    if (!claim.data) return answer(cq.id, "Запрос уже в работе", true);
-    const plan = approval.execution_result.plan || {};
-    if (plan.action === "refund") {
-      const parts = data.split("|");
-      const shown = parts[3] !== undefined && parts[3] !== "" ? Number(parts[3]) : null;
-      const ver = parts[2] || "";
-      if (shown == null) {
-        const rows = cq.message?.reply_markup?.inline_keyboard || [];
-        for (const row of rows) for (const b of row || []) {
-          if (String(b.callback_data || "") !== data) continue;
-          const m = String(b.text || "").match(/(\d+(?:[.,]\d+)?)/);
-          if (m) shown = Number(m[1].replace(",", "."));
-        }
-      }
-      if (shown == null || Math.abs(shown - Number(plan.amount)) > 0.009 || (ver && String(plan.version || 1) !== ver) || (!ver && Number(plan.version || 1) > 1)) {
-        return answer(cq.id, "Эта кнопка устарела. Откройте карточку заново. Деньги не менялись.", true);
-      }
-    }
-    const body = (await sb.from("imperia_messages").select("body").eq("id", approval.message_id).maybeSingle()).data?.body || "";
-    let outcome;
-    try {
-      if (plan.executable && (plan.action === "refund" || plan.action === "class" || plan.action === "shift_off" || plan.action === "express")) {
-        outcome = await runApprovedAction(p, approval.driver_id, Number(approval.driver_telegram_id), body, approval.created_at, plan);
-      } else outcome = manualReview("Это действие сотрудник завершает вручную. Автоматически настройки не менял.");
-    } catch {
-      outcome = manualReview("Результат не подтверждён. Деньги не менялись.");
-    }
-    const mid2 = outcome.reply ? await dispatchTelegram(Number(approval.driver_telegram_id), outcome.reply) : null;
-    await sb.from("imperia_staff_approvals").update({
-      status: outcome.complete && mid2 ? "confirmed" : "pending",
-      execution_result: { protocol: "decision-v2", stage: outcome.complete && mid2 ? "done" : "review", plan, summary: outcome.summary }
-    }).eq("id", approval.id);
-    await answer(cq.id, outcome.complete ? "Готово" : "Проверьте карточку", !outcome.complete);
-    return;
-  }
   if (data === "S") {
     await answer(cq.id);
     const [text, kb] = await staffHome(sb, p.id, staff);
@@ -5345,7 +5305,7 @@ async function onCallback(cq) {
   if (data==="ACY"||data==="CCY") return answer(cq.id,t("Данные устарели — найдите авто снова"),true);
   // админ-колбэки (S…) — только сотрудникам, профиль водителя не обязателен.
   // Не ловить SCY| (выбор города при «Включить смену» у обычного водителя).
-  if (data === "S" || data.startsWith("SM|") || data.startsWith("SV") || data.startsWith("SH") || data === "SHRF" || data.startsWith("SW") || data === "SP" || data.startsWith("SPE") || data.startsWith("SA") || data.startsWith("SD") || data.startsWith("SR|") || data.startsWith("SRN|") || data.startsWith("SRE|") || data === "SREF" || data === "SX" || data.startsWith("SX|") || data.startsWith("SXP|") || data === "SSY" || data === "SIS" || data === "SISY" || data === "SF" || data.startsWith("SF|") || data.startsWith("SF0|") || data === "SB" || data.startsWith("SB%") || data.startsWith("SBL|") || data.startsWith("SBA|") || data === "SBY" || data === "SBN" || data === "ST" || data.startsWith("STA") || data.startsWith("STR") || data === "STG" || data.startsWith("SC|") || data.startsWith("SCR|") || data.startsWith("SCI|") || data.startsWith("SCU|") || data.startsWith("SCS|") || data.startsWith("SMG|") || data.startsWith("MSD|")) {
+  if (data === "S" || data.startsWith("SM|") || data.startsWith("SV") || data.startsWith("SH") || data === "SHRF" || data.startsWith("SW") || data === "SP" || data.startsWith("SPE") || data.startsWith("SA") || data.startsWith("SD") || data.startsWith("SR|") || data.startsWith("SRN|") || data.startsWith("SRE|") || data === "SREF" || data === "SX" || data.startsWith("SX|") || data.startsWith("SXP|") || data === "SSY" || data === "SIS" || data === "SISY" || data === "SF" || data.startsWith("SF|") || data.startsWith("SF0|") || data === "SB" || data.startsWith("SB%") || data.startsWith("SBL|") || data.startsWith("SBA|") || data === "SBY" || data === "SBN" || data === "ST" || data.startsWith("STA") || data.startsWith("STR") || data === "STG" || data.startsWith("SC|") || data.startsWith("SCR|") || data.startsWith("SCI|") || data.startsWith("SCU|") || data.startsWith("SCS|") || data.startsWith("SMG|") || data.startsWith("MSD|") || data.startsWith("MSR|") || data.startsWith("SMI|") || data.startsWith("SMT|")) {
     if (!staff) return answer(cq.id, "Нет доступа сотрудника", true);
     return onStaffCallback(cq, staff, !!linked);
   }

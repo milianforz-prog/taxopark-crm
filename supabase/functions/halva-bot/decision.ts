@@ -1,3 +1,4 @@
+import { approvalIntent } from "./approval_actions.ts";
 import { planRefund, refundAsk, refundMoney } from "./refund.ts";
 
 const CLASS_LABEL = {
@@ -11,6 +12,7 @@ const CLASS_LABEL = {
 };
 const CLASS_FROM_TEXT = [
   ["comfort_plus", /комфорт\s*\+|comfort\s*\+|к\s*\+/],
+  ["minivan", /минивэн|минивен|minivan/],
   ["comfort", /комфорт|comfort|камфорт/],
   ["econom", /эконом|econom/],
   ["business", /бизнес|business/],
@@ -21,18 +23,14 @@ function norm(body) {
   return String(body || "").toLowerCase().replace(/ё/g, "е");
 }
 export function requestedClass(body) {
+  const match=approvalIntent(body);
+  if (match.type==="class") return match.cls;
   const x = norm(body);
-  const onto = x.match(/(?:на|в)\s+(комфорт\s*\+|comfort\s*\+|комфорт|comfort|эконом|econom|бизнес|business|премьер|premier|ультима|ultima)/);
-  const target = onto ? onto[1] : "";
-  if (target) {
-    for (const [cls, re] of CLASS_FROM_TEXT) if (re.test(target)) return cls;
-  }
-  if (/поменя|смен|исправ|постав|перевед|измени/.test(x)) {
-    for (const [cls, re] of CLASS_FROM_TEXT) if (re.test(x) && !new RegExp(re.source + ".{0,12}на").test(x)) return cls;
-  }
+  if (/какой|какая|сколько|почему/.test(x) && !/поменя|открой|открыть|включи|постав|перевед|смени/.test(x)) return "";
+  if (!/класс|тариф|открой|открыть|включи|поменя|смен|постав|перевед|минивэн|минивен|minivan|комфорт|эконом/.test(x)) return "";
+  for (const [cls, re] of CLASS_FROM_TEXT) if (re.test(x)) return cls;
   return "";
 }
-
 export function tariffChargeQuestion(body) {
   const x = norm(body);
   const aboutClass = /тариф|класс|комфорт|comfort|эконом|econom|бизнес|business|к\s*\+/.test(x);
@@ -68,14 +66,20 @@ export function isAdditionalTariff(body: string) {
 
 export function requestKind(body) {
   if (isAdditionalTariff(body)) return "additional_tariff";
+  const intent=approvalIntent(body);
+  if(intent.type==="off")return "shift_off";
+  if(intent.type==="class")return "class";
+  if(intent.type==="cashless")return "cashless";
+  if(intent.type==="express")return "express";
   if (isShiftPriceInquiry(body)) return "info";
   const x = norm(body);
   if (shiftAlreadyOffAsk(body)) return "info";
   if (/отключ[а-я]*\s+(?:мне\s+)?смен|выключ[а-я]*\s+(?:мне\s+)?смен|смен[а-я]*\s+отключ|смен[а-я]*\s+выключ|өчүр|o'chir/.test(x)) return "shift_off";
-  if (cashlessAsk(body)) return "cashless";
+  if (approvalIntent(body).type === "cashless" || cashlessAsk(body)) return "cashless";
   if (/лимит/.test(x) && /постав|настро|исправ|увелич|поменя|заправ|таксиметр|таксометр/.test(x)) return "limit";
   if (/экспресс|express/.test(x) && /подключ|включ|кош|ulang|уланыз/.test(x)) return "express";
-  if (requestedClass(body) && /поменя|смен|исправ|постав|перевед|измени|класс|тариф/.test(x)) return "class";
+  if (requestedClass(body) && /поменя|смен|исправ|постав|перевед|измени|класс|тариф|открой|открыть|включи/.test(x)) return "class";
+  if (/открой|открыть/.test(x) && /класс|тариф/.test(x)) return "class";
   const ask = refundAsk(body);
   if (ask.status) return "refund_status";
   if (ask.wantsRefund || /почему списал/.test(x) || tariffChargeQuestion(body)) return "refund";
@@ -111,7 +115,9 @@ export function buildDecision(input) {
       correctPrice: input.correctPrice,
       shiftPrice: input.shiftPrice
     });
-    const executable = !!plan.ok && !!plan.executable && kind === "refund";
+    const executable = !!plan.ok && !!plan.executable && kind === "refund" && approvalIntent(input.body).type==="refund" &&
+      /верни(?:те)?|прошу вернуть|возмести(?:те)?|сделайте возврат|кайтарып бер|кайтарыңыз|qaytarib ber|qaytaring|баргардон/iu.test(input.body) &&
+      !/не (?:хочу|прошу|верните|возвращайте)|не надо|отменяю|керек эмес|qaytarmang|[?]/iu.test(input.body) && !/не (?:надо |нужно )?(?:верн|возвращ|надо возвращ)/iu.test(input.body);
     return {
       ...base,
       action: executable ? "refund" : "manual",
@@ -134,13 +140,19 @@ export function buildDecision(input) {
       action: target ? "class" : "manual",
       executable: !!target,
       targetClass: target,
-      targetLabel: CLASS_LABEL[target] || target,
+      targetLabel: CLASS_LABEL[target as keyof typeof CLASS_LABEL] || target,
       amount: null,
-      reason: target ? "Водитель просит класс «" + (CLASS_LABEL[target] || target) + "»." : "Класс в запросе неоднозначен."
+      reason: target ? "Водитель просит класс «" + (CLASS_LABEL[target as keyof typeof CLASS_LABEL] || target) + "»." : "Класс в запросе неоднозначен."
     };
   }
+  if (kind==="express" && approvalIntent(input.body).type!=="express")return {...base,action:"manual",executable:false,reason:"Уточните действие у водителя."};
   if (kind === "shift_off") return { ...base, action: "shift_off", executable: true, reason: "Водитель просит отключить текущую смену." };
-  if (kind === "cashless") return { ...base, action: "cashless", executable: false, reason: "Способ оплаты сотрудник проверяет вручную. Автоматически не меняю." };
+  if (kind === "cashless") {
+    if (approvalIntent(input.body).type === "cashless" || cashlessAsk(input.body)) {
+      return { ...base, action: "cashless", mode: "card_only", executable: true, reason: "Отключить наличные заказы. Оставить только оплату картой." };
+    }
+    return { ...base, action: "cashless", executable: false, reason: "Уточните способ оплаты у водителя. Настройки не изменены." };
+  }
   if (kind === "limit") return { ...base, action: "limit", executable: false, reason: "Водитель просит проверить или изменить лимит. Сам лимит не меняю." };
   if (kind === "express") return { ...base, action: "express", executable: true, reason: "Водитель просит подключить Экспресс на привязанной машине." };
   return { ...base, action: "none", executable: false, reason: "" };
@@ -177,6 +189,7 @@ export function decisionButtons(plan) {
   if (plan.action === "refund" && plan.executable && plan.amount != null) {
     return { confirm: "🟢 Вернуть " + refundMoney(plan.amount) + " ₽", change: "🔵 Изменить сумму" };
   }
+  if (plan.action === "cashless" && plan.mode === "card_only" && plan.executable === true) return { confirm: "🟢 Оставить только безнал", change: "" };
   if (plan.action === "class" && plan.executable) return { confirm: "🟢 Поставить " + plan.targetLabel, change: "" };
   if (plan.action === "shift_off" && plan.executable) return { confirm: "🟢 Отключить смену", change: "" };
   if (plan.action === "express" && plan.executable) return { confirm: "🟢 Подключить Экспресс", change: "" };

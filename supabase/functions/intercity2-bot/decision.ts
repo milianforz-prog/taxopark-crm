@@ -12,6 +12,7 @@ const CLASS_LABEL = {
 };
 const CLASS_FROM_TEXT = [
   ["comfort_plus", /комфорт\s*\+|comfort\s*\+|к\s*\+/],
+  ["minivan", /минивэн|минивен|minivan/],
   ["comfort", /комфорт|comfort|камфорт/],
   ["econom", /эконом|econom/],
   ["business", /бизнес|business/],
@@ -22,18 +23,14 @@ function norm(body) {
   return String(body || "").toLowerCase().replace(/ё/g, "е");
 }
 export function requestedClass(body) {
+  const match=approvalIntent(body);
+  if (match.type==="class") return match.cls;
   const x = norm(body);
-  const onto = x.match(/(?:на|в)\s+(комфорт\s*\+|comfort\s*\+|комфорт|comfort|эконом|econom|бизнес|business|премьер|premier|ультима|ultima)/);
-  const target = onto ? onto[1] : "";
-  if (target) {
-    for (const [cls, re] of CLASS_FROM_TEXT) if (re.test(target)) return cls;
-  }
-  if (/поменя|смен|исправ|постав|перевед|измени/.test(x)) {
-    for (const [cls, re] of CLASS_FROM_TEXT) if (re.test(x) && !new RegExp(re.source + ".{0,12}на").test(x)) return cls;
-  }
+  if (/какой|какая|сколько|почему/.test(x) && !/поменя|открой|открыть|включи|постав|перевед|смени/.test(x)) return "";
+  if (!/класс|тариф|открой|открыть|включи|поменя|смен|постав|перевед|минивэн|минивен|minivan|комфорт|эконом/.test(x)) return "";
+  for (const [cls, re] of CLASS_FROM_TEXT) if (re.test(x)) return cls;
   return "";
 }
-
 export function tariffChargeQuestion(body) {
   const x = norm(body);
   const aboutClass = /тариф|класс|комфорт|comfort|эконом|econom|бизнес|business|к\s*\+/.test(x);
@@ -69,6 +66,11 @@ export function isAdditionalTariff(body: string) {
 
 export function requestKind(body) {
   if (isAdditionalTariff(body)) return "additional_tariff";
+  const intent=approvalIntent(body);
+  if(intent.type==="off")return "shift_off";
+  if(intent.type==="class")return "class";
+  if(intent.type==="cashless")return "cashless";
+  if(intent.type==="express")return "express";
   if (isShiftPriceInquiry(body)) return "info";
   const x = norm(body);
   if (shiftAlreadyOffAsk(body)) return "info";
@@ -76,7 +78,8 @@ export function requestKind(body) {
   if (approvalIntent(body).type === "cashless" || cashlessAsk(body)) return "cashless";
   if (/лимит/.test(x) && /постав|настро|исправ|увелич|поменя|заправ|таксиметр|таксометр/.test(x)) return "limit";
   if (/экспресс|express/.test(x) && /подключ|включ|кош|ulang|уланыз/.test(x)) return "express";
-  if (requestedClass(body) && /поменя|смен|исправ|постав|перевед|измени|класс|тариф/.test(x)) return "class";
+  if (requestedClass(body) && /поменя|смен|исправ|постав|перевед|измени|класс|тариф|открой|открыть|включи/.test(x)) return "class";
+  if (/открой|открыть/.test(x) && /класс|тариф/.test(x)) return "class";
   const ask = refundAsk(body);
   if (ask.status) return "refund_status";
   if (ask.wantsRefund || /почему списал/.test(x) || tariffChargeQuestion(body)) return "refund";
@@ -112,7 +115,9 @@ export function buildDecision(input) {
       correctPrice: input.correctPrice,
       shiftPrice: input.shiftPrice
     });
-    const executable = !!plan.ok && !!plan.executable && kind === "refund";
+    const executable = !!plan.ok && !!plan.executable && kind === "refund" && approvalIntent(input.body).type==="refund" &&
+      /верни(?:те)?|прошу вернуть|возмести(?:те)?|сделайте возврат|кайтарып бер|кайтарыңыз|qaytarib ber|qaytaring|баргардон/iu.test(input.body) &&
+      !/не (?:хочу|прошу|верните|возвращайте)|не надо|отменяю|керек эмес|qaytarmang|[?]/iu.test(input.body) && !/не (?:надо |нужно )?(?:верн|возвращ|надо возвращ)/iu.test(input.body);
     return {
       ...base,
       action: executable ? "refund" : "manual",
@@ -135,14 +140,15 @@ export function buildDecision(input) {
       action: target ? "class" : "manual",
       executable: !!target,
       targetClass: target,
-      targetLabel: CLASS_LABEL[target] || target,
+      targetLabel: CLASS_LABEL[target as keyof typeof CLASS_LABEL] || target,
       amount: null,
-      reason: target ? "Водитель просит класс «" + (CLASS_LABEL[target] || target) + "»." : "Класс в запросе неоднозначен."
+      reason: target ? "Водитель просит класс «" + (CLASS_LABEL[target as keyof typeof CLASS_LABEL] || target) + "»." : "Класс в запросе неоднозначен."
     };
   }
+  if (kind==="express" && approvalIntent(input.body).type!=="express")return {...base,action:"manual",executable:false,reason:"Уточните действие у водителя."};
   if (kind === "shift_off") return { ...base, action: "shift_off", executable: true, reason: "Водитель просит отключить текущую смену." };
   if (kind === "cashless") {
-    if (approvalIntent(input.body).type === "cashless") {
+    if (approvalIntent(input.body).type === "cashless" || cashlessAsk(input.body)) {
       return { ...base, action: "cashless", mode: "card_only", executable: true, reason: "Отключить наличные заказы. Оставить только оплату картой." };
     }
     return { ...base, action: "cashless", executable: false, reason: "Уточните способ оплаты у водителя. Настройки не изменены." };

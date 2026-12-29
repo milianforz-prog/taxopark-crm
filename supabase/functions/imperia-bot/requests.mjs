@@ -150,8 +150,93 @@ export function vehicleRequests(api) {
     if (error) throw Error("vehicle_step");
     return data;
   };
-  const call = async (path, body) =>
-    await fleet(p, path, body, {}, AbortSignal.timeout(7000));
+  const origins = {
+    cabinet: "Кабинет → Сменить авто по номеру",
+    shift: "Включение смены → Выбор авто",
+    new: "Добавление нового авто",
+  };
+  const contactFor = d => ({
+    name: [d.last_name, d.first_name, d.middle_name].filter(Boolean).join(" "),
+    phone: d.phone,
+  });
+  const clean = v => text(String(v || "—").replace(/[\r\n\t]/g," ").trim().slice(0,160));
+  function staffText(o, contact, state, note, notified, decided) {
+    const notes = {
+      same_plate:"В Fleet другой ID при том же госномере. Проверьте обе карточки автомобиля.",
+      changed:"Данные автомобиля, водителя или смены изменились.",
+      price:"Цена или класс изменились. Нужно новое подтверждение.",
+      busy:"Fleet временно ограничил запросы.",
+      denied:"Fleet не разрешил операцию. Проверьте права парка.",
+      rejected:"Fleet отклонил запрос. Проверьте привязку в Диспетчерской.",
+      unverified:"Fleet не подтвердил новую привязку. Сверьте автомобиль в Диспетчерской.",
+      no_fleet:"Не удалось получить подтверждение Fleet.",
+      crm:"Привязка видна в Fleet, сохранение в CRM не подтверждено.",
+      documents:"Данные нового автомобиля изменились или недоступны.",
+      already:"Машина уже была привязана в Fleet. Повторная привязка не потребовалась.",
+    };
+    const title = {
+      pending:"⏳ Ожидает решения",
+      applying:"⏳ Сотрудник одобрил · проверяем Fleet",
+      done:"✅ Одобрено · замена выполнена",
+      declined:"❌ Отклонено",
+      cancelled:"↩️ Водитель отозвал заявку",
+      expired:"⌛ Срок заявки истёк",
+      stale:"⚠️ Замена не выполнена",
+      review:"⚠️ Замена не подтверждена",
+    }[state] || "⚠️ Проверьте статус в Fleet и CRM";
+    const lines=[
+      "<b>"+title+"</b>", "<b>"+clean(p.name)+"</b> · Telegram",
+      "Водитель · <b>"+clean(contact?.name)+"</b>",
+      "Телефон · "+clean(contact?.phone),
+      "Источник · "+(Object.hasOwn(origins,o.origin)?origins[o.origin]:"Бот водителя"),
+      "", summary(words.ru,o).replace("Сейчас ·",state==="done"?"Было ·":"На момент заявки ·").replace("После замены ·",state==="done"?"Сейчас ·":"Запрошено ·"),
+      o.shift ? (state==="done" ? "Новая цена со следующего списания. Доплаты нет." : "Активная смена. Без доплаты за сегодня.") : "Нет активной смены на момент заявки.",
+    ];
+    if(state==="pending")lines.push("",o.car.id?"Привязать авто в Fleet после проверки?":"Создать и привязать авто в Fleet после проверки?");
+    if(state==="done")lines.push("Привязка в Fleet и запись в CRM подтверждены.");
+    if(state==="stale"||state==="review")lines.push("Решение сотрудника · одобрено. Выполнение не подтверждено.");
+    if(Object.hasOwn(notes,note))lines.push(notes[note]);
+    if(state==="review")lines.push("Не повторяйте привязку до сверки.");
+    if(decided && !["cancelled","applying"].includes(state))lines.push("Решение · "+clean(decided)+" МСК");
+    if(["done","declined","review","stale"].includes(state))lines.push(notified ? "Telegram принял ответ водителю." : "Отправка ответа водителю не подтверждена.");
+    return lines.join("\n");
+  }
+  async function cardsRpc(op,id,actor,more={}) {
+    const {data,error}=await sb.rpc("park_vehicle_cards",{q:{park:p.id,key:k,id,actor,op,...more}});
+    if(error)throw Error("cards_rpc");
+    return data;
+  }
+  async function redraw(id, actor, msg, extra={}, snapshot=null) {
+    const saved=snapshot || await cardsRpc("render",id,actor,extra);
+    const o=saved?.offer;
+    if(!o || o.park!==p.id || o.nonce!==id || !saved.cards || saved.state==="applying")return false;
+    const copies=new Map(Object.entries(saved.cards).map(([chat,m])=>[Number(chat),Number(m)]));
+    if(msg && saved.actor_staff && !copies.has(actor))copies.set(actor,msg);
+    const body=staffText(o,saved.contact,saved.state,saved.note,saved.notified,saved.decided);
+    const results=await Promise.allSettled([...copies].map(async([chat,m])=>{
+      check(Number.isSafeInteger(chat)&&chat>0&&chat!==o.telegram&&Number.isSafeInteger(m)&&m>0);
+      const r=await edit(chat,m,body,[]);
+      check(r?.ok || String(r?.description).includes("message is not modified"));
+    }));
+    if(results.some(r=>r.status==="rejected"))console.warn("vehicle_card_edit_failed",k);
+    return true;
+  }
+  const pause = ms => api.wait ? api.wait(ms) : new Promise(resolve=>setTimeout(resolve,ms));
+  function fleetNote(e, fallback) {
+    const status = Number(/Fleet HTTP (\d+)/.exec(String(e?.message))?.[1]);
+    return status===429?"busy":[401,403].includes(status)?"denied":
+      [400,404,409,422].includes(status)?"rejected":status>=500||e?.name==="TimeoutError"?"no_fleet":fallback;
+  }
+  const call = async (path, body) => {
+    // These are list requests only. Never retry a write to Fleet.
+    for(let i=0;;i++){
+      try{return await fleet(p,path,body,{},AbortSignal.timeout(4500));}
+      catch(e){
+        if(i>=2 || !/^Fleet HTTP (429|502|503|504)\b/.test(String(e?.message)))throw e;
+        await pause((i+1)*800);
+      }
+    }
+  };
   async function current(driver) {
     check(validId(driver));
     const res = await call("/v1/parks/driver-profiles/list", {
@@ -198,8 +283,12 @@ export function vehicleRequests(api) {
     );
     return linked.driver;
   };
-  async function quote(d, tg, car, nonce) {
-    const before = await current(d.id);
+  async function quote(d, tg, car, nonce, original = null) {
+    const seen = await current(d.id);
+    // A prior external change is safe to reconcile only for the exact target in the signed-off offer.
+    const exact = Boolean(original && car.id && seen?.status==="working" && same(seen,car) && same(original.car,car));
+    if(original && seen && seen.id!==car.id && fullPlateKey(seen.number)===fullPlateKey(car.number))throw Error("same_plate");
+    const before = exact ? original.before : seen;
     if (car.id && before?.id === car.id) return null;
     check(vehicleKey(car) && token(car.number).length >= 5);
     const cls = fromCatalog(k, car, models, new Date().getUTCFullYear());
@@ -271,6 +360,7 @@ export function vehicleRequests(api) {
         : await lookup(id);
       const offer = await quote(fresh, tg, car, crypto.randomUUID());
       if (!offer) return edit(tg, msg, L[12], back(L));
+      offer.origin=draft?"new":String(cq.data||"").startsWith("AC|")?"cabinet":"shift";
       if (draft) draft.carClass = offer.cls;
       await setDialog(tg, "vehicle_approval", { offer, draft, at: Date.now() });
       return edit(tg, msg, summary(L, offer) + "\n\n" + L[4] + " " + L[18], [
@@ -309,14 +399,7 @@ export function vehicleRequests(api) {
         return show(16);
       }
       pending = true;
-      const name = [d.last_name, d.first_name, d.middle_name].filter(Boolean)
-        .join(" ");
-      const body = "<b>" + text(p.name) + "</b> · " + text(name || "Водитель") +
-        "\n" + summary(words.ru, o) + "\n\n" +
-        (o.car.id
-          ? "Привязать авто в Fleet"
-          : "Создать авто в Fleet и привязать") +
-        " после проверки. " + words.ru[18] + " Без списания сейчас.";
+      const body=staffText(o,contactFor(d),"pending");
       const markup = {
         inline_keyboard: [[
           button("✅ Подтвердить", "VCA|" + id),
@@ -331,6 +414,17 @@ export function vehicleRequests(api) {
       ) {
         await rpc("undelivered", id, tg);
         return show(17);
+      }
+      const cards=results.flatMap((r,i)=>{
+        const m=r.status==="fulfilled"&&r.value?.ok ? r.value.result : null;
+        return m && m.chat?.id===recipients[i] && Number.isSafeInteger(m.message_id) && m.message_id>0
+          ? [{chat:recipients[i],msg:m.message_id}]:[];
+      });
+      if(cards.length){
+        try {
+          const info=await cardsRpc("remember",id,tg,{cards});
+          if(info?.offer)await redraw(id,tg,null,{},info);
+        }catch{ console.warn("vehicle_card_record_failed",k); }
       }
       if (o.car.id) await clear(tg, id);
       return show(7, [[button(L[13], "VCZ|" + id)], ...back(L)]);
@@ -370,106 +464,89 @@ export function vehicleRequests(api) {
       return false;
     }
   }
-  async function decide(cq, id, staff, approve) {
-    const actor = cq.from.id;
-    if (!staff || cq.message.chat.id !== actor) {
-      return answer(cq.id, "Нет доступа", true);
-    }
+  async function decide(cq,id,staff,approve) {
+    const actor=cq.from.id, msg=cq.message.message_id;
+    if(!staff||cq.message.chat.id!==actor)return answer(cq.id,"Нет доступа",true);
     let result;
-    try {
-      result = await rpc(approve ? "claim" : "decline", id, actor);
-    } catch {
-      return answer(cq.id, "Ошибка проверки заявки. Обновите статус.", true);
+    try{result=await rpc(approve?"claim":"decline",id,actor);}
+    catch{return answer(cq.id,"Ошибка проверки заявки. Обновите статус.",true);}
+    const o=result?.offer;
+    if(!o || o.park!==p.id || o.nonce!==id || o.telegram===actor ||
+       result.state!==(approve?"applying":"declined")){
+      const updated=await redraw(id,actor,msg).catch(()=>false);
+      return answer(cq.id,updated?"Решение уже принято. Статус обновлён.":"Заявка обрабатывается, условия изменились или идёт списание. Проверьте карточку. Повторного действия нет.",!updated).catch(()=>{});
     }
-    const o = result?.offer;
-    if (
-      !o || o.park !== p.id || o.nonce !== id || o.telegram === actor ||
-      result.state !== (approve ? "applying" : "declined")
-    ) {
-      return answer(
-        cq.id,
-        "Заявка уже обработана, условия изменились или сейчас идёт списание. Проверьте карточку.",
-        true,
-      );
-    }
-    await answer(cq.id).catch(() => {});
-    let touched = false;
-    if (approve) {
-      try {
-        const d = await verifyDriver(o.telegram, o.driver);
-        const fresh = await quote(
-          d,
-          o.telegram,
-          o.car.id ? await lookup(o.car.id) : o.car,
-          id,
-        );
-        check(fresh && equalOffer(o, fresh));
-        let target = o.car.id;
-        if (!target) {
-          const draft = await draftFor(o.telegram, id);
-          check(
-            same(o.car, {
-              id: null,
-              brand: draft.brand,
-              model: draft.model,
-              number: draft.plate,
-              year: draft.year,
-            }) && draft.carClass === o.cls,
-          );
-          const matches = await api.findCarsByPlate(p, o.car.number);
-          check(
-            !matches.some((c) =>
-              fullPlateKey(c.number) === fullPlateKey(o.car.number)
-            ),
-          );
-          check((await rpc("check", id, actor))?.state === "checked");
-          touched = true;
-          target = (await api.createCarInFleet(p, draft)).vehicle_id;
+    await answer(cq.id,approve?"Проверяю привязку в Fleet":"Заявка отклонена").catch(()=>{});
+    let note=null, touched=false;
+    if(approve){
+      let step="changed";
+      try{
+        const d=await verifyDriver(o.telegram,o.driver);
+        const fresh=await quote(d,o.telegram,o.car.id?await lookup(o.car.id):o.car,id,o);
+        if(fresh && (fresh.price!==o.price || fresh.cls!==o.cls))step="price";
+        check(fresh && equalOffer(o,fresh));
+        let target=o.car.id;
+        if(!target){
+          step="documents";
+          const draft=await draftFor(o.telegram,id);
+          check(same(o.car,{id:null,brand:draft.brand,model:draft.model,number:draft.plate,year:draft.year}) && draft.carClass===o.cls);
+          const matches=await api.findCarsByPlate(p,o.car.number);
+          check(!matches.some(c=>fullPlateKey(c.number)===fullPlateKey(o.car.number)));
+          check((await rpc("check",id,actor))?.state==="checked");
+          touched=true;
+          target=(await api.createCarInFleet(p,draft)).vehicle_id;
         }
-        check(validId(target) && target !== o.beforeId);
-        check(same(await lookup(target), { ...o.car, id: target }));
-        check(((await current(o.driver))?.id ?? null) === o.beforeId);
-        check((await rpc("check", id, actor))?.state === "checked");
-        touched = true;
-        try {
-          await api.bindCarToDriver(p, o.driver, target);
-        } catch { /* Only the read-back can establish the outcome. */ }
-        const actual = await current(o.driver);
-        check(
-          actual?.status === "working" &&
-            same(actual, { ...o.car, id: target }),
-        );
-        result = await rpc("finish", id, actor, { vehicle: target });
-        check(result?.state === "done");
-      } catch {
-        const state = touched ? "review" : "stale";
-        try {
-          result = await rpc(state, id, actor);
-        } catch {
-          result = null;
+        check(validId(target)&&target!==o.beforeId);
+        const expected={...o.car,id:target};
+        check(same(await lookup(target),expected));
+        const latest=await current(o.driver);
+        const exact=latest?.status==="working"&&same(latest,expected);
+        if(!exact && latest && fullPlateKey(latest.number)===fullPlateKey(expected.number))throw Error("same_plate");
+        if(!exact)check((latest?.id??null)===o.beforeId);
+        check((await rpc("check",id,actor))?.state==="checked");
+        touched=true;
+        step="unverified";
+        if(!exact){
+          try{await api.bindCarToDriver(p,o.driver,target);}
+          catch(e){step=fleetNote(e,"unverified");}
         }
-        if (result?.state !== state) result = { state: "unknown" };
+        // Confirmation requires a read, even when PUT returned 200. No second write on timeout.
+        let verified=false;
+        for(const delay of [0,800,1800]){
+          if(delay)await pause(delay);
+          let actual;
+          try{actual=await current(o.driver);}
+          catch(e){step=fleetNote(e,step);break;}
+          if(actual?.status==="working"&&same(actual,expected)){verified=true;break;}
+          if(actual && actual.id!==o.beforeId) {
+            if(fullPlateKey(actual.number)===fullPlateKey(expected.number))step="same_plate";
+            break;
+          }
+        }
+        check(verified);
+        step="crm";
+        result=await rpc("finish",id,actor,{vehicle:target});
+        check(result?.state==="done");
+      }catch(e){
+        note=e?.message==="same_plate"?"same_plate":fleetNote(e,step);
+        const failure=touched?"review":"stale";
+        try{result=await rpc(failure,id,actor);}catch{result=null;}
+        if(result?.state!==failure)result={state:"unknown"};
       }
     }
-    const state = result.state;
-    await clear(o.telegram, id).catch(() => {});
-    const sent = await notify(o, state, actor);
-    const status = {
-      done: "✅ Привязка проверена в Fleet и сохранена. Доплат нет.",
-      declined: "Отклонено. Машина не менялась.",
-      stale: "Условия изменились или Fleet недоступен. Замена не выполнена.",
-      review: "⚠️ Проверьте Fleet и CRM вручную. Не повторяйте привязку.",
-      unknown: "⚠️ Неизвестный результат. Сверьте Fleet и CRM.",
-    };
-    return edit(
-      actor,
-      cq.message.message_id,
-      summary(words.ru, o) + "\n\n" + status[state] +
-        (sent
-          ? "\nВодитель уведомлён."
-          : "\nДоставка водителю не подтверждена."),
-      [],
-    );
+    await clear(o.telegram,id).catch(()=>{});
+    const sent=await notify(o,result.state,actor);
+    try{
+      if(await redraw(id,actor,msg,{note}))return;
+    }catch{console.warn("vehicle_status_read_failed",k);}
+    // If the status RPC is down, preserve the original staff card and remove its actionable buttons.
+    const short=staffText(o,null,result.state,note,sent);
+    const original=cq.message?.text;
+    if(original && original.includes("Водитель · ") && original.includes("Телефон · ")){
+      const heading=original.split("\n").filter(x=>/^(Водитель · |Телефон · )/.test(x)).slice(0,2);
+      if(heading.length===2)return edit(actor,msg,short.replace("Водитель · <b>—</b>\nТелефон · —",text(heading.join("\n"))),[]);
+    }
+    return edit(actor,msg,short,[]);
   }
   async function cancel(cq, id, pending) {
     const tg = cq.from.id, L = lang(await readLanguage(sb, tg));
@@ -481,6 +558,7 @@ export function vehicleRequests(api) {
     ) {
       return answer(cq.id, L[16], true);
     }
+    if(pending)await redraw(id,tg,null).catch(()=>console.warn("vehicle_cancel_refresh",k));
     await clear(tg, id);
     await answer(cq.id);
     return edit(tg, cq.message.message_id, L[14], back(L));

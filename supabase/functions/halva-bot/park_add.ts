@@ -367,10 +367,11 @@ async function putFleetVehicle(p, vehicleId, body) {
 }
 
 /** Подключить Экспресс, не меняя класс и цену смены. */
-export async function enableExpressCategory(sb, p, driverId) {
+export async function enableExpressCategory(sb: any, p: any, driverId: string, expectedVehicle="") {
   const { data: driver } = await sb.from("drivers").select("id").eq("id", driverId).eq("park_id", p.id).maybeSingle();
   if (!driver) throw new Error("Водитель не найден в CRM этого парка");
   const vehicleId = await fleetBoundCarId(p, driverId);
+  if (expectedVehicle && vehicleId!==expectedVehicle)throw Error("vehicle changed");
   if (!vehicleId) throw new Error("У водителя нет привязанного авто в Fleet");
   const vehicle = await getFleetVehicle(p, vehicleId);
   const parkProfile = { ...vehicle.park_profile || {} };
@@ -383,6 +384,7 @@ export async function enableExpressCategory(sb, p, driverId) {
   const sts = String(licenses.registration_certificate || "").trim();
   const vin = String((body.vehicle_specifications || {}).vin || "").trim();
   if (!sts) throw new Error("Fleet: пустой СТС — категорию не меняю и документы не подменяю");
+  if(expectedVehicle&&await fleetBoundCarId(p,driverId)!==expectedVehicle)throw Error("vehicle changed");
   await putFleetVehicle(p, vehicleId, body);
   const verify = await getFleetVehicle(p, vehicleId);
   const verified = Array.isArray(verify.park_profile?.categories) ? verify.park_profile.categories.map(String) : [];
