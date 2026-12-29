@@ -22,12 +22,25 @@ const CLASS_FROM_TEXT = [
 function norm(body) {
   return String(body || "").toLowerCase().replace(/ё/g, "е");
 }
+export function classChangeAsk(body) {
+  const x = norm(body);
+  if (/какой|какая|сколько|почему/.test(x) && !/поменя|открой|открыть|включи|постав|перевед|смени/.test(x)) return false;
+  const charge = /верн|возвр|спис|снял|сним|удерж|кайтар|qaytar/.test(x);
+  const verb = /поменя|смени|исправ|постав|перевед|измени|установ|открой|открыть/.test(x);
+  const named = /(?:^|\s)(?:класс|тариф)\s+(?:авто|машины|автомобиля\s+)?(?:на\s+)?(?:комфорт|эконом|бизнес|премьер|ультима|минивэн|минивен|minivan)/.test(x)
+    || /^(?:класс|тариф)\b/.test(x);
+  if (charge && !verb && !named) return false;
+  if (verb && /класс|тариф|комфорт|эконом|бизнес|премьер|ультима|минивэн|минивен|minivan|категори/.test(x)) return true;
+  if (/включи/.test(x) && /класс|тариф/.test(x)) return true;
+  if (named) return true;
+  if (/открой|открыть/.test(x) && /класс|тариф/.test(x)) return true;
+  return false;
+}
 export function requestedClass(body) {
   const match=approvalIntent(body);
   if (match.type==="class") return match.cls;
   const x = norm(body);
-  if (/какой|какая|сколько|почему/.test(x) && !/поменя|открой|открыть|включи|постав|перевед|смени/.test(x)) return "";
-  if (!/класс|тариф|открой|открыть|включи|поменя|смен|постав|перевед|минивэн|минивен|minivan|комфорт|эконом/.test(x)) return "";
+  if (!classChangeAsk(body)) return "";
   for (const [cls, re] of CLASS_FROM_TEXT) if (re.test(x)) return cls;
   return "";
 }
@@ -37,8 +50,13 @@ export function tariffChargeQuestion(body) {
   const aboutCharge = /смен|спис|снял|сним|снима|удерж|переплат/.test(x);
   return aboutClass && aboutCharge;
 }
+export function cashlessNegated(body) {
+  const x = norm(body);
+  return /(?:^|\s)(?:не|нельзя|не надо|не нужно|не хочу)\s+(?:прошу |нужно )?(?:включ|остав|дела|помен|смен|став).{0,32}(?:безнал|безналич|карт)|не\s+включайте\s+безнал|оставьте\s+наличн|оставь\s+наличн|оплату наличными оставь/.test(x);
+}
 export function cashlessAsk(body) {
   const x = norm(body);
+  if (cashlessNegated(body)) return false;
   const cashless = /безнал|безналич|бзна|только\s+(с\s+)?карт|оплат[аыуе]\s+карт|карт[аой]+\s+оплат|card only|naqd emas/.test(x);
   const change = /помен|смен|сдела|задел|включ|отключ|убери|оставь|только|можно|постав|перевед|хочу|нужн/.test(x);
   return cashless && change;
@@ -75,11 +93,13 @@ export function requestKind(body) {
   const x = norm(body);
   if (shiftAlreadyOffAsk(body)) return "info";
   if (/отключ[а-я]*\s+(?:мне\s+)?смен|выключ[а-я]*\s+(?:мне\s+)?смен|смен[а-я]*\s+отключ|смен[а-я]*\s+выключ|өчүр|o'chir/.test(x)) return "shift_off";
+  const mixedRefund = refundAsk(body);
+  if (mixedRefund.wantsRefund && !mixedRefund.status) return "refund";
   if (approvalIntent(body).type === "cashless" || cashlessAsk(body)) return "cashless";
   if (/лимит/.test(x) && /постав|настро|исправ|увелич|поменя|заправ|таксиметр|таксометр/.test(x)) return "limit";
   if (/экспресс|express/.test(x) && /подключ|включ|кош|ulang|уланыз/.test(x)) return "express";
-  if (requestedClass(body) && /поменя|смен|исправ|постав|перевед|измени|класс|тариф|открой|открыть|включи/.test(x)) return "class";
-  if (/открой|открыть/.test(x) && /класс|тариф/.test(x)) return "class";
+  if (requestedClass(body) && classChangeAsk(body)) return "class";
+  if (/открой|открыть/.test(x) && /класс|тариф/.test(x) && classChangeAsk(body)) return "class";
   const ask = refundAsk(body);
   if (ask.status) return "refund_status";
   if (ask.wantsRefund || /почему списал/.test(x) || tariffChargeQuestion(body)) return "refund";

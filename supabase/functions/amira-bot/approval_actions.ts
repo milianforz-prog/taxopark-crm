@@ -34,11 +34,24 @@ function looseShiftOff(x) {
 }
 function looseCashless(x) {
   if (/включ.{0,24}налич|наличн.{0,24}включ/.test(x) && !/безнал|карт/.test(x)) return false;
+  if (/(?:^|\s)(?:не|нельзя|не надо|не нужно|не хочу)\s+(?:прошу |нужно )?(?:включ|остав|дела|помен|смен|став).{0,32}(?:безнал|безналич|карт)|не\s+включайте\s+безнал|оставьте\s+наличн|оставь\s+наличн/.test(x)) return false;
   return /безнал|безналич|только\s+(?:с\s+)?карт|оплат[аыуе]\s+карт/.test(x) && /помен|смен|сдела|включ|отключ|убери|оставь|только|можно|постав|перевед|хочу|нужн/.test(x);
 }
+function classChangeAsk(x) {
+  if (/какой|какая|сколько|почему/.test(x) && !/поменя|открой|открыть|включи|постав|перевед|смени/.test(x)) return false;
+  const charge = /верн|возвр|спис|снял|сним|удерж|кайтар|qaytar/.test(x);
+  const verb = /поменя|смени|исправ|постав|перевед|измени|установ|открой|открыть/.test(x);
+  const named = /(?:^|\s)(?:класс|тариф)\s+(?:авто|машины|автомобиля\s+)?(?:на\s+)?(?:комфорт|эконом|бизнес|премьер|ультима|минивэн|минивен|minivan)/.test(x)
+    || /^(?:класс|тариф)\b/.test(x);
+  if (charge && !verb && !named) return false;
+  if (verb && /класс|тариф|комфорт|эконом|бизнес|премьер|ультима|минивэн|минивен|minivan|категори/.test(x)) return true;
+  if (/включи/.test(x) && /класс|тариф/.test(x)) return true;
+  if (named) return true;
+  if (/открой|открыть/.test(x) && /класс|тариф/.test(x)) return true;
+  return false;
+}
 function looseClass(x) {
-  if (/какой|какая|сколько|почему/.test(x) && !/поменя|открой|открыть|включи|постав|перевед|смени/.test(x)) return "";
-  if (!/класс|тариф|открой|открыть|включи|поменя|смен|постав|перевед|минивэн|минивен|minivan|комфорт|эконом/.test(x)) return "";
+  if (!classChangeAsk(x)) return "";
   if (/комфорт\s*\+|comfort\s*\+|к\s*\+/.test(x)) return "comfort_plus";
   if (/минивэн|минивен|minivan/.test(x)) return "minivan";
   if (/комфорт|comfort|камфорт/.test(x)) return "comfort";
@@ -77,6 +90,10 @@ export function approvalIntent(body) {
     };
   }
   if (looseShiftOff(x)) return { type: "off", title: "Отключить текущую смену по решению сотрудника" };
+  if (looseCashless(x) && isRefundRequest(body)) return {
+    type: "refund",
+    title: "Вернуть одно непогашенное повторное списание после проверки Fleet"
+  };
   if (looseCashless(x)) return { type: "cashless", title: "Отключить оплату наличными" };
   const loose = looseClass(x);
   if (loose && Object.hasOwn(names, loose) || loose && labels[loose]) {

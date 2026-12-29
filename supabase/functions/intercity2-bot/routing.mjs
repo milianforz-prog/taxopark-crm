@@ -1,16 +1,20 @@
 // Read-only answers and routing. A model never supplies commands or parameters.
-import { requestKind, needsStaff, cashlessAsk, isShiftPriceInquiry } from "./decision.ts";
+import { requestKind, needsStaff, cashlessAsk, cashlessNegated, classChangeAsk, isShiftPriceInquiry } from "./decision.ts";
 import { approvalIntent, isPriceCheck } from "./approval_actions.ts";
 import { driverReply, detectReplyLanguage, answerMatchesLanguage } from "./dispatcher.ts";
 import { refundAsk } from "./refund.ts";
 const labels={econom:"Эконом",comfort:"Комфорт",comfort_plus:"Комфорт+",business:"Бизнес",premier:"Премьер",ultima:"Ультима",minivan:"Минивэн"};
 const hasAction=/поменя|перевед|измен|исправ|устано|постав|верн|возвр|подключ|добав|включ|отключ|сними|удали|убери|открой|открыть|кайтар|өчүр|кошуп|qaytar|o.chir|ulang/iu;
 const chargeAsk=/спис|снял|сним|удерж|лишн|верн|возвр|кайтар|qaytar|yechildi|чегерил/iu;
-const classAsk=/(?:открой|открыть|включи|поменя|смен|постав|перевед|исправ).{0,40}(?:класс|тариф|комфорт|эконом|минивэн|категори)|(?:класс|тариф).{0,24}(?:минивэн|минивен|комфорт|эконом|открой|открыть|поменя)/iu;
+const classAsk=/(?:открой|открыть|включи|поменя|смени|постав|перевед|исправ).{0,40}(?:класс|тариф|комфорт|эконом|минивэн|категори)|(?:класс|тариф).{0,24}(?:минивэн|минивен|комфорт|эконом|открой|открыть|поменя)/iu;
 export function cashlessOnlyAsk(body){
  const x=String(body||"").toLowerCase().replace(/ё/g,"е");
  if(/включ.{0,24}налич|наличн.{0,24}включ|оплату наличными включ/.test(x)&&!/безнал|карт/.test(x))return false;
- return cashlessAsk(body);
+ if(cashlessNegated(body)||!cashlessAsk(body))return false;
+ const ask=refundAsk(body);
+ if(ask.wantsRefund||ask.status||chargeAsk.test(x)||classChangeAsk(body)||classAsk.test(x))return false;
+ if(/(?:отключ|выключ).{0,24}смен|смен.{0,24}(?:отключ|выключ)/.test(x))return false;
+ return true;
 }
 export function missingFactTalk(text){
  return /не видно|не указан|неизвестн|в текущих данных|данных этого обращения нет|не виден|в данных нет|статус.{0,20}не/i.test(String(text||""));
@@ -29,7 +33,7 @@ export function queueKinds(body,original){
  if(k==="info"&&!chargeAsk.test(x)&&!classAsk.test(x)&&!cashlessOnlyAsk(x)&&approvalIntent(x).type==="manual")return [];
  if(k==="shift_off")return ["shift_off"];
  if(k==="cashless"||cashlessOnlyAsk(x))return ["pricing"];
- if(k==="class"||classAsk.test(x))return ["pricing"];
+ if(k==="class"||classChangeAsk(x)||classAsk.test(x))return ["pricing"];
  if(needsStaff(k)||approvalIntent(x).type!=="manual"||refundAsk(x).wantsRefund&&!refundAsk(x).status)return ["pricing"];
  if(chargeAsk.test(x))return ["pricing"];
  if(hasAction.test(x)&&(/комфор|эконом|класс|категори|тариф|смен|безнал|экспресс|спис|баланс|долг|лимит|карт|налич|минивэн|smena|акча|возврат|вернит|кайтар|qaytar/i.test(x)||original.length))return ["pricing"];
