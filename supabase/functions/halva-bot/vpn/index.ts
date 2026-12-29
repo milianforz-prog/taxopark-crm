@@ -1,31 +1,24 @@
 import { HiddifyVpnIssuer } from "./hiddify.ts";
 import { StubVpnIssuer } from "./stub.ts";
-import type { VpnEnv, VpnIssuer } from "./types.ts";
-
-export type { VpnCreateInput, VpnCredentials, VpnEnv, VpnIssuer } from "./types.ts";
-
-/** Читает конфиг VPN из Deno.env (секреты не логировать). */
-export function loadVpnEnv(): VpnEnv {
+/** Читает конфиг VPN из Deno.env (секреты не логировать). */ export function loadVpnEnv() {
   return {
     provider: (Deno.env.get("VPN_PROVIDER") || "stub").toLowerCase(),
     panelUrl: Deno.env.get("VPN_PANEL_URL") || undefined,
     apiKey: Deno.env.get("VPN_PANEL_API_KEY") || undefined,
     inboundId: Deno.env.get("VPN_INBOUND_ID") || undefined,
-    remarkPrefix: Deno.env.get("VPN_REMARK_PREFIX") || "halva",
+    remarkPrefix: Deno.env.get("HALVA_VPN_REMARK_PREFIX") || "halva"
   };
 }
-
 /**
  * Фабрика: при отсутствии панели или VPN_PROVIDER=stub — заглушка.
  * Живые ключи не выдумываем: без URL/API key всегда stub.
- */
-export function createVpnIssuer(env: VpnEnv = loadVpnEnv()): VpnIssuer {
+ */ export function createVpnIssuer(env = loadVpnEnv()) {
   const hasPanel = Boolean(env.panelUrl && env.apiKey);
   if (env.provider === "hiddify" && hasPanel) {
     return new HiddifyVpnIssuer({
       ...env,
-      panelUrl: env.panelUrl!,
-      apiKey: env.apiKey!,
+      panelUrl: env.panelUrl,
+      apiKey: env.apiKey
     });
   }
   if (env.provider !== "stub" && !hasPanel) {

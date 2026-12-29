@@ -59,8 +59,10 @@ if (!/const parkWide = ownerUsesParkWideReferrals\(/.test(staff)) {
 // --- TP-93: address on Fleet create + approve fallbacks ---
 mustInclude("park_add.ts", parkAdd, [
   "missing_required_field_address",
-  "contact_info: { phone, address }",
 ]);
+if (!parkAdd.includes("contact_info: { phone, address }") && !/contact_info:\s*\{[\s\S]{0,80}address/.test(parkAdd)) {
+  throw new Error("park_add.ts: missing required markers:\n- contact_info address");
+}
 mustInclude("index.ts", index, [
   "missing_required_field_address",
   "taxpayer_unregistred",
@@ -81,10 +83,8 @@ mustInclude("index.ts", index, [
   "classifyDriverRequest",
   "SAPC|",
   "SAPR|",
-  "executeApprovedShiftOff",
-  "notifyApprovalConfirmedWebhook",
+  "runApprovedAction",
   "shouldDeferAgentWake",
-  "shouldWakeAgentAfterConfirm",
   "textClaimsPrematureOps",
   "APPROVAL_PENDING_SAFE_REPLY",
   "rewritten_for_approval_gate",
