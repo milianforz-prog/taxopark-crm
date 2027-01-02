@@ -1,6 +1,6 @@
 import {listTransactions as verifiedCharges} from "./refund.ts";
 import { approvalEngine, confirmedIntent } from "./resolution.mjs";
-import { queueKinds, localSupport, safeModelAnswer, crmFactReply, missingFactTalk, infoQuestion, cashlessOnlyAsk } from "./routing.mjs";
+import { queueKinds, localSupport, safeModelAnswer, crmFactReply, missingFactTalk, cashlessOnlyAsk } from "./routing.mjs";
 import { vehicleRequests, platePrompt, displayedTariff, fullPlateKey } from "./requests.mjs";
 function vehicleUi(p:unknown) {
   return vehicleRequests({k:"i2",p,sb,fleet,prices:classShiftPrice,send,edit,answer,setDialog,getDialog,linkedDriver,listStaffTelegramIds,readLanguage,
@@ -3966,7 +3966,7 @@ async function cloudDispatch(chat, event, body, pilot, staffOnly, handoff, canSe
         } catch {}
         let history = [];
         try {
-          const prev = facts.driverId ? await sb.from("i2_messages").select("body,direction").eq("driver_telegram_id", chat).eq("driver_id", facts.driverId).order("created_at", { ascending: false }).limit(10) : { data: [] };
+          const prev = facts.driverId ? await sb.from("i2_messages").select("body,direction").eq("driver_telegram_id", chat).eq("driver_id", facts.driverId).order("created_at", { ascending: false }).limit(16) : { data: [] };
           history = (prev.data || []).map((r)=>r.body).reverse();
         } catch {}
         
@@ -3974,7 +3974,7 @@ async function cloudDispatch(chat, event, body, pilot, staffOnly, handoff, canSe
           config: grokConfig(dispatchPark),diag:ticket,
           language: lang,
           body,
-          history: history.filter(x=>x!==body).slice(-4),
+          history: history.filter(x=>x!==body).slice(-8),
           facts: {
             class: facts.carClass,
             classSource: facts.classSource,
@@ -3983,8 +3983,8 @@ async function cloudDispatch(chat, event, body, pilot, staffOnly, handoff, canSe
             shiftActive: facts.shiftActive,
             shiftEndedAt: facts.shiftEndedAt,
             balance: facts.balance,
-                        charges: facts.charges.map((s:string)=>s.split("₽")[0]+"₽"),
-            recentOps: [],
+            charges: facts.charges,
+            recentOps: facts.recentOps,
             car: facts.carLine,
             express: facts.expressOn,
             cashless: facts.cashless,
@@ -4003,12 +4003,12 @@ async function cloudDispatch(chat, event, body, pilot, staffOnly, handoff, canSe
         if (facts.cashlessDone && cashlessAuto) {
           reply = cashlessDoneNotice(lang, body);
           source = "action";
-        } else if (known && (!grok || missingFactTalk(grok) || infoQuestion(body))) {
-          reply = known;
-          source = "facts";
-        } else if (grok) {
+        } else if (grok && !(missingFactTalk(grok) && known)) {
           reply = grok;
           source = "grok";
+        } else if (known) {
+          reply = known;
+          source = "facts";
         } else if (fallback) {
           source="facts";
           reply=fallback;

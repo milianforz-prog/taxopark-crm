@@ -30,6 +30,7 @@ export function queueKinds(body,original){
  if(original.includes("contact"))return original;
  if(/не (?:надо|нужно|хочу)|не (?:меня|отключ|включ|возвращ|снимай)|отменяю/i.test(x))return [];
  if(isShiftPriceInquiry(body))return [];
+ if(/(?:поменя|смен|измен|замен).{0,28}(?:телефон|номер телефона)|(?:телефон|номер телефона).{0,20}(?:поменя|смен|измен|замен)|новый номер телефона/i.test(x)&&!/карт/.test(x))return ["pricing"];
  if(k==="info"&&!chargeAsk.test(x)&&!classAsk.test(x)&&!cashlessOnlyAsk(x)&&approvalIntent(x).type==="manual")return [];
  if(k==="shift_off")return ["shift_off"];
  if(k==="cashless"||cashlessOnlyAsk(x))return ["pricing"];
