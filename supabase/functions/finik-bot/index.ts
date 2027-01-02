@@ -1,6 +1,6 @@
 import {listTransactions as verifiedCharges} from "./refund.ts";
 import { approvalEngine, confirmedIntent } from "./resolution.mjs";
-import { queueKinds, localSupport, safeModelAnswer, crmFactReply, missingFactTalk, cashlessOnlyAsk } from "./routing.mjs";
+import { queueKinds, localSupport, safeModelAnswer, crmFactReply, cashlessOnlyAsk } from "./routing.mjs";
 import { vehicleRequests, platePrompt, displayedTariff, fullPlateKey } from "./requests.mjs";
 function vehicleUi(p:unknown) {
   return vehicleRequests({k:"finik",p,sb,fleet,prices:classShiftPrice,send,edit,answer,setDialog,getDialog,linkedDriver,listStaffTelegramIds,readLanguage,
@@ -3784,7 +3784,7 @@ async function cloudDispatch(chat, event, body, pilot, staffOnly, handoff, canSe
         if(!grok)console.warn("dispatch_fallback",dispatchPark,grokClean?"language_or_policy":ticket.reason);
         const known=facts.driverId ? crmFactReply(body,facts,plan,lang) : "";
         const fallback=!grok && facts.driverId ? localSupport(body,facts,plan,lang,history) : "";
-        if (grok && !(missingFactTalk(grok) && known)) {
+        if (grok) {
           reply = grok;
           source = "grok";
         } else if (known) {

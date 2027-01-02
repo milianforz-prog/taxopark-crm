@@ -1,6 +1,6 @@
 import {listTransactions as verifiedCharges} from "./refund.ts";
 import { approvalEngine, confirmedIntent } from "./resolution.mjs";
-import { queueKinds, localSupport, safeModelAnswer, crmFactReply, missingFactTalk, cashlessOnlyAsk } from "./routing.mjs";
+import { queueKinds, localSupport, safeModelAnswer, crmFactReply, cashlessOnlyAsk } from "./routing.mjs";
 import { vehicleRequests, platePrompt, displayedTariff, fullPlateKey } from "./requests.mjs";
 function vehicleUi(p:unknown) {
   return vehicleRequests({k:"i2",p,sb,fleet,prices:classShiftPrice,send,edit,answer,setDialog,getDialog,linkedDriver,listStaffTelegramIds,readLanguage,
@@ -4003,7 +4003,7 @@ async function cloudDispatch(chat, event, body, pilot, staffOnly, handoff, canSe
         if (facts.cashlessDone && cashlessAuto) {
           reply = cashlessDoneNotice(lang, body);
           source = "action";
-        } else if (grok && !(missingFactTalk(grok) && known)) {
+        } else if (grok) {
           reply = grok;
           source = "grok";
         } else if (known) {
